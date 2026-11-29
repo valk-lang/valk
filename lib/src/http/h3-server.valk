@@ -549,7 +549,7 @@ class H3ServerConn {
         st.req_body = null
 
         let server = this.worker.server
-        let view_handler = server.view_handler
+        let direct_handler = server.direct_handler
         let req_view = RequestView {
             method: method
             path: path_view
@@ -582,8 +582,32 @@ class H3ServerConn {
         if !isset(response) {
             if method == "CONNECT" {
                 response = Response.empty(501)
-            } else if isset(view_handler) {
-                response = view_handler(req_view)
+            } else if isset(direct_handler) {
+                let rw = take_direct_rw()
+                defer give_direct_rw(rw)
+                direct_handler(req_view, rw)
+                if st.cancelled || this.closed : return
+                if !rw.responded {
+                    response = Response.empty(400)
+                } else if isset(rw.direct_file) {
+                    response = Response {
+                        status: rw.direct_status
+                        header_list: rw.direct_headers
+                        source: ResponseSource { filepath: rw.direct_file, filename: rw.direct_filename }
+                    }
+                } else if isset(rw.direct_stream) {
+                    response = Response {
+                        status: rw.direct_status
+                        content_type: rw.direct_content_type
+                        header_list: rw.direct_headers
+                        source: ResponseSource { stream_reader: rw.direct_stream, stream_size: rw.direct_stream_size, filename: rw.direct_filename }
+                    }
+                } else {
+                    this.send_direct_response(st, req_view, rw) ! {
+                        st.reset(H3_ERR_INTERNAL_ERROR)
+                    }
+                    return
+                }
             } else {
                 let p = path_str ?? (has_query ? target.range(0, qpos) : target)
                 let q = query_str ?? (has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : "")
@@ -617,6 +641,73 @@ class H3ServerConn {
         let ims = (request.header("if-modified-since") !? "").to_string()
         let ir = (request.header("if-range") !? "").to_string()
         return file_plan(meta, content_type, this.worker.server.compress, inm, ims, range, ir, accept_encoding)
+    }
+
+    fn send_direct_response(st: H3ServerStream, request: RequestView, rw: ResponseWriter) !H2Error {
+        let status = rw.direct_status
+        if status < 200 || status > 599 : status = 500
+        let content_type = rw.direct_content_type
+        let extra = rw.direct_headers
+        let out = rw.output_buffer()
+        let body = out.view(0, out.length)
+        let size = body.length
+
+        let headers = h3_resp_headers
+        headers.clear()
+        headers.append(.{ name: ":status", value: status == 200 ? "200" : status.to_string() })
+        if isset(extra) : content_type = extra.get("content-type") !? content_type
+
+        let compressed: ?ByteBuffer = null
+        if this.worker.server.compress && status != 204 && status != 304 && size >= GZIP_MIN_SIZE
+            && response_gzip_type(content_type) && !(isset(extra) && extra.has("content-encoding")) {
+            headers.append(.{ name: "vary", value: "Accept-Encoding" })
+            let accept_enc = (request.header("accept-encoding") !? "").to_string()
+            if request_accepts_zstd(accept_enc) {
+                let scratch = gzip_scratch
+                scratch.clear()
+                compress.zstd_into(body, scratch, this.worker.server.compress_level) ! panic("Compressing into memory cannot fail")
+                compressed = scratch
+                size = scratch.length
+                headers.append(.{ name: "content-encoding", value: "zstd" })
+            } else if request_accepts_gzip(accept_enc) {
+                let scratch = gzip_scratch
+                scratch.clear()
+                compress.gzip_into(body, scratch, this.worker.server.compress_level) ! panic("Compressing into memory cannot fail")
+                compressed = scratch
+                size = scratch.length
+                headers.append(.{ name: "content-encoding", value: "gzip" })
+            }
+        }
+
+        if response_header_value_is_safe(content_type) : headers.append(.{ name: "content-type", value: content_type })
+        if status != 204 : headers.append(.{ name: "content-length", value: h2_uint_str(size) })
+        if isset(extra) {
+            each extra as value, name {
+                if response_header_is_framing(name) : continue
+                let field = HpackField { name: name.lower(), value: value, never_index: true }
+                if h2_regular_field(field) : headers.append(field)
+            }
+        }
+
+        let qst = st.qst
+        let qbuf = h3_qpack_buf
+        qbuf.clear()
+        qpack_encode(headers, qbuf)
+        h3_write_frame_header(qst.send_hdr, H3_FRAME_HEADERS, qbuf.length.to(u64))
+        qst.send_hdr.write(qbuf.view(0, qbuf.length))
+
+        let no_body = request.method.equals("HEAD") || status == 204 || status == 304 || size == 0
+        if !no_body {
+            h3_write_frame_header(qst.send_hdr, H3_FRAME_DATA, size.to(u64))
+            if isset(compressed) {
+                if size > 512 : qst.send_body = compressed.to_string()
+                else : qst.send_hdr.write(compressed.view(0, size))
+                if compressed.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
+            } else {
+                if size > 512 : qst.send_body = out.to_string()
+                else : qst.send_hdr.write(body)
+            }
+        }
     }
 
     fn send_response(st: H3ServerStream, request: RequestView, response: Response, known_info: ?fs.FileInfo) !H2Error {

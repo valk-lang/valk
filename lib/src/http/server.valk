@@ -8,6 +8,12 @@ use time
 use signal
 use sync
 
+/// A regular HTTP server handler receiving an owned `Request` and returning a `Response`.
++ type RequestHandler (atomic fn(Request)(Response))
+/// A zero-copy HTTP server handler receiving a non-escaping `RequestView` and writing
+/// directly to a `ResponseWriter`.
++ type DirectHandler (atomic fn(RequestView, ResponseWriter)())
+
 fn handler_default(req: Request) Response {
     return Response.html("Hello world!")
 }
@@ -290,20 +296,18 @@ fn bind_listener(
     http3: bool,
     alt_svc: ?String,
     reuse_port: bool,
-    has_fast_handler: bool,
     show_info: bool,
     count: uint,
     next: ?atomic ServerListenerData (null)
 ) atomic ServerListenerData !HttpError {
     if http2 {
-        if has_fast_handler : throw .net(.init)
         if isset(tls_context) {
             @unsafe
             net.SSL_CTX_set_alpn_select_cb(tls_context.ctx, h2_alpn_select, null)
         }
     }
     if http3 {
-        if has_fast_handler || !isset(tls_context) : throw .net(.init)
+        if !isset(tls_context) : throw .net(.init)
     }
     let socket = net.tcp_server(host, port, reuse_port) !>
     let bound_port = port
@@ -392,8 +396,7 @@ class ServerWorkerData {
     listeners: atomic ServerListenerData
     has_plain_listener: bool (false)
     handler: atomic fn(Request)(Response)
-    view_handler: ?atomic fn(RequestView)(Response) (null)
-    fast_handler: ?atomic fn(Context, ResponseWriter)()
+    direct_handler: ?atomic fn(RequestView, ResponseWriter)() (null)
     static_dirs: ?atomic ServerStaticDir
     body_limits: ?atomic ServerBodyLimit
     show_info: bool
@@ -479,17 +482,17 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
 }
 
 /// Creates a `Server` with default settings for `handler` and runs it; see `Server.start`.
-+ fn serve(host: String, port: u16, handler: atomic fn(Request)(Response), worker_count: uint (0)) void !HttpError {
++ fn serve(host: String, port: u16, handler: atomic fn(Request)(Response) | atomic fn(RequestView, ResponseWriter)(), worker_count: uint (0)) void !HttpError {
     Server.new(host, port, handler).start(worker_count) !>
 }
 
-/// Like `serve`, with a fast handler that writes straight to a `ResponseWriter`.
+/// Like `serve`, with a zero-copy direct handler receiving a non-escaping `RequestView`
+/// and writing straight to a `ResponseWriter`.
 ///
-/// It skips building a `Request` and `Response` per call, which mostly matters for
-/// benchmarks.
-+ fn serve_fast(host: String, port: u16, handler: atomic fn(Context, ResponseWriter)(), worker_count: uint (0)) void !HttpError {
-    let server = Server.new(host, port)
-    server.fast(handler)
+/// Skips allocating `Request` and `Response` per call and works across HTTP/1.1, HTTPS,
+/// HTTP/2 and HTTP/3.
++ fn serve_direct(host: String, port: u16, handler: atomic fn(RequestView, ResponseWriter)(), worker_count: uint (0)) void !HttpError {
+    let server = Server.new(host, port, handler)
     server.start(worker_count) !>
 }
 
@@ -574,8 +577,7 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     + max_connections: uint
     handler: atomic fn(Request)(Response) (handler_default)
     - middlewares: Array[atomic fn(Request, atomic fn(Request)(Response))(Response)] (.{})
-    view_handler: ?atomic fn(RequestView)(Response) (null)
-    fast_handler: ?atomic fn(Context, ResponseWriter)()
+    direct_handler: ?atomic fn(RequestView, ResponseWriter)() (null)
     - tls_cert_file: String ("")
     - tls_key_file: String ("")
     - tls_cipher_suites: ?String (null)
@@ -692,14 +694,17 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
 
     /// Creates a server for `host` and `port`; nothing is opened until `start`.
     ///
-    /// The default handler answers every request with "Hello world!".
-    + static fn new(host: String, port: u16, handler: atomic fn(Request)(Response) (handler_default)) Server {
-        return Server {
+    /// Accepts either a regular `Request -> Response` handler or a zero-copy direct
+    /// `(RequestView, ResponseWriter)` handler. The default handler answers every
+    /// request with "Hello world!".
+    + static fn new(host: String, port: u16, handler: atomic fn(Request)(Response) | atomic fn(RequestView, ResponseWriter)() (handler_default)) Server {
+        let s = Server {
             host: host,
             port: port,
             max_connections: 0,
-            handler: handler,
         }
+        s.handle(handler)
+        return s
     }
 
     /// Adds another listening address and port that shares this server's worker threads,
@@ -713,18 +718,28 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
         return listener
     }
 
-    /// Sets the handler that answers each request.
-    + fn handle(handler: atomic fn(Request)(Response)) {
-        this.handler = handler
+    /// Sets the handler that answers each request: either a regular `Request -> Response`
+    /// handler or a zero-copy direct `(RequestView, ResponseWriter)` handler.
+    + fn handle(handler: atomic fn(Request)(Response) | atomic fn(RequestView, ResponseWriter)()) {
+        match handler {
+            RequestHandler as h => {
+                this.handler = h
+                this.direct_handler = null
+            }
+            DirectHandler as dh => {
+                this.direct_handler = dh
+            }
+        }
     }
 
-    /// Sets a zero-copy handler receiving a non-escaping `RequestView` borrowing directly
-    /// from the connection buffer, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
+    /// Sets a zero-copy direct handler receiving a non-escaping `RequestView` and writing
+    /// directly to a `ResponseWriter`, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
     ///
-    /// Used instead of the regular `Request` handler when set. Call `req.to_request()` or
-    /// copy slices when request data needs to outlive the handler call.
-    + fn handle_view(handler: atomic fn(RequestView)(Response)) {
-        this.view_handler = handler
+    /// Used instead of the regular `Request` handler when set. A handler that does not
+    /// respond makes the server answer 400. Call `req.to_request()` or copy slices when
+    /// request data needs to outlive the handler call.
+    + fn handle_direct(handler: atomic fn(RequestView, ResponseWriter)()) {
+        this.direct_handler = handler
     }
 
     /// Wraps the handler in `middleware`, which runs for every request that reaches the
@@ -732,7 +747,7 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     ///
     /// It gets the request and `next`, the rest of the chain: it can answer by itself, or
     /// call `next(req)` and change or inspect the response, for logging, authentication or
-    /// CORS headers. Middleware added first runs first. Static files and a `fast` handler
+    /// CORS headers. Middleware added first runs first. Static files and a `direct` handler
     /// are served without it.
     ///
     /// ```valk
@@ -744,15 +759,6 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     /// ```
     + fn add_middleware(middleware: atomic fn(Request, atomic fn(Request)(Response))(Response)) {
         this.middlewares.append(middleware)
-    }
-
-    /// Sets a fast handler, which is used instead of the regular one.
-    ///
-    /// It receives the parsed `Context` and writes to a `ResponseWriter`, skipping the
-    /// `Request`/`Response` objects. A handler that does not respond makes the server
-    /// answer 400 and close the connection. Not supported together with `http2` or `http3`.
-    + fn fast(handler: atomic fn(Context, ResponseWriter)()) {
-        this.fast_handler = handler
     }
 
     /// Serves over TLS with the given PEM certificate and private key files.
@@ -858,7 +864,6 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
             count = 128
         }
 
-        let has_fast = isset(this.fast_handler)
         let primary = bind_listener(
             this.host,
             this.port,
@@ -872,7 +877,6 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
             this.http3,
             this.alt_svc,
             this.reuse_port,
-            has_fast,
             this.show_info,
             count
         ) !>
@@ -894,7 +898,6 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
                 extra.http3,
                 extra.alt_svc,
                 this.reuse_port,
-                has_fast,
                 this.show_info,
                 count,
                 listeners_head
@@ -968,8 +971,7 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
             listeners: listeners_head
             has_plain_listener: has_plain
             handler: server_handler_chain(this.handler, this.middlewares)
-            view_handler: this.view_handler
-            fast_handler: this.fast_handler
+            direct_handler: this.direct_handler
             static_dirs: static_dirs
             body_limits: body_limits
             show_info: this.show_info
