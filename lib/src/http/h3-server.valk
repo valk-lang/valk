@@ -540,59 +540,86 @@ class H3ServerConn {
         let fields = st.req_fields ?! return
         let method = st.req_method
         let target = st.req_target
-        let path = target
-        let query = ""
-        target.index_of_byte('?') -> index: {
-            path = target.range(0, index)
-            query = target.range(index + 1, target.bytes - index - 1)
-        }
+        let qpos = target.index_of_byte('?') !? target.bytes
+        let has_query = qpos < target.bytes
+        let path_view = target.view(0, qpos)
+        let query_view = has_query ? target.view(qpos + 1, target.bytes - qpos - 1) : target.view(0, 0)
         let rbody = st.req_body
         let body = isset(rbody) ? rbody.into_string() : ""
         st.req_body = null
 
-        let request = Request {
-            method: method,
-            path: path,
-            query_string: query,
-            body_data: body,
-            header_data: "",
-            h2_fields: fields,
-            peer_address: net.SocketAddress {},
-            client_subject: this.client_subject,
+        let server = this.worker.server
+        let view_handler = server.view_handler
+        let req_view = RequestView {
+            method: method
+            path: path_view
+            query_string: query_view
+            body: body
+            h2_fields: fields
+            peer_address: net.SocketAddress {}
+            client_subject: this.client_subject
             client_certificate_sha256: this.client_sha256
         }
         let response: ?Response = null
         let static_info: ?fs.FileInfo = null
-        let server = this.worker.server
-        if method != "CONNECT" && isset(server.static_dirs) {
-            let found = static_file(server.static_dirs, path)
+        let path_str: ?String = null
+        let query_str: ?String = null
+        if method != "CONNECT" && isset(server.static_dirs) && static_dirs_may_match(server.static_dirs, path_view) {
+            let p = has_query ? target.range(0, qpos) : target
+            path_str = p
+            let found = static_file(server.static_dirs, p)
             if isset(found) {
                 if found.redirect {
-                    response = Response.redirect(static_redirect_location(path, query), 301)
+                    let q = has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : ""
+                    query_str = q
+                    response = Response.redirect(static_redirect_location(p, q), 301)
                 } else {
                     response = Response.file(found.path)
                     static_info = found.info
                 }
             }
         }
-        if !isset(response) : response = method == "CONNECT" ? Response.empty(501) : server.handler(request)
+        if !isset(response) {
+            if method == "CONNECT" {
+                response = Response.empty(501)
+            } else if isset(view_handler) {
+                response = view_handler(req_view)
+            } else {
+                let p = path_str ?? (has_query ? target.range(0, qpos) : target)
+                let q = query_str ?? (has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : "")
+                let request = Request {
+                    method: method,
+                    path: p,
+                    query_string: q,
+                    body_data: body,
+                    header_data: "",
+                    h2_fields: fields,
+                    peer_address: net.SocketAddress {},
+                    client_subject: this.client_subject,
+                    client_certificate_sha256: this.client_sha256
+                }
+                response = server.handler(request)
+            }
+        }
         if !isset(response) || st.cancelled || this.closed : return
-        this.send_response(st, request, response, static_info) ! {
+        this.send_response(st, req_view, response, static_info) ! {
             st.reset(H3_ERR_INTERNAL_ERROR)
         }
     }
 
-    fn file_plan_for(request: Request, status: u16, meta: FileMeta, content_type: String, extra: ?Headers, accept_encoding: String) ?FilePlan {
+    fn file_plan_for(request: RequestView, status: u16, meta: FileMeta, content_type: String, extra: ?Headers, accept_encoding: String) ?FilePlan {
         if status != 200 : return null
-        let get = request.method == "GET"
-        if !get && request.method != "HEAD" : return null
+        let get = request.method.equals("GET")
+        if !get && !request.method.equals("HEAD") : return null
         if isset(extra) && (extra.has("etag") || extra.has("last-modified") || extra.has("content-encoding")) : return null
-        let range = get ? request.header("range") !? "" : ""
-        return file_plan(meta, content_type, this.worker.server.compress, request.header("if-none-match") !? "",
-            request.header("if-modified-since") !? "", range, request.header("if-range") !? "", accept_encoding)
+        let range = get ? (request.header("range") !? "").to_string() : ""
+        let inm = (request.header("if-none-match") !? "").to_string()
+        let ims = (request.header("if-modified-since") !? "").to_string()
+        let ir = (request.header("if-range") !? "").to_string()
+        return file_plan(meta, content_type, this.worker.server.compress, inm, ims, range, ir, accept_encoding)
     }
 
-    fn send_response(st: H3ServerStream, request: Request, response: Response, known_info: ?fs.FileInfo) !H2Error {
+    fn send_response(st: H3ServerStream, request: RequestView, response: Response, known_info: ?fs.FileInfo) !H2Error {
         let source = response.stream_reader
         let file: ?fs.FileStream = null
         let body = response.body
@@ -613,7 +640,7 @@ class H3ServerConn {
             if isset(info) && info.kind != fs.FileKind.directory {
                 content_type = fs.mime_type(fs.extension(path))
                 if isset(extra) : content_type = extra.get("content-type") !? content_type
-                let accept_encoding = request.header("accept-encoding") !? ""
+                let accept_encoding = (request.header("accept-encoding") !? "").to_string()
                 cached = cached_file(path, info)
                 plan = this.file_plan_for(request, status, isset(cached) ? cached.meta : file_meta(info.size, info.modified_time), content_type, extra, accept_encoding)
                 let in_memory = cached
@@ -674,7 +701,7 @@ class H3ServerConn {
             if !cached_body || plan.status == 304 || plan.status == 416 : size = plan.length
             open_body = false
             if isset(file) && plan.start > 0 : file.seek(plan.start.to(int)) ! throw .protocol
-            if (plan.zstd || plan.gzip) && isset(file) && request.method == "HEAD" {
+            if (plan.zstd || plan.gzip) && isset(file) && request.method.equals("HEAD") {
                 source = null
                 open_body = true
             } else if (plan.zstd || plan.gzip) && isset(file) {
@@ -694,7 +721,7 @@ class H3ServerConn {
         if !isset(source) && !isset(plan) && !cached_body && this.worker.server.compress && status != 204 && status != 304 && body.bytes >= GZIP_MIN_SIZE
             && response_gzip_type(content_type) && !(isset(extra) && extra.has("content-encoding")) {
             headers.append(.{ name: "vary", value: "Accept-Encoding" })
-            let accept_enc = request.header("accept-encoding") !? ""
+            let accept_enc = (request.header("accept-encoding") !? "").to_string()
             if request_accepts_zstd(accept_enc) {
                 body = compress.zstd(body, this.worker.server.compress_level)
                 size = body.bytes
@@ -753,7 +780,7 @@ class H3ServerConn {
         h3_write_frame_header(qst.send_hdr, H3_FRAME_HEADERS, qbuf.length.to(u64))
         qst.send_hdr.write(qbuf.view(0, qbuf.length))
 
-        let no_body = request.method == "HEAD" || status == 204 || status == 304 || (size == 0 && !open_body)
+        let no_body = request.method.equals("HEAD") || status == 204 || status == 304 || (size == 0 && !open_body)
         if !no_body {
             if open_body && isset(source) {
                 let waker = sync.Waker.new() !? null
@@ -1159,7 +1186,7 @@ class H3Worker {
                 continue
             }
 
-            let max_wait: uint = draining ? 10 : 25
+            let max_wait: uint = draining ? 10 : (this.conns.length == 0 ? 50 : 25)
             let wait_ms = ep.process_timers(time.mono_us().to(u64), max_wait)
             if wait_ms == 0 {
                 if zero_wait_spins < 4 {
@@ -1205,9 +1232,8 @@ fn h3_worker_on_yield(arg: ptr) {
     worker.runner_yielded()
 }
 
-fn h3_worker(server: atomic ServerWorkerData, listener: atomic net.QuicListener) {
+fn h3_worker_run(server: atomic ServerWorkerData, listener: atomic net.QuicListener) {
     let ep = net.QuicEndpoint.new(listener, server.max_connections)
     let w = H3Worker { server: server, endpoint: ep }
-    await co w.run()
-    if --server.workers == 0 : server.done.unlock()
+    w.run()
 }

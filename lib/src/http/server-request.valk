@@ -1,4 +1,99 @@
 use net
+use url
+
+/// A non-escaping zero-copy view of an incoming server request, borrowing
+/// directly from the connection buffer for the duration of the handler call.
+///
+/// Works across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3 without allocating a
+/// `Request` object or copying `method`, `path`, `query_string`, headers or
+/// body. Call `to_request()` (or copy individual slices) when request data
+/// needs to outlive the handler.
++ local struct RequestView {
+    /// The request method as sent, such as `GET`.
+    + method: local &[u8] ("")
+    /// The path of the request target without the query string, not percent-decoded.
+    + path: local &[u8] ("")
+    /// The query string without the leading `?`, not decoded; empty when absent.
+    + query_string: local &[u8] ("")
+    /// The request body; empty when there is none.
+    + body: local &[u8] ("")
+    /// The client's address.
+    + peer_address: net.SocketAddress (.{})
+    /// The subject of the certificate the client sent, or `null`.
+    + client_subject: ?String (null)
+    /// The SHA-256 fingerprint of the client certificate, or `null`.
+    + client_certificate_sha256: ?String (null)
+    -+ header_data: local &[u8] ("")
+    -+ h2_fields: ?Array[HpackField] (null)
+
+    /// Returns a zero-copy view of the first header called `name` (case-insensitive).
+    ///
+    /// Throws `LookupError` when the request has no such header.
+    + fn header(name: local &[u8]) local &[u8] !LookupError {
+        let fields = this.h2_fields
+        if isset(fields) {
+            let found = find_h2_header_view(fields, name)
+            if isset(found) : return found
+            throw .missing
+        }
+        let found = find_header_view(this.header_data, name)
+        if isset(found) : return found
+        throw .missing
+    }
+
+    /// Returns a zero-copy view of the raw (undecoded) value of query parameter `name`.
+    ///
+    /// Throws `LookupError` when absent.
+    + fn query_param_raw(name: local &[u8]) local &[u8] !LookupError {
+        let found = find_query_param_view(this.query_string, name)
+        if isset(found) : return found
+        throw .missing
+    }
+
+    /// Returns the URL-decoded value of query parameter `name`.
+    ///
+    /// Throws `LookupError` when absent.
+    + fn query_param(name: String) String !LookupError {
+        return find_query_param(this.query_string, name) ?! throw .missing
+    }
+
+    /// Parses all request headers into a new `Headers` map.
+    + fn headers() Headers {
+        let result = Headers.new()
+        let fields = this.h2_fields
+        if isset(fields) {
+            each fields as field {
+                if field.name == ":authority" : result.set("host", field.value)
+                else if field.name == "cookie" && result.has("cookie") : result.set("cookie", (result.get("cookie") !!) + "; " + field.value)
+                else if !field.name.starts_with(":") : result.append(field.name, field.value)
+            }
+            return result
+        }
+        parse_headers(this.header_data, result) ! panic("Stored HTTP headers are invalid")
+        return result
+    }
+
+    /// Parses all query string parameters into a new `Map[String]`.
+    + fn query() Map[String] {
+        if this.query_string.length == 0 : return Map[String]{}
+        return url.parse_query(this.query_string.to_string())
+    }
+
+    /// Copies the borrowed request data into an owned `Request` that may outlive the handler.
+    + fn to_request() Request {
+        return Request {
+            method: http_method_string(this.method)
+            path: this.path.to_string()
+            query_string: this.query_string.length == 0 ? "" : this.query_string.to_string()
+            body_data: this.body.length == 0 ? "" : this.body.to_string()
+            header_data: this.header_data.length == 0 ? "" : this.header_data.to_string()
+            h2_fields: this.h2_fields
+            peer_address: this.peer_address
+            client_subject: this.client_subject
+            client_certificate_sha256: this.client_certificate_sha256
+        }
+    }
+}
 
 /// A request passed to a server handler.
 ///
@@ -53,6 +148,50 @@ use net
     + get body: String {
         return this.body_data
     }
+}
+
+fn find_h2_header_view(fields: Array[HpackField], name: local &[u8]) ?local &[u8] {
+    if name.length == 0 || name[0] == ':' : return null
+    if name.length == 4 && name.equals_ignore_ascii_case("host") {
+        let host: ?String = null
+        each fields as field {
+            if field.name == ":authority" : return field.value.view(0, field.value.bytes)
+            if !isset(host) && field.name == "host" : host = field.value
+        }
+        if isset(host) : return host.view(0, host.bytes)
+        return null
+    }
+    if name.length == 6 && name.equals_ignore_ascii_case("cookie") {
+        let first: ?String = null
+        let combined: ?ByteBuffer = null
+        each fields as field {
+            if field.name != "cookie" : continue
+            if !isset(first) {
+                first = field.value
+            } else {
+                let buf = combined ?? <{
+                    let b = ByteBuffer.new(first.bytes + field.value.bytes + 2)
+                    b.write(first)
+                    combined = b
+                    return b
+                }
+                buf.write("; ")
+                buf.write(field.value)
+            }
+        }
+        if isset(combined) {
+            let joined = combined.into_string()
+            return joined.view(0, joined.bytes)
+        }
+        if isset(first) : return first.view(0, first.bytes)
+        return null
+    }
+    each fields as field {
+        if field.name.bytes == name.length && !field.name.starts_with(":") && name.equals_ignore_ascii_case(field.name) {
+            return field.value.view(0, field.value.bytes)
+        }
+    }
+    return null
 }
 
 fn find_h2_header(fields: Array[HpackField], name: String) ?String {

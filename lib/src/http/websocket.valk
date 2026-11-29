@@ -77,6 +77,7 @@ value WS_OP_CLOSE (8)
 value WS_OP_PING (9)
 value WS_OP_PONG (10)
 value WS_GUID ("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+value WS_INITIAL_READ_SIZE (2048)
 value WS_READ_SIZE (16384)
 value WS_DEFAULT_MAX_MESSAGE_SIZE (16 * 1024 * 1024)
 // permessage-deflate defaults: the level, and the size below which messages go uncompressed
@@ -89,6 +90,37 @@ value WS_MAX_QUEUE (4 * 1024 * 1024)
 // Frames per vectored write: `send_parts_now` takes 64 parts per call
 value WS_MAX_PARTS (64)
 value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
+value WS_BUF_POOL_MAX (64)
+value WS_BUF_POOL_MAX_SIZE (32 * 1024)
+
+global ws_buf_pool: Array[ByteBuffer] (.{})
+global ws_empty_holders: Array[ByteBuffer] (.{})
+
+fn ws_give_buf(buf: ByteBuffer) {
+    if buf.length > 0 || buf.size <= 32 : return
+    if buf.size > WS_BUF_POOL_MAX_SIZE {
+        buf.release_storage()
+        return
+    }
+    let holder = ws_empty_holders.pop_last() !? ByteBuffer.new(0)
+    holder.swap(buf)
+    if ws_buf_pool.length < WS_BUF_POOL_MAX : ws_buf_pool.append(holder)
+}
+
+fn ws_take_buf(buf: ByteBuffer, min_size: uint) {
+    if buf.size >= min_size : return
+    let holder = ws_buf_pool.pop_last() !? null
+    if isset(holder) {
+        buf.swap(holder)
+        ws_empty_holders.append(holder)
+    }
+    buf.ensure_capacity(min_size)
+}
+
+fn ws_clear_pools() {
+    ws_buf_pool.clear()
+    ws_empty_holders.clear()
+}
 
 /// A WebSocket connection (RFC 6455), on the server or the client side.
 ///
@@ -115,6 +147,7 @@ value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
     - con: net.TcpConnection
     - input: ByteBuffer
     - input_pos: uint (0)
+    - read_size: uint (WS_INITIAL_READ_SIZE)
     - fragments: ByteBuffer (ByteBuffer.new(0))
     - output: ByteBuffer (ByteBuffer.new(0))
     // Decompressed messages; with `inflate_takeover` it keeps the last 32 KiB as history
@@ -202,6 +235,34 @@ value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
         let response = Response.new("", 101)
         websocket_upgrade_headers(response.headers, accept, request_headers, protocol, headers)
         response.source = ResponseSource { websocket_handler: handler, websocket_compression: compression }
+        return response
+    }
+
+    /// Answers a server request with the WebSocket upgrade using event callbacks.
+    ///
+    /// Unlike `upgrade`, an idle connection parks in the worker's event loop without holding
+    /// a coroutine stack or I/O buffers; each incoming message runs `on_message` on a pooled
+    /// coroutine so handlers can freely block on database or network I/O.
+    + static fn upgrade_events(
+        request: Request,
+        on_message: fn(WebSocket, WebSocketMessage)(),
+        on_open: ?fn(WebSocket)() (null),
+        on_close: ?fn(WebSocket)() (null),
+        compression: ?bool (null),
+        protocol: ?String (null),
+        headers: ?Headers (null)
+    ) Response {
+        let request_headers = request.headers()
+        let accept = websocket_accept_key(request.method, request_headers)
+        if !isset(accept) : return Response.new("Expected a WebSocket upgrade request", 400)
+        let response = Response.new("", 101)
+        websocket_upgrade_headers(response.headers, accept, request_headers, protocol, headers)
+        response.source = ResponseSource {
+            websocket_on_message: on_message
+            websocket_on_open: on_open
+            websocket_on_close: on_close
+            websocket_compression: compression
+        }
         return response
     }
 
@@ -350,8 +411,11 @@ value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
     // Wraps an upgraded server connection; `leftover` holds bytes received after the
     // request head, `deflate_bits` the negotiated permessage-deflate window (0: none)
     static fn from_server(con: net.TcpConnection, leftover: local &[u8], deflate_bits: uint, protocol: ?String) SELF {
-        let input = ByteBuffer.new(WS_READ_SIZE)
-        input.write(leftover)
+        let input = ByteBuffer.new(0)
+        if leftover.length > 0 {
+            ws_take_buf(input, leftover.length < WS_READ_SIZE ? WS_READ_SIZE : leftover.length)
+            input.write(leftover)
+        }
         con.set_timeouts(0, 5000)
         return SELF { con: con, input: input, is_client: false, deflate_bits: deflate_bits, protocol: protocol }
     }
@@ -558,6 +622,31 @@ value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
             if out.size > 65536 : out.shrink_capacity(4096)
         }
         this.writing = false
+    }
+
+    fn flush_pending() !WebSocketError {
+        if !this.writing && this.queue.length > 0 : this.flush_deferred() !>
+    }
+
+    fn has_buffered() bool $inline {
+        return this.input_pos < this.input.length
+    }
+
+    fn append_received(data: local &[u8]) {
+        if data.length == 0 : return
+        let input = this.input
+        ws_take_buf(input, input.length + data.length)
+        input.write(data)
+    }
+
+    fn release_idle_buffers() {
+        if this.input.length == 0 : ws_give_buf(this.input)
+        if this.output.length == 0 : ws_give_buf(this.output)
+        if !this.writing {
+            if this.queue.length == 0 : ws_give_buf(this.queue)
+            if this.sending.length == 0 : ws_give_buf(this.sending)
+        }
+        this.read_size = WS_INITIAL_READ_SIZE
     }
 
     - fn send_frame(opcode: uint, data: local &[u8]) !WebSocketError {
@@ -877,6 +966,169 @@ value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
         if isset(out) : out.write(data) ! throw .net(.io(.write))
     }
 
+    // Non-blocking read of the next complete message; returns null when more bytes are needed.
+    fn try_read() ?WebSocketMessage !WebSocketError {
+        if this.closed : throw .net(.io(.closed))
+        if !this.in_fragment {
+            if !this.try_fill(2) !> : return null
+            let input = this.input
+            let pos = this.input_pos
+            let b0 = input.get(pos)
+            let opcode = (b0 & 0x0f).to(uint)
+            let b1 = input.get(pos + 1)
+            let masked = (b1 & 0x80) != 0
+            if (b0 & 0xf0) == 0x80 && (opcode == WS_OP_TEXT || opcode == WS_OP_BINARY) && masked != this.is_client {
+                let length = (b1 & 0x7f).to(uint)
+                let header: uint = 2
+                let ok = true
+                if length == 126 {
+                    if !this.try_fill(4) !> : return null
+                    pos = this.input_pos
+                    length = (input.get(pos + 2).to(uint) << 8) | input.get(pos + 3).to(uint)
+                    header = 4
+                } else if length == 127 {
+                    if !this.try_fill(10) !> : return null
+                    pos = this.input_pos
+                    length = u64.read_big_endian(input.view(pos + 2, 8)).to(uint)
+                    if (length >> 63) != 0 : ok = false
+                    header = 10
+                }
+                let max = this.max_message_size
+                if ok && (max == 0 || length <= max) {
+                    if masked : header += 4
+                    if !this.try_fill(header + length) !> : return null
+                    pos = this.input_pos
+                    let payload = input.view(pos + header, length)
+                    if masked {
+                        let k = pos + header - 4
+                        websocket_mask(payload, input.get(k), input.get(k + 1), input.get(k + 2), input.get(k + 3))
+                    }
+                    if opcode == WS_OP_TEXT && !websocket_utf8_is_valid(payload) {
+                        this.fail(1007, "Invalid UTF-8") !>
+                    }
+                    let data = payload.to_string()
+                    this.consume_input(header + length)
+                    let kind = opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
+                    return WebSocketMessage { type: kind, data: data }
+                }
+            }
+        }
+        let out: ?ByteBuffer = null
+        while true {
+            let writer: ?io.Writer = isset(out) ? out.to(io.Writer) : null
+            let state = this.try_read_frame_into(writer) !>
+            if state == 0 : return null
+            if state == 2 {
+                let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
+                let text = isset(out) ? out.to_string() : ""
+                return WebSocketMessage { type: kind, data: text }
+            }
+            if state == 3 {
+                // First payload frame needed an output buffer; retry once with `out` allocated
+                let buf = ByteBuffer.new(256)
+                out = buf
+                let s2 = this.try_read_frame_into(buf.to(io.Writer)) !>
+                if s2 == 0 : return null
+                if s2 == 2 {
+                    let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
+                    return WebSocketMessage { type: kind, data: buf.to_string() }
+                }
+            }
+        }
+        return null
+    }
+
+    // 0: would block, 1: frame consumed (control or non-final fragment), 2: message complete,
+    // 3: complete message needs an output buffer before consuming
+    - fn try_read_frame_into(out: ?io.Writer) uint !WebSocketError {
+        if this.closed : throw .net(.io(.closed))
+        if !this.try_fill(2) !> : return 0
+        let input = this.input
+        let pos = this.input_pos
+        let b0 = input.get(pos)
+        let b1 = input.get(pos + 1)
+        let fin = (b0 & 0x80) != 0
+        let opcode = (b0 & 0x0f).to(uint)
+        let rsv1 = (b0 & 0x40) != 0
+        if (b0 & 0x30) != 0 || (rsv1 && (this.deflate_bits == 0 || opcode == WS_OP_CONTINUATION || opcode >= 8)) {
+            this.fail(1002, "Reserved bits set") !>
+        }
+        let masked = (b1 & 0x80) != 0
+        if masked == this.is_client : this.fail(1002, masked ? "Masked server frame" : "Unmasked client frame") !>
+        let length = (b1 & 0x7f).to(uint)
+        let header: uint = 2
+        if length == 126 {
+            if !this.try_fill(4) !> : return 0
+            pos = this.input_pos
+            length = (input.get(pos + 2).to(uint) << 8) | input.get(pos + 3).to(uint)
+            header = 4
+        } else if length == 127 {
+            if !this.try_fill(10) !> : return 0
+            pos = this.input_pos
+            length = 0
+            let i: uint = 2
+            while i < 10 {
+                length = (length << 8) | input.get(pos + i).to(uint)
+                i++
+            }
+            if (length >> 63) != 0 : this.fail(1002, "Invalid length") !>
+            header = 10
+        }
+        if masked : header += 4
+        let is_control = opcode >= 8
+        if is_control {
+            if opcode > WS_OP_PONG : this.fail(1002, "Unknown opcode") !>
+            if !fin : this.fail(1002, "Fragmented control frame") !>
+            if length > 125 : this.fail(1002, "Control frame too long") !>
+        } else {
+            if opcode == WS_OP_CONTINUATION {
+                if !this.in_fragment : this.fail(1002, "Unexpected continuation") !>
+            } else if opcode == WS_OP_TEXT || opcode == WS_OP_BINARY {
+                if this.in_fragment : this.fail(1002, "Expected continuation") !>
+            } else {
+                this.fail(1002, "Unknown opcode") !>
+            }
+            let max = this.max_message_size
+            if max > 0 && (length > max || this.fragments.length > max || length > max - this.fragments.length) : this.fail(1009, "Message too large") !>
+        }
+        if !this.try_fill(header + length) !> : return 0
+        if !is_control && fin && !isset(out) : return 3
+        let done = this.read_frame_into(out) !>
+        return done ? 2 : 1
+    }
+
+    // Non-blocking version of `fill`: returns true when `needed` bytes are buffered, false on EAGAIN
+    - fn try_fill(needed: uint) bool !WebSocketError {
+        let input = this.input
+        if input.length - this.input_pos >= needed : return true
+        if !this.writing && this.queue.length > 0 : this.flush_deferred() !>
+        if this.input_pos > 0 {
+            if this.input_pos >= input.length : input.clear()
+            else : input.clear_until(this.input_pos)
+            this.input_pos = 0
+        }
+        while input.length < needed {
+            let need_now = needed - input.length
+            let ask = need_now > WS_READ_SIZE ? need_now : WS_READ_SIZE
+            if input.length == 0 : ws_take_buf(input, ask)
+            else : input.reserve(ask)
+            let got = this.con.read_now(input.view_spare(ask)) ! {
+                if input.length == 0 : ws_give_buf(input)
+                if E == .closed {
+                    if this.close_code == 0 : this.close_code = 1006
+                    this.finish()
+                }
+                throw E
+            }
+            if !isset(got) {
+                if input.length == 0 : ws_give_buf(input)
+                return false
+            }
+            input.skip(got)
+        }
+        return true
+    }
+
     // Makes sure `input` holds at least `needed` unread bytes from `input_pos`
     - fn fill(needed: uint) !WebSocketError {
         let input = this.input
@@ -888,13 +1140,20 @@ value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
             this.input_pos = 0
         }
         while input.length < needed {
-            input.reserve(WS_READ_SIZE)
-            let bytes = this.con.read(input.view_spare(WS_READ_SIZE)) ! {
+            let ask = this.read_size
+            let missing = needed - input.length
+            if missing > ask : ask = missing > WS_READ_SIZE ? WS_READ_SIZE : missing
+            if input.length == 0 && input.size <= 32 : ws_take_buf(input, ask)
+            else : input.reserve(ask)
+            let bytes = this.con.read(input.view_spare(ask)) ! {
                 if E == .closed {
                     if this.close_code == 0 : this.close_code = 1006
                     this.finish()
                 }
                 throw E
+            }
+            if bytes == ask && this.read_size < WS_READ_SIZE {
+                this.read_size = this.read_size * 2 > WS_READ_SIZE ? WS_READ_SIZE : this.read_size * 2
             }
             input.skip(bytes)
         }
@@ -915,10 +1174,16 @@ value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
         // A pending write sends what was queued (such as a close frame) first
         while this.writing : time.sleep_ms(1)
         this.queue.clear()
+        ws_give_buf(this.queue)
+        this.sending.clear()
+        ws_give_buf(this.sending)
+        this.output.clear()
+        ws_give_buf(this.output)
         this.input.clear()
         this.input_pos = 0
-        this.fragments.clear()
-        this.inflated.clear()
+        ws_give_buf(this.input)
+        this.fragments.release_storage()
+        this.inflated.release_storage()
         this.con.close() ! core.cleanup_warning("Failed to close WebSocket connection", __FILE__, __LINE__)
     }
 

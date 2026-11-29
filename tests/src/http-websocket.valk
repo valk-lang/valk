@@ -1363,3 +1363,85 @@ test "WebSocket: 16-frame pipelined batch across 8-byte mask and UTF-8 boundarie
     server.request_shutdown(1000)
     await running !!
 }
+
+class WsEventCounters {
+    opened: uint (0)
+    closed: uint (0)
+}
+
+synctest "WebSocket: upgrade_events parks between messages and runs callbacks on coroutines" {
+    let counts: atomic WsEventCounters = .{}
+    let hold_entered = sync.Waker.new() !!
+    let hold_release = sync.Waker.new() !!
+    let handler: atomic fn(http.Request)(http.Response) = fn(req: http.Request) http.Response {
+        return http.WebSocket.upgrade_events(
+            req,
+            fn(ws: http.WebSocket, msg: http.WebSocketMessage) {
+                if msg.is_text && msg.data == "hold" {
+                    hold_entered.wake()
+                    hold_release.wait(5000 * TIME_SCALE)
+                    ws.write("unheld") ! {}
+                    return
+                }
+                if msg.is_text : ws.write(msg.data) ! {}
+                else : ws.write_binary(msg.data) ! {}
+            },
+            on_open: fn(ws: http.WebSocket) {
+                counts.opened++
+            },
+            on_close: fn(ws: http.WebSocket) {
+                counts.closed++
+            }
+        )
+    }
+
+    let server = http.Server.new("127.0.0.1", 19725, handler)
+    let before_parks = http.parks_for_test()
+    let running = co server.start(1)
+    defer hold_release.wake()
+    time.sleep_ms(20)
+
+    let ws1 = http.WebSocket.connect("ws://127.0.0.1:19725/ws") !!
+    let ws2 = http.WebSocket.connect("ws://127.0.0.1:19725/ws") !!
+    time.sleep_ms(20)
+    assert(counts.opened == 2)
+
+    // Roundtrip text, binary, and ping across idle gaps so connections park and wake
+    ws1.write("hello") !!
+    assert((ws1.read() !!).data == "hello")
+    time.sleep_ms(20)
+    ws1.write_binary("\x01\x02\x03") !!
+    let bin = ws1.read() !!
+    assert(!bin.is_text && bin.data == "\x01\x02\x03")
+    ws1.ping("p") !!
+    ws1.write("after-ping") !!
+    assert((ws1.read() !!).data == "after-ping")
+
+    // Coroutine concurrency: ws1 blocks inside on_message while ws2 echoes on the same worker
+    ws1.write("hold") !!
+    assert(hold_entered.wait(2000 * TIME_SCALE))
+    ws2.write("concurrent") !!
+    assert((ws2.read() !!).data == "concurrent")
+    hold_release.wake()
+    assert((ws1.read() !!).data == "unheld")
+
+    // Fragmented message over raw frames
+    let raw = ws_raw_offer(19725, "/ws", "")
+    raw.con.write(ws_frame(1, "ab", true, false) + ws_frame(0, "cd", true)) !!
+    assert(ws_raw_frame(raw) == "\x81abcd")
+    raw.con.close() !!
+
+    #if OS == "linux"
+    assert(http.parks_for_test() > before_parks)
+    #end
+
+    ws1.close(1000, "bye") !!
+    time.sleep_ms(20)
+
+    // ws2 stays parked until server shutdown, which must close it and run on_close
+    assert(server.shutdown(2000))
+    await running !!
+    assert(counts.opened == 3)
+    assert(counts.closed == 3)
+    ws2.close() _
+}

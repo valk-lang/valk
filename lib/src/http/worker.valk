@@ -30,7 +30,7 @@ value BATCH_RATE_WINDOW_MS (100)
 value BATCH_EXPECTED (4)
 // Serving coroutines kept per worker: each drains the ready queue, then waits on its waker for
 // the next batch. When all are busy, temporary ones help out up to SERVE_ACTIVE_MAX
-value SERVE_POOL_MAX (1024)
+value SERVE_POOL_MAX (64)
 value SERVE_ACTIVE_MAX (4096)
 value H2_SERVE_POOL_MAX (32)
 value SPARE_CONNECTIONS (64)
@@ -85,7 +85,7 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     #if URING
     // Plain connections live in this thread's io_uring table when it has one: they do not count
     // against the process's descriptor limit, and wait for their next request on a poll there
-    if !io.use_epoll_backend() && server.direct && !isset(server.tls_context) && io.uring_files() > 0 : worker.side = coro.side_channel()
+    if !io.use_epoll_backend() && server.direct && server.has_plain_listener && io.uring_files() > 0 : worker.side = coro.side_channel()
     worker.direct = isset(worker.side)
     if worker.direct {
         #if TEST
@@ -104,42 +104,28 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     if !worker.direct : worker.parking = true
     #end
 
-    let sock = worker_socket(server, worker_id)
-    let shared_listener = !isset(server.extra_sockets)
-    while server.stopping == 0 {
-        worker.tick()
-        if shared_listener && !worker_may_accept(worker.connections, server.connections, server.worker_count) {
-            time.sleep_ms(1)
-            continue
+    let accept_tasks = Array[co()].new()
+    let h3_tasks = Array[co()].new()
+    let l: ?atomic ServerListenerData = server.listeners
+    let is_first = true
+    while isset(l) {
+        let ql = listener_worker_quic(l, worker_id)
+        if isset(ql) {
+            let quic_l = ql
+            h3_tasks.append(co h3_worker_run(server, quic_l))
         }
-        let netcon = worker.accept(sock) ! {
-            if server.stopping != 0 || E == .io(.closed) : break
-            if E == .io(.timeout) : continue
-            if E == .max_connections {
-                // Out of file descriptors: close the connection idle the longest, give its
-                // coroutine a moment to release the descriptor, then accept again
-                if worker.evict_idle() {
-                    time.sleep_ms(1)
-                    continue
-                }
-                time.sleep_ms(100)
-                continue
-            }
-            #if TEST
-            panic("HTTP Server failed to accept a connection")
-            #else
-            println("[x] Failed to accept")
-            continue
-            #end
+        if !is_first {
+            let extra_l = l
+            accept_tasks.append(co worker.accept_loop(extra_l, worker_id))
         }
-        worker.handle(netcon)
+        is_first = false
+        l = l.next
     }
 
-    if --server.acceptors == 0 {
-        server.socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-        close_extra_sockets(server.extra_sockets)
-    }
+    worker.accept_loop(server.listeners, worker_id)
+    each accept_tasks as task : await task
     worker.drain()
+    each h3_tasks as task : await task
     worker.return_body_room()
     worker.ended = true
     while true {
@@ -178,8 +164,8 @@ class Worker {
     wake_window_count: uint (0)
     wake_window_start: uint (0)
     wake_rate: uint (0)
-    // Output buffer storage of parked connections, for the connections that wake; a
-    // connection waiting for its next request holds none. The holders are emptied buffers
+    // Input/output buffer storage of parked and idle connections; a waiting connection holds none
+    spare_inputs: Array[ByteBuffer] (.{})
     spare_outputs: Array[ByteBuffer] (.{})
     empty_holders: Array[ByteBuffer] (.{})
     spare_connections: Array[Connection] (.{})
@@ -261,10 +247,46 @@ class Worker {
         return gc.gc.mem_usage_thread >= IDLE_RELEASE || this.mem_held >= this.mem_released + IDLE_RELEASE
     }
 
-    fn accept(sock: atomic net.TcpServer) net.TcpConnection !net.NetError {
+    fn accept_loop(listener: atomic ServerListenerData, worker_id: uint) {
+        let server = this.server
+        let sock = listener_worker_socket(listener, worker_id)
+        let shared_listener = !isset(listener.extra_sockets)
+        let use_direct = this.direct && !isset(listener.tls_context)
+        while server.stopping == 0 {
+            this.tick()
+            if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) {
+                time.sleep_ms(1)
+                continue
+            }
+            let netcon = this.accept(sock, use_direct) ! {
+                if server.stopping != 0 || E == .io(.closed) : break
+                if E == .io(.timeout) : continue
+                if E == .max_connections {
+                    if this.evict_idle() {
+                        time.sleep_ms(1)
+                        continue
+                    }
+                    time.sleep_ms(100)
+                    continue
+                }
+                #if TEST
+                panic("HTTP Server failed to accept a connection")
+                #else
+                println("[x] Failed to accept")
+                continue
+                #end
+            }
+            this.handle(netcon, listener)
+        }
+        if --server.acceptors == 0 {
+            close_all_listeners(server.listeners)
+        }
+    }
+
+    fn accept(sock: atomic net.TcpServer, use_direct: bool) net.TcpConnection !net.NetError {
         let timeout_ms = this.accept_timeout_ms()
         #if URING
-        if this.direct {
+        if use_direct {
             let ring = this.accept_ring()
             let accepted = sock.accept_direct(timeout_ms, ring) ! {
                 // A full table: the next ring, made when there is none
@@ -305,7 +327,7 @@ class Worker {
     }
     #end
 
-    fn handle(netcon: net.TcpConnection) {
+    fn handle(netcon: net.TcpConnection, listener: atomic ServerListenerData) {
         let server = this.server
         // Reads wait without a timer of their own: `tick` interrupts them at their deadline
         netcon.set_timeouts(0, server.write_timeout_ms)
@@ -338,6 +360,7 @@ class Worker {
         let pooled = this.spare_connections.pop_last() !? null
         let http_con: Connection = @undefined
         if isset(pooled) {
+            pooled.listener = listener
             pooled.netcon = netcon
             pooled.fd = fd
             pooled.slot = slot
@@ -373,11 +396,15 @@ class Worker {
             pooled.body_window_start = 0
             pooled.body_window_bytes = 0
             pooled.h2 = null
+            pooled.ws = null
+            pooled.ws_on_message = null
+            pooled.ws_on_close = null
             http_con = pooled
         } else {
             let input = ByteBuffer.new(0)
             http_con = Connection {
                 worker: this,
+                listener: listener,
                 netcon: netcon,
                 fd: fd,
                 slot: slot,
@@ -447,6 +474,10 @@ class Worker {
         let retry = usage >= IDLE_RELEASE && now >= this.idle_retry_at && (changed || this.removed > 0)
         if !burst && !retry : return
         output_pool.clear()
+        ws_clear_pools()
+        this.spare_inputs.clear()
+        this.spare_outputs.clear()
+        this.empty_holders.clear()
         this.spare_connections.clear()
         gc.release_memory()
         let left = gc.gc.mem_usage_thread
@@ -503,6 +534,7 @@ class Worker {
         let i = this.parked_list.length
         while i-- > 0 {
             let connection = this.parked_at(i) ?! continue
+            if isset(connection.ws) : continue
             let since = connection.idle_since
             if since > 0 && (!isset(victim) || since < victim.idle_since) : victim = connection
         }
@@ -524,8 +556,12 @@ class Worker {
     }
 
     // Moves the storage of the empty `buffer` into `spares`, leaving it the smallest storage
-    fn give_buffer(buffer: ByteBuffer, spares: Array[ByteBuffer]) {
+    fn give_buffer(buffer: ByteBuffer, spares: Array[ByteBuffer], max_size: uint (0)) {
         if buffer.length > 0 || buffer.size <= PARKED_BUFFER_SIZE : return
+        if max_size > 0 && buffer.size > max_size {
+            buffer.release_storage()
+            return
+        }
         let holder = this.empty_holders.pop_last() !? ByteBuffer.new(0)
         holder.swap(buffer)
         // Enough for the connections that are busy at once; storage past that is let go
@@ -550,7 +586,7 @@ class Worker {
     fn park(connection: Connection) bool {
         let fd = connection.fd
         #if URING
-        if this.direct {
+        if connection.netcon.direct {
             // Checking through the ring would yield while the connection counts as parked, and
             // a wake meanwhile would serve it twice: it reads on its coroutine instead
             if connection.input_signaled {
@@ -711,6 +747,9 @@ class Worker {
         @unsafe
         let data = io.recv_buffer_data(ring, bid) ?! return
         let input = connection.input
+        if input.length == 0 && input.size <= PARKED_BUFFER_SIZE {
+            this.take_buffer(input, this.spare_inputs, bytes)
+        }
         input.reserve(bytes)
         mem.copy_bytes(data, input.view_spare(bytes).data, bytes)
         input.skip(bytes)
@@ -811,7 +850,8 @@ class Worker {
     fn serve_ready() {
         while true {
             let connection = this.ready.pop_front() ! break
-            connection.serve()
+            if isset(connection.ws) : connection.serve_ws()
+            else : connection.serve()
         }
     }
     #else
@@ -879,7 +919,8 @@ class Worker {
         connection.parked = false
         connection.deadline_ms = 0
         connection.idle_since = 0
-        connection.finish()
+        if isset(connection.ws) : connection.finish_ws()
+        else : connection.finish()
         #if TEST
         // What a sweep does when it finds the connection again while its close yields
         if finish_again_for_test : connection.finish()
@@ -1016,7 +1057,7 @@ class Worker {
         if !client.polled : return
         client.polled = false
         #if URING
-        if this.direct {
+        if client.netcon.direct {
             // Before the close: an armed receive keeps the socket of a closed slot alive
             io.cancel_side(client.netcon.direct_ring, this.poll_payload(client.slot))
             return
@@ -1029,7 +1070,7 @@ class Worker {
     // A connection of ring `ring` closed
     fn release_ring(netcon: net.TcpConnection) {
         #if URING
-        if !this.direct : return
+        if !netcon.direct : return
         let ring = netcon.direct_ring
         let held = this.ring_connections.get(ring) !? 0
         // A ring marked full counts again from its table size

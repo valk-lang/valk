@@ -116,7 +116,7 @@ class H2Connection {
         let conn_body_limit = settings.max_buffered_body_size == 0 ? uint.$max : settings.max_buffered_body_size
         return SELF {
             owner: owner,
-            alt_svc: settings.alt_svc,
+            alt_svc: owner.listener.alt_svc,
             max_conn_body: conn_body_limit,
             writer: core.Mutex.new() !>,
             session: H2Session {
@@ -471,19 +471,18 @@ class H2Connection {
         if stream.cancelled || this.closed : return
         let method = stream.method
         let target = stream.target
-        let path = target
-        let query = ""
-        target.index_of_byte('?') -> index: {
-            path = target.range(0, index)
-            query = target.range(index + 1, target.bytes - index - 1)
-        }
+        let qpos = target.index_of_byte('?') !? target.bytes
+        let has_query = qpos < target.bytes
+        let path_view = target.view(0, qpos)
+        let query_view = has_query ? target.view(qpos + 1, target.bytes - qpos - 1) : target.view(0, 0)
         let owner = this.owner
-        let request = Request {
+        let server = owner.worker.server
+        let view_handler = server.view_handler
+        let req_view = RequestView {
             method: method
-            path: path
-            query_string: query
-            body_data: body
-            header_data: ""
+            path: path_view
+            query_string: query_view
+            body: body
             h2_fields: stream.fields
             peer_address: owner.peer_address
             client_subject: owner.client_subject
@@ -492,12 +491,17 @@ class H2Connection {
         let response: ?Response = null
         // The static file's metadata, read by the lookup
         let static_info: ?fs.FileInfo = null
-        let server = owner.worker.server
-        if method != "CONNECT" && isset(server.static_dirs) {
-            let found = static_file(server.static_dirs, path)
+        let path_str: ?String = null
+        let query_str: ?String = null
+        if method != "CONNECT" && isset(server.static_dirs) && static_dirs_may_match(server.static_dirs, path_view) {
+            let p = has_query ? target.range(0, qpos) : target
+            path_str = p
+            let found = static_file(server.static_dirs, p)
             if isset(found) {
                 if found.redirect {
-                    response = Response.redirect(static_redirect_location(path, query), 301)
+                    let q = has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : ""
+                    query_str = q
+                    response = Response.redirect(static_redirect_location(p, q), 301)
                 } else {
                     response = Response.file(found.path)
                     static_info = found.info
@@ -505,10 +509,31 @@ class H2Connection {
             }
         }
         if !isset(response) && owner.worker.over_memory() : response = Response.empty(503)
-        if !isset(response) : response = method == "CONNECT" ? Response.empty(501) : server.handler(request)
+        if !isset(response) {
+            if method == "CONNECT" {
+                response = Response.empty(501)
+            } else if isset(view_handler) {
+                response = view_handler(req_view)
+            } else {
+                let p = path_str ?? (has_query ? target.range(0, qpos) : target)
+                let q = query_str ?? (has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : "")
+                let request = Request {
+                    method: method
+                    path: p
+                    query_string: q
+                    body_data: body
+                    header_data: ""
+                    h2_fields: stream.fields
+                    peer_address: owner.peer_address
+                    client_subject: owner.client_subject
+                    client_certificate_sha256: owner.client_certificate_sha256
+                }
+                response = server.handler(request)
+            }
+        }
         if !isset(response) : return
         if stream.cancelled || this.closed : return
-        this.respond(stream, request, response, static_info) ! {
+        this.respond(stream, req_view, response, static_info) ! {
             if !this.closed {
                 this.session.reset_stream(stream.id, 2)
             }
@@ -536,17 +561,19 @@ class H2Connection {
     }
 
     // See `ResponseWriter.file_plan_for`
-    fn file_plan_for(request: Request, status: u16, meta: FileMeta, content_type: String, extra: ?Headers, accept_encoding: String) ?FilePlan {
+    fn file_plan_for(request: RequestView, status: u16, meta: FileMeta, content_type: String, extra: ?Headers, accept_encoding: String) ?FilePlan {
         if status != 200 : return null
-        let get = request.method == "GET"
-        if !get && request.method != "HEAD" : return null
+        let get = request.method.equals("GET")
+        if !get && !request.method.equals("HEAD") : return null
         if isset(extra) && (extra.has("etag") || extra.has("last-modified") || extra.has("content-encoding")) : return null
-        let range = get ? request.header("range") !? "" : ""
-        return file_plan(meta, content_type, this.owner.worker.server.compress, request.header("if-none-match") !? "",
-            request.header("if-modified-since") !? "", range, request.header("if-range") !? "", accept_encoding)
+        let range = get ? (request.header("range") !? "").to_string() : ""
+        let inm = (request.header("if-none-match") !? "").to_string()
+        let ims = (request.header("if-modified-since") !? "").to_string()
+        let ir = (request.header("if-range") !? "").to_string()
+        return file_plan(meta, content_type, this.owner.worker.server.compress, inm, ims, range, ir, accept_encoding)
     }
 
-    fn respond(stream: H2Stream, request: Request, response: Response, known_info: ?fs.FileInfo (null)) !H2Error {
+    fn respond(stream: H2Stream, request: RequestView, response: Response, known_info: ?fs.FileInfo (null)) !H2Error {
         let source = response.stream_reader
         let file: ?fs.FileStream = null
         let body = response.body
@@ -568,7 +595,7 @@ class H2Connection {
             if isset(info) && info.kind != fs.FileKind.directory {
                 content_type = fs.mime_type(fs.extension(path))
                 if isset(extra) : content_type = extra.get("content-type") !? content_type
-                let accept_encoding = request.header("accept-encoding") !? ""
+                let accept_encoding = (request.header("accept-encoding") !? "").to_string()
                 cached = cached_file(path, info)
                 plan = this.file_plan_for(request, status, isset(cached) ? cached.meta : file_meta(info.size, info.modified_time), content_type, extra, accept_encoding)
                 let in_memory = cached
@@ -631,7 +658,7 @@ class H2Connection {
             open_body = false
             if isset(file) && plan.start > 0 : file.seek(plan.start.to(int)) ! throw .protocol
             // A HEAD answer is not compressed only to count its bytes: the length is left out
-            if (plan.zstd || plan.gzip) && isset(file) && request.method == "HEAD" {
+            if (plan.zstd || plan.gzip) && isset(file) && request.method.equals("HEAD") {
                 source = null
                 open_body = true
             } else if (plan.zstd || plan.gzip) && isset(file) {
@@ -652,7 +679,7 @@ class H2Connection {
         if !isset(source) && !isset(plan) && !cached_body && this.owner.worker.server.compress && status != 204 && status != 304 && body.bytes >= GZIP_MIN_SIZE
             && response_gzip_type(content_type) && !(isset(extra) && extra.has("content-encoding")) {
             headers.append(.{ name: "vary", value: "Accept-Encoding" })
-            let accept_enc = request.header("accept-encoding") !? ""
+            let accept_enc = (request.header("accept-encoding") !? "").to_string()
             if request_accepts_zstd(accept_enc) {
                 body = compress.zstd(body, this.owner.worker.server.compress_level)
                 size = body.bytes
@@ -705,7 +732,7 @@ class H2Connection {
             disposition.write("\"")
             headers.append(.{ name: "content-disposition", value: disposition.into_string() })
         }
-        let no_body = request.method == "HEAD" || status == 204 || status == 304 || (size == 0 && !open_body)
+        let no_body = request.method.equals("HEAD") || status == 204 || status == 304 || (size == 0 && !open_body)
         this.session.send_headers(stream, headers, no_body && !has_trailers) !>
         if no_body {
             if has_trailers : this.session.send_trailers(stream, trailers) !>

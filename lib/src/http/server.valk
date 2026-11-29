@@ -205,14 +205,18 @@ class ServerQuicLink {
     next: ?atomic ServerQuicLink
 }
 
-fn start_extra_worker(server: atomic ServerWorkerData, wid: uint) bool {
-    let run: atomic fn()() = fn() { worker(server, wid) }
-    thread.Thread[void].start(run) ! return false
-    return true
+class ServerListenerData {
+    socket: atomic net.TcpServer
+    extra_sockets: ?atomic ServerSocketLink (null)
+    tls_context: ?atomic net.SslServerContext (null)
+    http2: bool (false)
+    alt_svc: String ("")
+    quic_listeners: ?atomic ServerQuicLink (null)
+    next: ?atomic ServerListenerData (null)
 }
 
-fn start_h3_worker(server: atomic ServerWorkerData, listener: atomic net.QuicListener) bool {
-    let run: atomic fn()() = fn() { h3_worker(server, listener) }
+fn start_extra_worker(server: atomic ServerWorkerData, wid: uint) bool {
+    let run: atomic fn()() = fn() { worker(server, wid) }
     thread.Thread[void].start(run) ! return false
     return true
 }
@@ -233,16 +237,143 @@ fn close_extra_sockets(list: ?atomic ServerSocketLink) {
     }
 }
 
-fn worker_socket(server: atomic ServerWorkerData, worker_id: uint) atomic net.TcpServer {
-    if worker_id == 0 : return server.socket
-    let link = server.extra_sockets
+fn close_all_listeners(list: ?atomic ServerListenerData) {
+    let l = list
+    while isset(l) {
+        l.socket.close() ! {}
+        close_extra_sockets(l.extra_sockets)
+        l = l.next
+    }
+}
+
+fn close_all_quic(list: ?atomic ServerListenerData) {
+    let l = list
+    while isset(l) {
+        close_quic_listeners(l.quic_listeners)
+        l = l.next
+    }
+}
+
+fn listener_worker_socket(listener: atomic ServerListenerData, worker_id: uint) atomic net.TcpServer {
+    if worker_id == 0 : return listener.socket
+    let link = listener.extra_sockets
     let left = worker_id - 1
     while isset(link) {
         if left == 0 : return link.socket
         left--
         link = link.next
     }
-    return server.socket
+    return listener.socket
+}
+
+fn listener_worker_quic(listener: atomic ServerListenerData, worker_id: uint) ?atomic net.QuicListener {
+    let link = listener.quic_listeners
+    let left = worker_id
+    while isset(link) {
+        if left == 0 : return link.listener
+        left--
+        link = link.next
+    }
+    return null
+}
+
+fn bind_listener(
+    host: String,
+    port: u16,
+    tls_context: ?atomic net.SslServerContext,
+    tls_cert_file: String,
+    tls_key_file: String,
+    tls_cipher_suites: ?String,
+    tls_client_ca_file: ?String,
+    tls_client_ca_required: bool,
+    http2: bool,
+    http3: bool,
+    alt_svc: ?String,
+    reuse_port: bool,
+    has_fast_handler: bool,
+    show_info: bool,
+    count: uint,
+    next: ?atomic ServerListenerData (null)
+) atomic ServerListenerData !HttpError {
+    if http2 {
+        if has_fast_handler : throw .net(.init)
+        if isset(tls_context) {
+            @unsafe
+            net.SSL_CTX_set_alpn_select_cb(tls_context.ctx, h2_alpn_select, null)
+        }
+    }
+    if http3 {
+        if has_fast_handler || !isset(tls_context) : throw .net(.init)
+    }
+    let socket = net.tcp_server(host, port, reuse_port) !>
+    let bound_port = port
+    if bound_port == 0 {
+        let local_addr = socket.local_address() !? net.SocketAddress {}
+        bound_port = local_addr.port
+    }
+    if show_info {
+        println("[+] Running http server on port " + bound_port)
+    }
+
+    let extra_sockets: ?atomic ServerSocketLink = null
+    #if OS == "linux" || OS == "macos"
+    if reuse_port && bound_port > 0 && count > 1 {
+        each 0 .. (count - 1) as _ {
+            let extra = net.tcp_server(host, bound_port, true) ! break
+            extra_sockets = .{ socket: extra, next: extra_sockets }
+        }
+    }
+    #end
+
+    let h3_listeners: ?atomic ServerQuicLink = null
+    if http3 {
+        let quic_ctx = net.QuicServerContext.new(tls_cert_file, tls_key_file, tls_cipher_suites) ! {
+            socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
+            close_extra_sockets(extra_sockets)
+            throw E
+        }
+        if isset(tls_client_ca_file) {
+            quic_ctx.set_client_ca(tls_client_ca_file, tls_client_ca_required) ! {
+                socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
+                close_extra_sockets(extra_sockets)
+                throw E
+            }
+        }
+        let first_ql = net.QuicListener.new(quic_ctx, host, bound_port, 5000, reuse_port) ! {
+            socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
+            close_extra_sockets(extra_sockets)
+            throw E
+        }
+        h3_listeners = .{ listener: first_ql, next: null }
+        #if OS == "linux" || OS == "macos"
+        if reuse_port && bound_port > 0 && count > 1 {
+            each 0 .. (count - 1) as _ {
+                let extra_ql = net.QuicListener.new(quic_ctx, host, bound_port, 5000, true) ! break
+                h3_listeners = .{ listener: extra_ql, next: h3_listeners }
+            }
+        }
+        #end
+    }
+
+    let alt_svc_val = ""
+    if isset(alt_svc) {
+        let trimmed = alt_svc.trim(" \t")
+        if trimmed.bytes > 0 && response_header_value_is_safe(trimmed) {
+            alt_svc_val = trimmed
+        }
+    } else if http3 && bound_port > 0 {
+        alt_svc_val = "h3=\":" + bound_port + "\"; ma=86400"
+    }
+
+    return ServerListenerData {
+        socket: socket
+        extra_sockets: extra_sockets
+        tls_context: tls_context
+        http2: http2
+        alt_svc: alt_svc_val
+        quic_listeners: h3_listeners
+        next: next
+    }
 }
 
 // Counts the workers update while serving. Padded, so these writes do not share a cache line
@@ -258,10 +389,10 @@ class ServerCounters {
 
 // State shared by the worker threads of one `start()` call
 class ServerWorkerData {
-    socket: atomic net.TcpServer
-    extra_sockets: ?atomic ServerSocketLink (null)
-    tls_context: ?atomic net.SslServerContext
+    listeners: atomic ServerListenerData
+    has_plain_listener: bool (false)
     handler: atomic fn(Request)(Response)
+    view_handler: ?atomic fn(RequestView)(Response) (null)
     fast_handler: ?atomic fn(Context, ResponseWriter)()
     static_dirs: ?atomic ServerStaticDir
     body_limits: ?atomic ServerBodyLimit
@@ -279,8 +410,6 @@ class ServerWorkerData {
     max_buffered_body_size: uint
     max_server_wide_body_size: uint
     max_memory: uint
-    http2: bool (false)
-    alt_svc: String ("")
     compress: bool (false)
     compress_level: uint (HTTP_COMPRESS_LEVEL)
     websocket_compression: bool (false)
@@ -319,8 +448,7 @@ class ServerWorkerData {
         let stop = this.stop
         if isset(stop) : stop.cancel()
         if first {
-            this.socket.close() ! {}
-            close_extra_sockets(this.extra_sockets)
+            close_all_listeners(this.listeners)
         }
     }
 
@@ -365,6 +493,59 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     server.start(worker_count) !>
 }
 
+/// An additional listening endpoint on a `Server`, sharing the server's worker threads,
+/// handler, middleware, static directories and limits.
+///
+/// Created with `Server.add_listener`; configure `tls`, `http2`, `http3` or `alt_svc` before
+/// calling `Server.start`.
++ class Listener {
+    /// The address this listener binds to.
+    ~ host: String
+    /// The port this listener binds to.
+    ~ port: u16
+    /// Enables HTTP/2 on this listener (ALPN with TLS, h2c prior knowledge without TLS).
+    + http2: bool (false)
+    /// Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
+    + http3: bool (false)
+    /// The `Alt-Svc` header advertised on TCP responses from this listener; `null` emits
+    /// `h3=":<port>"; ma=86400` when `http3` is enabled.
+    + alt_svc: ?String (null)
+    - tls_context: ?atomic net.SslServerContext (null)
+    - tls_cert_file: String ("")
+    - tls_key_file: String ("")
+    - tls_cipher_suites: ?String (null)
+    - tls_client_ca_file: ?String (null)
+    - tls_client_ca_required: bool (true)
+
+    /// Serves this listener over TLS with the given PEM certificate and private key files.
+    + fn tls(
+        certificate_file: String,
+        private_key_file: String,
+        min_version: net.TlsVersion (net.TlsVersion.tls_1_2),
+        cipher_list: ?String (null),
+        cipher_suites: ?String (null)
+    ) !HttpError {
+        this.tls_context = net.SslServerContext.new(
+            certificate_file,
+            private_key_file,
+            min_version,
+            cipher_list,
+            cipher_suites
+        ) !>
+        this.tls_cert_file = certificate_file
+        this.tls_key_file = private_key_file
+        this.tls_cipher_suites = cipher_suites
+    }
+
+    /// Asks clients on this listener for a certificate leading to a CA in `ca_file` (mTLS).
+    + fn tls_client_ca(ca_file: String, required: bool (true)) !HttpError {
+        let context = this.tls_context ?! throw .net(.init)
+        context.set_client_ca(ca_file, required) !>
+        this.tls_client_ca_file = ca_file
+        this.tls_client_ca_required = required
+    }
+}
+
 /// A multi-threaded HTTP/1.1 server, with optional TLS, HTTP/2 and HTTP/3.
 ///
 /// Configure the public fields, then call `start`. A server can be started once.
@@ -393,12 +574,14 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     + max_connections: uint
     handler: atomic fn(Request)(Response) (handler_default)
     - middlewares: Array[atomic fn(Request, atomic fn(Request)(Response))(Response)] (.{})
+    view_handler: ?atomic fn(RequestView)(Response) (null)
     fast_handler: ?atomic fn(Context, ResponseWriter)()
     - tls_cert_file: String ("")
     - tls_key_file: String ("")
     - tls_cipher_suites: ?String (null)
     - tls_client_ca_file: ?String (null)
     - tls_client_ca_required: bool (true)
+    - extra_listeners: Array[Listener] (.{})
     -+ static_dirs: Array[String] (.{})
     -+ static_indexes: Array[String] (.{})
     -+ static_prefixes: Array[String] (.{})
@@ -519,9 +702,29 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
         }
     }
 
+    /// Adds another listening address and port that shares this server's worker threads,
+    /// handler, middleware, static directories and limits.
+    ///
+    /// Configure `tls`, `http2`, `http3` or `alt_svc` on the returned `Listener` before
+    /// calling `start`.
+    + fn add_listener(host: String, port: u16) Listener {
+        let listener = Listener { host: host, port: port }
+        this.extra_listeners.append(listener)
+        return listener
+    }
+
     /// Sets the handler that answers each request.
     + fn handle(handler: atomic fn(Request)(Response)) {
         this.handler = handler
+    }
+
+    /// Sets a zero-copy handler receiving a non-escaping `RequestView` borrowing directly
+    /// from the connection buffer, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
+    ///
+    /// Used instead of the regular `Request` handler when set. Call `req.to_request()` or
+    /// copy slices when request data needs to outlive the handler call.
+    + fn handle_view(handler: atomic fn(RequestView)(Response)) {
+        this.view_handler = handler
     }
 
     /// Wraps the handler in `middleware`, which runs for every request that reaches the
@@ -639,28 +842,6 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     /// from then on.
     + fn start(worker_count: uint (0)) void !HttpError {
         if isset(this.run) : throw .net(.init)
-        if this.http2 {
-            if isset(this.fast_handler) : throw .net(.init)
-            let context = this.tls_context
-            if isset(context) {
-                @unsafe
-                net.SSL_CTX_set_alpn_select_cb(context.ctx, h2_alpn_select, null)
-            }
-        }
-        if this.http3 {
-            if isset(this.fast_handler) || !isset(this.tls_context) : throw .net(.init)
-        }
-        let socket = net.tcp_server(this.host, this.port, this.reuse_port) !>
-        let bound_port = this.port
-        if bound_port == 0 {
-            let local_addr = socket.local_address() !? net.SocketAddress {}
-            bound_port = local_addr.port
-        }
-        let done: atomic core.Mutex = .new() ! {
-            socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-            throw .net(.init)
-        }
-        done.lock()
 
         // SIGPIPE
         core.signal_ignore(13)
@@ -677,54 +858,66 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
             count = 128
         }
 
+        let has_fast = isset(this.fast_handler)
+        let primary = bind_listener(
+            this.host,
+            this.port,
+            this.tls_context,
+            this.tls_cert_file,
+            this.tls_key_file,
+            this.tls_cipher_suites,
+            this.tls_client_ca_file,
+            this.tls_client_ca_required,
+            this.http2,
+            this.http3,
+            this.alt_svc,
+            this.reuse_port,
+            has_fast,
+            this.show_info,
+            count
+        ) !>
+        let listeners_head = primary
+        let listener_count: uint = 1
+        let has_plain = !isset(this.tls_context)
+
+        each this.extra_listeners as extra {
+            let bound = bind_listener(
+                extra.host,
+                extra.port,
+                extra.tls_context,
+                extra.tls_cert_file,
+                extra.tls_key_file,
+                extra.tls_cipher_suites,
+                extra.tls_client_ca_file,
+                extra.tls_client_ca_required,
+                extra.http2,
+                extra.http3,
+                extra.alt_svc,
+                this.reuse_port,
+                has_fast,
+                this.show_info,
+                count,
+                listeners_head
+            ) ! {
+                close_all_listeners(listeners_head)
+                close_all_quic(listeners_head)
+                throw E
+            }
+            listeners_head = bound
+            listener_count++
+            if !isset(extra.tls_context) : has_plain = true
+        }
+
         if this.show_info {
-            println("[+] Running http server on port " + bound_port)
             println("[+] Worker count: " + count)
         }
 
-        let extra_sockets: ?atomic ServerSocketLink = null
-        #if OS == "linux" || OS == "macos"
-        if this.reuse_port && bound_port > 0 && count > 1 {
-            each 0 .. (count - 1) as _ {
-                let extra = net.tcp_server(this.host, bound_port, true) ! break
-                extra_sockets = .{ socket: extra, next: extra_sockets }
-            }
+        let done: atomic core.Mutex = .new() ! {
+            close_all_listeners(listeners_head)
+            close_all_quic(listeners_head)
+            throw .net(.init)
         }
-        #end
-
-        let h3_listeners: ?atomic ServerQuicLink = null
-        let h3_count: uint = 0
-        if this.http3 {
-            let quic_ctx = net.QuicServerContext.new(this.tls_cert_file, this.tls_key_file, this.tls_cipher_suites) ! {
-                socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-                close_extra_sockets(extra_sockets)
-                throw E
-            }
-            let ca = this.tls_client_ca_file
-            if isset(ca) {
-                quic_ctx.set_client_ca(ca, this.tls_client_ca_required) ! {
-                    socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-                    close_extra_sockets(extra_sockets)
-                    throw E
-                }
-            }
-            let first_ql = net.QuicListener.new(quic_ctx, this.host, bound_port, 5000, this.reuse_port) ! {
-                socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-                close_extra_sockets(extra_sockets)
-                throw E
-            }
-            h3_listeners = .{ listener: first_ql, next: null }
-            h3_count = 1
-            #if OS == "linux" || OS == "macos"
-            if this.reuse_port && bound_port > 0 && count > 1 {
-                each 0 .. (count - 1) as _ {
-                    let extra_ql = net.QuicListener.new(quic_ctx, this.host, bound_port, 5000, true) ! break
-                    h3_listeners = .{ listener: extra_ql, next: h3_listeners }
-                    h3_count++
-                }
-            }
-            #end
-        }
+        done.lock()
 
         let static_dirs: ?atomic ServerStaticDir = null
         each this.static_dirs as path, i {
@@ -771,22 +964,11 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
             }
         }
 
-        let alt_svc_val = ""
-        let configured_alt_svc = this.alt_svc
-        if isset(configured_alt_svc) {
-            let trimmed = configured_alt_svc.trim(" \t")
-            if trimmed.bytes > 0 && response_header_value_is_safe(trimmed) {
-                alt_svc_val = trimmed
-            }
-        } else if this.http3 && bound_port > 0 {
-            alt_svc_val = "h3=\":" + bound_port + "\"; ma=86400"
-        }
-
         let server: atomic ServerWorkerData = .{
-            socket: socket
-            extra_sockets: extra_sockets
-            tls_context: this.tls_context
+            listeners: listeners_head
+            has_plain_listener: has_plain
             handler: server_handler_chain(this.handler, this.middlewares)
+            view_handler: this.view_handler
             fast_handler: this.fast_handler
             static_dirs: static_dirs
             body_limits: body_limits
@@ -804,39 +986,34 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
             max_buffered_body_size: max_buffered_body_size
             max_server_wide_body_size: this.max_server_wide_body_size
             max_memory: this.max_memory
-            http2: this.http2
-            alt_svc: alt_svc_val
             compress: this.compress
             compress_level: this.compress_level
             websocket_compression: this.websocket_compression
             websocket_compression_level: this.websocket_compression_level
             websocket_compression_min_size: this.websocket_compression_min_size
             stop: sync.CancelToken.new() !? null
-            workers: count + h3_count
+            workers: count
             worker_count: count.to(uint)
-            acceptors: count.to(uint)
+            acceptors: count * listener_count
             done: done
         }
         if this.stop_on_signal {
             let timeout = this.stop_on_signal_timeout_ms
             let stop: atomic fn()() = fn() { server.request_shutdown(timeout) }
             signal.on(signal.Signal.interrupt, stop) ! {
-                socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-                close_extra_sockets(extra_sockets)
-                close_quic_listeners(h3_listeners)
+                close_all_listeners(listeners_head)
+                close_all_quic(listeners_head)
                 throw .net(.init)
             }
             signal.on(signal.Signal.terminate, stop) ! {
-                socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-                close_extra_sockets(extra_sockets)
-                close_quic_listeners(h3_listeners)
+                close_all_listeners(listeners_head)
+                close_all_quic(listeners_head)
                 throw .net(.init)
             }
             #if OS != "win"
             signal.on(signal.Signal.hangup, stop) ! {
-                socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
-                close_extra_sockets(extra_sockets)
-                close_quic_listeners(h3_listeners)
+                close_all_listeners(listeners_head)
+                close_all_quic(listeners_head)
                 throw .net(.init)
             }
             #end
@@ -856,21 +1033,10 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
                 next_worker_id++
             }
         }
-        let h3_remaining = h3_count
-        let h3_link = h3_listeners
-        while isset(h3_link) && !failed {
-            if !start_h3_worker(server, h3_link.listener) {
-                failed = true
-                close_quic_listeners(h3_link)
-            } else {
-                h3_remaining--
-                h3_link = h3_link.next
-            }
-        }
         if failed {
             // Workers that never started are not waited for; the rest drain
-            server.workers -= (remaining + h3_remaining)
-            server.acceptors -= remaining
+            server.workers -= remaining
+            server.acceptors -= remaining * listener_count
             server.request_shutdown(0)
         }
 
