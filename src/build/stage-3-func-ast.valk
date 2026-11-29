@@ -59,6 +59,7 @@ fn parse_func_ast(func: Func) !Error {
     if scope.must_return && !scope.did_return && !scope.must_exit && !scope.must_throw {
         body.error("Missing 'return' statement")
     }
+    func_check_local_returns(func) !>
     if !func.is_local_check : func_record_isolation(func)
     warn_unused_decls(func)
     warn_params_could_be_local(func)
@@ -89,6 +90,9 @@ fn func_release_ast(func: Func, exps: Array[Exp]) {
     func.all_decls = .{}
     func.buffer_pool = .{}
     func.buffers_used = .{}
+    func.local_returns = null
+    func.local_assign_decls = null
+    func.local_assign_values = null
     func.test_entry_decl = null
     func.test_submit = null
 }
@@ -518,6 +522,66 @@ fn decl_track_value(decl: Decl, value: Value) {
     decl.escape_origins = value_escape_origins(value)
 }
 
+fn func_record_local_assign(func: Func, decl: Decl, value: Value) {
+    let decls = func.local_assign_decls
+    let values = func.local_assign_values
+    if !isset(decls) || !isset(values) {
+        let dlist = Array[Decl]{}
+        let vlist = Array[Value]{}
+        func.local_assign_decls = dlist
+        func.local_assign_values = vlist
+        decls = dlist
+        values = vlist
+    }
+    decls.append(decl)
+    values.append(value)
+}
+
+// Verify every return of a function returning a `local` borrow or `local struct`
+// only references caller-provided or owned storage, never this function's own frame.
+fn func_check_local_returns(func: Func) !Error {
+    if !func.get_rett().has_borrowed_refs() : return
+    let rets = func.local_returns ?! return
+    if rets.length == 0 : return
+
+    each func.args as arg {
+        let t = arg.decl.type
+        let nn = t.get_non_nullable()
+        if t.has_borrowed_refs() || nn.is_fat_borrow() || nn.kind == TYPE.ref_of {
+            arg.decl.lent_from_args = true
+        }
+    }
+    each func.all_decls as decl {
+        if !decl.is_arg && decl.has_local_init && decl.type.has_borrowed_refs() {
+            decl.lent_from_args = true
+        }
+    }
+
+    let assign_decls = func.local_assign_decls
+    let assign_values = func.local_assign_values
+    if isset(assign_decls) && isset(assign_values) {
+        let changed = true
+        while changed {
+            changed = false
+            each assign_decls as decl, i {
+                if !decl.lent_from_args : continue
+                let rhs = assign_values.get(i) ! continue
+                if !value_lent_from_args(rhs) {
+                    decl.lent_from_args = false
+                    changed = true
+                }
+            }
+        }
+    }
+
+    each rets as retv {
+        if !value_lent_from_args(retv) {
+            let at = retv.exp ?? func.exp
+            at.error("A 'local' result must come from the parameters; this storage belongs to the function's own frame")
+        }
+    }
+}
+
 // The local whose inline storage holds `value`, an element or field of it
 fn value_inline_storage_decl(value: Value) ?Decl {
     let v: ?Value = value
@@ -681,20 +745,28 @@ fn value_from_return_exp(ctx: Context, scope: Scope, exp: Exp) Value !Error {
             // same reason: what it hands back is reachable from that receiver.
             // That is a view of already-shared data, not a new publication.
             let from_receiver = value_built_from_receiver(retv, func)
-            let shared_view_return = from_receiver && ((func.is_shared_receiver
+            let retv_nn = retv.rett.get_non_nullable()
+            let retv_sub = retv_nn.is_fat_borrow() ? retv_nn.get_sub_type() : null
+            let plain_local_borrow = retv.rett.is_stack_borrow() && !retv_nn.is_mut && isset(retv_sub) && !retv_sub.has_gc_refs()
+            let shared_view_return = (from_receiver || plain_local_borrow) && ((func.is_shared_receiver
                 && rett.get_non_nullable().is_shared
-                && !retv.rett.get_non_nullable().is_shared)
+                && !retv_nn.is_shared)
                 || (func.is_locked_receiver
                 && rett.get_non_nullable().is_locked
-                && !retv.rett.get_non_nullable().is_locked))
+                && !retv_nn.is_locked))
             retv = value_try_convert(retv, scope, ctx, rett, true, rett.get_non_nullable().is_owned_borrow(), false, shared_view_return) !>
             value_check_lock_escape(retv, func.arg_scope, exp) !>
             let at = retv.exp ?? exp
             value_compat_check(rett, retv, at) !>
-            if rett.is_stack_borrow() {
-                if !value_lent_from_args(retv) {
-                    exp.error("A 'local' result must come from the parameters; this storage belongs to the function's own frame")
+            if rett.has_borrowed_refs() {
+                let rets = func.local_returns
+                if !isset(rets) {
+                    let list = Array[Value]{}
+                    func.local_returns = list
+                    rets = list
                 }
+                if !isset(retv.exp) : retv.exp = exp
+                rets.append(retv)
             } else if retv.is_implicit_borrow() {
                 exp.error("An implicit pointer borrow cannot escape through a return: the address would outlive the value")
             }
@@ -1189,7 +1261,7 @@ fn value_assign_to(ctx: Context, scope: Scope, exp: Exp, left: Value, right_exp:
             }
             // Arithmetic on a slot proven non-null takes a plain operand
             let target = op == ASSIGN_OP.set ? left.rett : left.rett.get_non_nullable()
-            right = value_try_convert(right, scope, ctx, target, true, left.type == VAL.decl, allow_shared_unsafe) !>
+            right = value_try_convert(right, scope, ctx, target, true, left.type == VAL.decl || target.has_borrowed_refs(), allow_shared_unsafe) !>
             let at = right.exp ?? exp
             value_compat_check(target, right, at) !>
             if shift : value_validate_constant_integer_op(left, right, assign_value_op(op), at) !>
