@@ -2940,9 +2940,8 @@ s.http2 = true
 s.start() !!
 ```
 
-HTTP/2 uses the same request handlers and responses, with HTTP/1.1 fallback over
-TLS (or cleartext `h2c` prior knowledge when `tls` is not set). It requires the
-regular handler API, not `fast` handlers.
+HTTP/2 uses the same request and direct handlers, with HTTP/1.1 fallback over
+TLS (or cleartext `h2c` prior knowledge when `tls` is not set).
 
 A server can also ask its clients for a certificate (mutual TLS). A client without a valid
 one then cannot connect, and a handler reads who the client is from the request:
@@ -2973,8 +2972,8 @@ not served.
 A handler turns a request into a WebSocket connection with
 `WebSocket.upgrade(req, handler)`: the server sends the `101` response and then
 runs the handler on the connection, which closes when the handler returns. A
-request that is not a WebSocket upgrade gets a `400` instead. Fast handlers use
-`res.send_websocket(ctx, handler)`. `read` returns whole text or binary messages
+request that is not a WebSocket upgrade gets a `400` instead. Direct handlers use
+`res.send_websocket(req, handler)`. `read` returns whole text or binary messages
 and answers pings by itself; `write` sends a text message, `write_binary` a
 binary one, and `close` runs the closing handshake:
 
@@ -3031,7 +3030,7 @@ what was agreed. `headers:` adds response fields such as cookies:
 
 ```rust
 return http.WebSocket.upgrade(req, handler, protocol: "chat.v2", headers: http.Headers { "Set-Cookie" => "session=1" })
-res.send_websocket(ctx, handler, protocol: "chat.v2") // the same for fast handlers
+res.send_websocket(req, handler, protocol: "chat.v2") // the same for direct handlers
 ```
 
 To send one message to many connections, prepare it once with

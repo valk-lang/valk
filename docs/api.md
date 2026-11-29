@@ -3531,8 +3531,10 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 ## Aliases for 'http'
 
 ```js
+type DirectHandler (atomic fn(RequestView, ResponseWriter)())
 // Length in bytes of an HTTP date string (`Sun, 06 Nov 1994 08:49:37 GMT`, 29 bytes).
 + value HTTP_DATE_SIZE (29)
+type RequestHandler (atomic fn(Request)(Response))
 ```
 
 ## Enums for 'http'
@@ -3574,9 +3576,9 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 // Sends a request and returns the final response, following redirects.
 + fn request(method: String, url: String, options: ?Options (null)) ClientResponse !HttpError
 // Creates a `Server` with default settings for `handler` and runs it; see `Server.start`.
-+ fn serve(host: String, port: u16, handler: atomic fn(Request)(Response), worker_count: uint (0)) void !HttpError
-// Like `serve`, with a fast handler that writes straight to a `ResponseWriter`.
-+ fn serve_fast(host: String, port: u16, handler: atomic fn(Context, ResponseWriter)(), worker_count: uint (0)) void !HttpError
++ fn serve(host: String, port: u16, handler: atomic fn(RequestView, ResponseWriter)() | atomic fn(Request)(Response), worker_count: uint (0)) void !HttpError
+// Like `serve`, with a zero-copy direct handler receiving a non-escaping `RequestView` and writing straight to a `ResponseWriter`.
++ fn serve_direct(host: String, port: u16, handler: atomic fn(RequestView, ResponseWriter)(), worker_count: uint (0)) void !HttpError
 ```
 
 ## Classes for 'http'
@@ -3840,6 +3842,27 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 ```
 
 ```js
+// An additional listening endpoint on a `Server`, sharing the server's worker threads, handler, middleware, static directories and limits.
++ class Listener {
+    // The `Alt-Svc` header advertised on TCP responses from this listener; `null` emits `h3=":<port>"; ma=86400` when `http3` is enabled.
+    + alt_svc: ?String
+    // The address this listener binds to.
+    ~ host: String
+    // Enables HTTP/2 on this listener (ALPN with TLS, h2c prior knowledge without TLS).
+    + http2: bool
+    // Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
+    + http3: bool
+    // The port this listener binds to.
+    ~ port: u16
+
+    // Serves this listener over TLS with the given PEM certificate and private key files.
+    + fn tls(certificate_file: String, private_key_file: String, min_version: TlsVersion (net.TlsVersion.tls_1_2), cipher_list: ?String (null), cipher_suites: ?String (null)) void !HttpError
+    // Asks clients on this listener for a certificate leading to a CA in `ca_file` (mTLS).
+    + fn tls_client_ca(ca_file: String, required: bool (true)) void !HttpError
+}
+```
+
+```js
 // A `multipart/form-data` request body with fields and files, for uploads.
 + class Multipart {
     // The separator between the parts; random, so it does not occur in them.
@@ -3989,6 +4012,43 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 ```
 
 ```js
+// A non-escaping zero-copy view of an incoming server request, borrowing directly from the connection buffer for the duration of the handler call.
++ local struct RequestView {
+    // The request body; empty when there is none.
+    + body: local &[u8]
+    // The SHA-256 fingerprint of the client certificate, or `null`.
+    + client_certificate_sha256: ?String
+    // The subject of the certificate the client sent, or `null`.
+    + client_subject: ?String
+    // The request method as sent, such as `GET`.
+    + method: local &[u8]
+    // The path of the request target without the query string, not percent-decoded.
+    + path: local &[u8]
+    // The client's address.
+    + peer_address: SocketAddress
+    // The query string without the leading `?`, not decoded; empty when absent.
+    + query_string: local &[u8]
+
+    // Returns the value of one cookie; throws `LookupError` when absent.
+    + fn cookie(name: String) String !LookupError
+    // Parses the request's `Cookie` header into a new `Map[String]`.
+    + fn cookies() Map[String]
+    // Returns a zero-copy view of the first header called `name` (case-insensitive).
+    + fn header(name: local &[u8]) local &[u8] !LookupError
+    // Parses all request headers into a new `Headers` map.
+    + fn headers() Headers
+    // Parses all query string parameters into a new `Map[String]`.
+    + fn query() Map[String]
+    // Returns the URL-decoded value of query parameter `name`.
+    + fn query_param(name: String) String !LookupError
+    // Returns a zero-copy view of the raw (undecoded) value of query parameter `name`.
+    + fn query_param_raw(name: local &[u8]) local &[u8] !LookupError
+    // Copies the borrowed request data into an owned `Request` that may outlive the handler.
+    + fn to_request() Request
+}
+```
+
+```js
 // A response returned by a server handler.
 + class Response {
     // The response body.
@@ -4038,7 +4098,7 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 ```
 
 ```js
-// Writes the HTTP/1.1 response for one request; passed to `fast` handlers.
+// Writes the response for one request; passed to `direct` handlers.
 + class ResponseWriter {
     // Whether a response has been written for the current request.
     ~ responded: bool
@@ -4053,8 +4113,10 @@ type EnvCloneFn (fnptr(ptr)(ptr))
     + fn send_status(code: u16) void
     // Responds with status `code` and a body streamed from `reader`.
     + fn send_stream(reader: Reader, code: u16 (200), content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null), headers: ?Headers (null)) void
-    // Answers with the WebSocket upgrade and runs `handler` on the connection once the response is sent; the fast-handler form of `WebSocket.upgrade`.
-    + fn send_websocket(context: Context, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
+    // Answers with the WebSocket upgrade and runs `handler` on the connection once the response is sent; the direct-handler form of `WebSocket.upgrade`.
+    + fn send_websocket(req: RequestView, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
+    // Answers with the WebSocket upgrade in event mode (parked between messages, callbacks dispatched on pooled coroutines); the direct-handler form of `WebSocket.upgrade_events`.
+    + fn send_websocket_events(req: RequestView, on_message: fn(WebSocket, WebSocketMessage)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
 }
 ```
 
@@ -4068,6 +4130,8 @@ type EnvCloneFn (fnptr(ptr)(ptr))
     + fn clone() Route[T]
     // Returns the value of one `@name` part (or `*` for a wildcard part) from `path`, like `params(path, decode).get(name)` without extracting the other parts.
     + fn param(path: String, name: String, decode: bool (true)) String !LookupError
+    // Returns a zero-copy slice of one `@name` part from borrowed `path` (not percent-decoded).
+    + fn param_view(path: local &[u8], name: local &[u8]) local &[u8] !LookupError
     // Returns the values of the route's `@name` parts, taken from `path`, and the rest of the path matched by a `*` part under the name `*`.
     + fn params(path: String, decode: bool (true)) Map[String]
 }
@@ -4084,6 +4148,8 @@ type EnvCloneFn (fnptr(ptr)(ptr))
     + fn clone() Router[T]
     // Returns the route that matches `method` and `path`.
     + fn find(method: String, path: String) Route[T] !LookupError
+    // Returns the route that matches borrowed `method` and `path` slices without allocating.
+    + fn find_view(method: local &[u8], path: local &[u8]) Route[T] !LookupError
     // Creates an empty router; also backs `Router[T]{}` and default construction.
     + static fn new() Router[T]
 }
@@ -4145,16 +4211,18 @@ type EnvCloneFn (fnptr(ptr)(ptr))
     // How long each socket write may take, in milliseconds.
     + write_timeout_ms: uint
 
+    // Adds another listening address and port that shares this server's worker threads, handler, middleware, static directories and limits.
+    + fn add_listener(host: String, port: u16) Listener
     // Wraps the handler in `middleware`, which runs for every request that reaches the handler.
     + fn add_middleware(middleware: atomic fn(Request, atomic fn(Request)(Response))(Response)) void
     // Serves files from the directory `dir` under `route_prefix` before a request reaches the handler.
     + fn add_static_dir(route_prefix: String, dir: String, index: ?String (null)) void !io:IoError
-    // Sets a fast handler, which is used instead of the regular one.
-    + fn fast(handler: atomic fn(Context, ResponseWriter)()) void
-    // Sets the handler that answers each request.
-    + fn handle(handler: atomic fn(Request)(Response)) void
+    // Sets the handler that answers each request: either a regular `Request -> Response` handler or a zero-copy direct `(RequestView, ResponseWriter)` handler.
+    + fn handle(handler: atomic fn(RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
+    // Sets a zero-copy direct handler receiving a non-escaping `RequestView` and writing directly to a `ResponseWriter`, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
+    + fn handle_direct(handler: atomic fn(RequestView, ResponseWriter)()) void
     // Creates a server for `host` and `port`; nothing is opened until `start`.
-    + static fn new(host: String, port: u16, handler: atomic fn(Request)(Response) (handler_default)) Server
+    + static fn new(host: String, port: u16, handler: atomic fn(RequestView, ResponseWriter)() | atomic fn(Request)(Response) (handler_default)) Server
     // Stops accepting connections and gives in-flight requests `timeout_ms` to finish.
     + fn request_shutdown(timeout_ms: uint (5000)) void
     // Sets the largest accepted request body in bytes for requests whose path matches `route_prefix`; 0 means no limit.
@@ -4202,6 +4270,8 @@ type EnvCloneFn (fnptr(ptr)(ptr))
     + fn set_timeouts(read_timeout_ms: uint, write_timeout_ms: uint) void
     // Answers a server request with the WebSocket upgrade, then runs `handler` on the connection.
     + static fn upgrade(request: Request, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
+    // Answers a server request with the WebSocket upgrade using event callbacks.
+    + static fn upgrade_events(request: Request, on_message: fn(WebSocket, WebSocketMessage)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
     // Sends `text` as one text message; the bytes must be UTF-8.
     + fn write(text: local &[u8]) void !WebSocketError
     // Sends `data` as one binary message.
