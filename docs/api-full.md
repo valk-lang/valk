@@ -15262,9 +15262,9 @@ The type of a JSON value, as reported by `Value.kind`.
 
 ```js
 // Parses JSON text into a `Value`.
-+ fn decode(json: String, max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) Value !ParseError
++ fn decode(json: String | local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) Value !ParseError
 // Parses JSON text directly into `T`, without building an intermediate `Value`.
-+ fn decode_to[T](json: String, max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) T !DecodeError
++ fn decode_to[T](json: String | local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) T !DecodeError
 // Returns the empty value of a kind: `null`, `""`, `false`, `0`, `0.0`, `[]` or `{}`.
 + fn default_value(kind: Kind) Value
 // Returns `data` encoded as JSON text; `pretty` adds newlines and four-space indentation.
@@ -15307,8 +15307,10 @@ of `int`: then it becomes the nearest float, as in JavaScript (`decode_to` into 
 field reads such a number exactly). When an object repeats
 a key, the last value wins. An unpaired `\u` surrogate escape decodes to U+FFFD.
 
-The strings and keys without escapes in the result are views of `json` rather than
-copies, so the input stays in memory while any of them is kept.
+When `json` is a `String`, strings and keys without escapes are zero-copy views of
+`json`, so the input stays in memory while any of them is kept. When `json` is a
+borrowed `local &[u8]`, decoded strings are copied so the result is independent of the
+input buffer.
 
 ### decode_to
 
