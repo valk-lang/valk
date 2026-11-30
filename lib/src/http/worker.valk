@@ -611,11 +611,17 @@ class Worker {
             // A slot past the payload's bits would name another connection: it reads on its coroutine
             if connection.slot + 1 >= (1 << SLOT_BITS) : return false
             if !connection.polled {
-                if !io.recv_direct_select(connection.netcon.direct_ring, fd, this.poll_payload(connection.slot)) : return false
+                let armed = isset(connection.ws)
+                    ? (io.recv_direct_multishot(connection.netcon.direct_ring, fd, this.poll_payload(connection.slot))
+                        || io.recv_direct_select(connection.netcon.direct_ring, fd, this.poll_payload(connection.slot)))
+                    : io.recv_direct_select(connection.netcon.direct_ring, fd, this.poll_payload(connection.slot))
+                if !armed : return false
                 connection.polled = true
             }
-            this.unlink(connection)
-            this.link(connection, true)
+            if !connection.in_parked_list {
+                this.unlink(connection)
+                this.link(connection, true)
+            }
             return true
         }
         #end
@@ -644,8 +650,10 @@ class Worker {
             if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, fd, events, connection.slot) != 0 : return false
             connection.polled = true
         }
-        this.unlink(connection)
-        this.link(connection, true)
+        if !connection.in_parked_list {
+            this.unlink(connection)
+            this.link(connection, true)
+        }
         return true
     }
 
@@ -861,14 +869,20 @@ class Worker {
                     if buffered : io.give_recv_buffer(event.ring, bid)
                     continue
                 }
-                connection.polled = false
+                let more = (event.flags & io.IORING_CQE_F_MORE.to(u32)) != 0
+                if !more : connection.polled = false
                 if buffered {
-                    if event.res > 0 : this.take_received(connection, event.ring, bid, event.res.to(uint))
+                    if event.res > 0 : this.take_received(connection, event.ring, bid, event.res.to(uint), more)
                     io.give_recv_buffer(event.ring, bid)
                 }
                 // A cancelled receive got nothing
                 if event.res == 0 - ext.ECANCELED : continue
                 if event.res == 0 - ext.ENOBUFS : io.recv_buffer_missed(event.ring)
+                if !connection.parked {
+                    // Multishot delivered more data or EOF while the connection is already active/queued
+                    if event.res <= 0 : connection.input_signaled = true
+                    continue
+                }
                 // Without data (the end, no free buffer, an error) its coroutine reads
                 if isset(connection.ws) : ws_woke++
                 this.wake(connection, now)
@@ -888,14 +902,14 @@ class Worker {
 
     // Copies what the armed receive of a parked connection got into its input, so the buffer
     // goes back to the ring at once
-    fn take_received(connection: Connection, ring: uint, bid: uint, bytes: uint) {
+    fn take_received(connection: Connection, ring: uint, bid: uint, bytes: uint, multishot_more: bool (false)) {
         @unsafe
         let data = io.recv_buffer_data(ring, bid) ?! return
         let ws = connection.ws
         if isset(ws) {
             ws.append_received_raw(data, bytes)
-            connection.recv_bytes = bytes
-            if bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
+            connection.recv_bytes += bytes
+            if !multishot_more && bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
             return
         }
         let input = connection.input
@@ -907,7 +921,7 @@ class Worker {
         input.skip(bytes)
         connection.recv_bytes = bytes
         // A full buffer can leave more input behind
-        if bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
+        if !multishot_more && bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
     }
     #end
 
@@ -935,17 +949,19 @@ class Worker {
     fn wake(connection: Connection, now: uint) {
         // Busy again from here, so the sweep leaves it to its coroutine
         connection.parked = false
-        this.unlink(connection)
-        this.link(connection, false)
         connection.woken = true
         connection.deadline_ms = 0
-        if connection.served : connection.last_gap_ms = now - connection.idle_since
-        connection.idle_since = 0
-        this.ready.push_back(connection)
-        if !this.sweeping_clients {
-            this.sweeping_clients = true
-            co this.sweep_active()
+        if !isset(connection.ws) {
+            this.unlink(connection)
+            this.link(connection, false)
+            if connection.served : connection.last_gap_ms = now - connection.idle_since
+            connection.idle_since = 0
+            if !this.sweeping_clients {
+                this.sweeping_clients = true
+                co this.sweep_active()
+            }
         }
+        this.ready.push_back(connection)
     }
 
     fn sweep_active() {
@@ -1321,6 +1337,10 @@ class Worker {
             let i = this.parked_list.length
             while i-- > 0 {
                 let connection = this.parked_at(i) ?! continue
+                if !connection.parked {
+                    if expired || !connection.active : connection.netcon.interrupt()
+                    continue
+                }
                 this.close_parked(connection)
             }
             each this.clients as connection {
