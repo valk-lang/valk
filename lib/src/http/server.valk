@@ -503,8 +503,8 @@ class ServerCounters {
 class ServerWorkerData {
     listeners: atomic ServerListenerData
     has_plain_listener: bool (false)
-    handler: atomic fn(Request)(Response)
-    direct_handler: ?atomic fn(&RequestView, ResponseWriter)() (null)
+    handler: RequestHandler
+    direct_handler: ?DirectHandler (null)
     static_dirs: ?atomic ServerStaticDir
     body_limits: ?atomic ServerBodyLimit
     show_info: bool
@@ -513,7 +513,7 @@ class ServerWorkerData {
     body_timeout_ms: uint
     write_timeout_ms: uint
     batch_delay_ms: uint
-    direct: bool
+    direct_descriptors: bool
     min_transfer_rate: uint
     max_connections: uint
     max_request_header_size: uint
@@ -572,7 +572,7 @@ class ServerWorkerData {
 }
 
 // `handler` wrapped in `middlewares`, the first one outermost
-fn server_handler_chain(handler: atomic fn(Request)(Response), middlewares: Array[atomic fn(Request, atomic fn(Request)(Response))(Response)]) atomic fn(Request)(Response) {
+fn server_handler_chain(handler: RequestHandler, middlewares: Array[atomic fn(Request, RequestHandler)(Response)]) RequestHandler {
     let chain = handler
     let i = middlewares.length
     while i > 0 {
@@ -583,25 +583,16 @@ fn server_handler_chain(handler: atomic fn(Request)(Response), middlewares: Arra
     return chain
 }
 
-fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Response), next: atomic fn(Request)(Response)) atomic fn(Request)(Response) {
+fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: RequestHandler) RequestHandler {
     return fn(req: Request) Response {
         return middleware(req, next)
     }
 }
 
-/// Creates a `Server` with default settings for `handler` and runs it; see `Server.start`.
+/// Creates a `Server` with default settings for `handler` and runs it; see `Server.start`
+/// and `Server.handle`.
 + fn serve(host: String, port: u16, handler: RequestHandler | DirectHandler, worker_count: uint (0)) void !HttpError {
     Server.new(host, port, handler).start(worker_count) !>
-}
-
-/// Like `serve`, with a zero-copy direct handler receiving a non-escaping `RequestView`
-/// and writing straight to a `ResponseWriter`.
-///
-/// Skips allocating `Request` and `Response` per call and works across HTTP/1.1, HTTPS,
-/// HTTP/2 and HTTP/3.
-+ fn serve_direct(host: String, port: u16, handler: DirectHandler, worker_count: uint (0)) void !HttpError {
-    let server = Server.new(host, port, handler)
-    server.start(worker_count) !>
 }
 
 /// An additional listening endpoint on a `Server`, sharing the server's worker threads,
@@ -683,9 +674,9 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     /// has waited longest for its next request is closed to make room. Without an idle
     /// connection to close, a connection beyond the limit is answered with 503 and closed.
     + max_connections: uint
-    handler: atomic fn(Request)(Response) (handler_default)
-    - middlewares: Array[atomic fn(Request, atomic fn(Request)(Response))(Response)] (.{})
-    direct_handler: ?atomic fn(&RequestView, ResponseWriter)() (null)
+    handler: RequestHandler (handler_default)
+    - middlewares: Array[atomic fn(Request, RequestHandler)(Response)] (.{})
+    direct_handler: ?DirectHandler (null)
     - tls_cert_file: String ("")
     - tls_key_file: String ("")
     - tls_cipher_suites: ?String (null)
@@ -735,13 +726,10 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     /// Enables HTTP/2: negotiated through ALPN with HTTP/1.1 as fallback when `tls` is
     /// configured, or cleartext HTTP/2 (`h2c` prior knowledge) with HTTP/1.1 as fallback
     /// without `tls`.
-    ///
-    /// Requires the regular handler; `start` fails with `init` when a `fast` handler is set.
     + http2: bool (false)
     /// Enables HTTP/3 over QUIC (UDP) on the same port alongside the TCP listener.
     ///
-    /// Requires `tls` and the regular handler; `start` fails with `init` without `tls` or
-    /// when a `fast` handler is set.
+    /// Requires `tls`; `start` fails with `init` without it.
     + http3: bool (false)
     /// The `Alt-Svc` header advertised on TCP (HTTP/1.1 and HTTP/2) responses.
     ///
@@ -798,13 +786,12 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     /// holds, and waiting connections receive into a buffer pool the kernel fills. Such a
     /// socket has no descriptor number: its local address and socket options are not
     /// available. Ignored with TLS, on other systems and on kernels before 5.19.
-    + direct: bool (direct_default())
+    + direct_descriptors: bool (direct_descriptors_default())
 
     /// Creates a server for `host` and `port`; nothing is opened until `start`.
     ///
-    /// Accepts either a regular `Request -> Response` handler or a zero-copy direct
-    /// `(RequestView, ResponseWriter)` handler. The default handler answers every
-    /// request with "Hello world!".
+    /// `handler` is a regular or a direct handler, see `handle`. The default handler
+    /// answers every request with "Hello world!".
     + static fn new(host: String, port: u16, handler: RequestHandler | DirectHandler (handler_default)) Server {
         let s = Server {
             host: host,
@@ -826,8 +813,14 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
         return listener
     }
 
-    /// Sets the handler that answers each request: either a regular `Request -> Response`
-    /// handler or a zero-copy direct `(RequestView, ResponseWriter)` handler.
+    /// Sets the handler that answers each request: a regular handler that gets a `Request`
+    /// and returns a `Response`, or a direct handler that gets a `&RequestView` and answers
+    /// through a `ResponseWriter`.
+    ///
+    /// A direct handler reads the request from the connection buffer without copying it,
+    /// over HTTP/1.1, HTTPS, HTTP/2 and HTTP/3. The view cannot leave the handler: copy
+    /// what has to stay with `to_string()` or `req.to_request()`. A direct handler that
+    /// does not respond makes the server answer 400.
     + fn handle(handler: RequestHandler | DirectHandler) {
         match handler {
             RequestHandler as h => {
@@ -840,22 +833,12 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
         }
     }
 
-    /// Sets a zero-copy direct handler receiving a non-escaping `RequestView` and writing
-    /// directly to a `ResponseWriter`, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
-    ///
-    /// Used instead of the regular `Request` handler when set. A handler that does not
-    /// respond makes the server answer 400. Call `req.to_request()` or copy slices when
-    /// request data needs to outlive the handler call.
-    + fn handle_direct(handler: DirectHandler) {
-        this.direct_handler = handler
-    }
-
     /// Wraps the handler in `middleware`, which runs for every request that reaches the
     /// handler.
     ///
     /// It gets the request and `next`, the rest of the chain: it can answer by itself, or
     /// call `next(req)` and change or inspect the response, for logging, authentication or
-    /// CORS headers. Middleware added first runs first. Static files and a `direct` handler
+    /// CORS headers. Middleware added first runs first. Static files and a direct handler
     /// are served without it.
     ///
     /// ```valk
@@ -865,7 +848,7 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
     ///     return res
     /// })
     /// ```
-    + fn add_middleware(middleware: atomic fn(Request, atomic fn(Request)(Response))(Response)) {
+    + fn add_middleware(middleware: atomic fn(Request, RequestHandler)(Response)) {
         this.middlewares.append(middleware)
     }
 
@@ -1087,7 +1070,7 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
             body_timeout_ms: this.body_timeout_ms
             write_timeout_ms: this.write_timeout_ms
             batch_delay_ms: this.batch_delay_ms
-            direct: this.direct
+            direct_descriptors: this.direct_descriptors
             min_transfer_rate: this.min_transfer_rate
             max_connections: this.max_connections
             max_request_header_size: this.max_request_header_size
@@ -1201,7 +1184,7 @@ fn server_wrap(middleware: atomic fn(Request, atomic fn(Request)(Response))(Resp
 }
 
 // Off unless asked for; test builds take it from VALK_TEST_HTTP_DIRECT, so the suite runs both ways
-fn direct_default() bool {
+fn direct_descriptors_default() bool {
     #if TEST
     let value = core.getenv("VALK_TEST_HTTP_DIRECT") ! return false
     return value == "1"

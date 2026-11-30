@@ -103,7 +103,7 @@ test: $(TEST_COMPILER)
 	$(TEST_COMPILER) build ./tests $(TEST_FLAGS) $(FLAGS) -o ./debug/test-core$(EXE_SUFFIX)
 	./debug/test-core$(EXE_SUFFIX)
 
-# The HTTP and TCP tests again with direct descriptors (`http.Server.direct`, Linux only)
+# The HTTP and TCP tests again with direct descriptors (`http.Server.direct_descriptors`, Linux only)
 # Direct descriptors exist on Linux only; elsewhere this would rerun the same tests
 test-http-direct: test
 ifeq ($(HOST_SYSTEM),Linux)
