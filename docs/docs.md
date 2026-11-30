@@ -2966,7 +2966,8 @@ A `RequestView` is a [local struct](#local-structs), so it cannot be kept after
 the handler returns: copy a view with `to_string()`, or the whole request with
 `req.to_request()`. The writer answers with `send`, `send_status`, `send_file`,
 `send_stream` or `send_response(response)` for a ready `Response`; only the
-first call counts, and a handler that sends nothing gives a 400. A router
+first call counts, and a handler that sends nothing gives a 400. `send` also
+takes `headers` and `trailers`; trailers go out over HTTP/2 and HTTP/3. A router
 takes the views as they are: `router.find(req.method, req.path)`, then
 `route.param(req.path, name)` or `route.param_view(req.path, name)` for the
 part as it was sent. Middleware does not run for a direct handler.

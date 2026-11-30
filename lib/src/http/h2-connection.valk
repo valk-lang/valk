@@ -26,6 +26,18 @@ fn h2_uint_str(n: uint) String $inline {
     return n.to_string()
 }
 
+// The trailer fields to send, or null for none. Fills `list`, which must not be a shared
+// scratch list when the caller can yield before it sends them
+fn h2_trailer_fields(from: ?Headers, list: Array[HpackField]) ?Array[HpackField] {
+    if !isset(from) : return null
+    each from as value, name {
+        if response_header_is_framing(name) : continue
+        let field = HpackField { name: h2_lower_name(name), value: value, never_index: true }
+        if h2_regular_field(field) : list.append(field)
+    }
+    return list.length > 0 ? list : null
+}
+
 fn h2_lower_name(name: String) String $inline {
     let i: uint = 0
     let len = name.bytes
@@ -626,19 +638,23 @@ class H2Connection {
     // Emits headers + body straight into `session.out_buf`; if flow control requires
     // yielding, copies only the remaining tail into `rw.output` before yielding so a
     // caller's thread-local scratch buffer can never be clobbered.
-    fn respond_direct_body(stream: H2Stream, body: local &[u8], code: u16, content_type: String, extra: ?Headers, rw: ResponseWriter) {
+    fn respond_direct_body(stream: H2Stream, body: local &[u8], code: u16, content_type: String, extra: ?Headers, rw: ResponseWriter, trailer_headers: ?Headers) {
         if stream.cancelled || this.closed : return
-        this.respond_direct_body_inner(stream, body, code, content_type, extra, rw) ! {
+        this.respond_direct_body_inner(stream, body, code, content_type, extra, rw, trailer_headers) ! {
             if !this.closed {
                 this.session.reset_stream(stream.id, 2)
             }
         }
     }
 
-    fn respond_direct_body_inner(stream: H2Stream, body: local &[u8], code: u16, content_type: String, extra: ?Headers, rw: ResponseWriter) !H2Error {
+    fn respond_direct_body_inner(stream: H2Stream, body: local &[u8], code: u16, content_type: String, extra: ?Headers, rw: ResponseWriter, trailer_headers: ?Headers) !H2Error {
         let status = code
         if status < 200 || status > 599 : status = 500
         let size = body.length
+        // The scratch list holds until the first yield, which is after the trailers below
+        h2_resp_trailers.clear()
+        let trailers = h2_trailer_fields(trailer_headers, h2_resp_trailers)
+        let has_trailers = isset(trailers)
 
         let headers = h2_resp_headers
         headers.clear()
@@ -682,29 +698,36 @@ class H2Connection {
             headers.append(.{ name: "alt-svc", value: alt_svc })
         }
         let cl: ?uint = null
-        if status != 204 {
+        if status != 204 && !has_trailers {
             if size < 64 : headers.append(.{ name: "content-length", value: h2_small_ints[size] })
             else : cl = size
         }
         let no_body = rw.h2_head || status == 204 || status == 304 || size == 0
-        this.session.send_headers(stream, headers, no_body, cl) !>
-        if no_body : return
+        this.session.send_headers(stream, headers, no_body && !has_trailers, cl) !>
+        if no_body {
+            if isset(trailers) : this.session.send_trailers(stream, trailers) !>
+            return
+        }
         let payload: local &[u8] = isset(compressed) ? compressed.view(0, size) : body
         // Synchronous non-yielding first send: skips copying `body` into `rw.output`.
-        let first = this.session.send_data_view(stream, payload, true) !>
+        let first = this.session.send_data_view(stream, payload, !has_trailers) !>
         if isset(compressed) && compressed.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
         if first == payload.length {
+            if isset(trailers) : this.session.send_trailers(stream, trailers) !>
             if this.session.out_len() >= H2_WRITE_BATCH : this.flush()
             return
         }
-        // Remaining bytes may yield on flow control: copy tail into owned `rw.output` first.
+        // Remaining bytes may yield on flow control: copy the tail into owned `rw.output` and
+        // the trailers into their own list first.
+        if isset(trailers) : trailers = trailers.copy()
         let tail_len = payload.length - first
         let own = rw.output_buffer()
         own.clear()
         rw.reserve_output(tail_len)
         own = rw.output_buffer()
         own.write(payload.view(first, tail_len))
-        this.send_all_data_slice(stream, own.view(0, tail_len), true) !>
+        if !this.send_all_data_slice(stream, own.view(0, tail_len), !has_trailers) !> : return
+        if isset(trailers) : this.session.send_trailers(stream, trailers) !>
     }
 
     // Zero-Response-alloc static file path for HTTP/2 `static_dirs`.
@@ -975,17 +998,10 @@ class H2Connection {
                 h2_file_plan_fields(headers, plan)
             }
         }
+        // Its own list: the body below can wait for the peer while other responses go out
         let trailer_headers = response.trailer_list
-        let trailers = h2_resp_trailers
-        trailers.clear()
-        if isset(trailer_headers) {
-            each trailer_headers as value, name {
-                if response_header_is_framing(name) : continue
-                let field = HpackField { name: h2_lower_name(name), value: value, never_index: true }
-                if h2_regular_field(field) : trailers.append(field)
-            }
-        }
-        let has_trailers = trailers.length > 0
+        let trailers = isset(trailer_headers) ? h2_trailer_fields(trailer_headers, Array[HpackField].new(trailer_headers.length)) : null
+        let has_trailers = isset(trailers)
         let cl: ?uint = null
         if status != 304 || !has_plan {
             if response_content_type_is_safe(content_type) : headers.append(.{ name: "content-type", value: content_type })
@@ -1016,7 +1032,7 @@ class H2Connection {
         let no_body = request.method.equals("HEAD") || status == 204 || status == 304 || (size == 0 && !open_body)
         this.session.send_headers(stream, headers, no_body && !has_trailers, cl) !>
         if no_body {
-            if has_trailers : this.session.send_trailers(stream, trailers) !>
+            if isset(trailers) : this.session.send_trailers(stream, trailers) !>
             return
         }
         if open_body && isset(source) {
@@ -1026,7 +1042,7 @@ class H2Connection {
             while !stream.cancelled && !this.closed {
                 let read = read_body_piece(source, chunk_buf.view_spare(16_384)) ! throw .protocol
                 if read == 0 {
-                    if has_trailers : this.session.send_trailers(stream, trailers) !>
+                    if isset(trailers) : this.session.send_trailers(stream, trailers) !>
                     else if !this.send_all_data_slice(stream, chunk_buf.view_spare(16_384).view(0, 0), true) !> : return
                     if !this.flush() : return
                     return
@@ -1049,11 +1065,11 @@ class H2Connection {
                 if !this.send_all_data_slice(stream, chunk_buf.view_spare(amount).view(0, read), !has_trailers && offset + read == size) !> : return
                 offset += read
             }
-            if has_trailers && !stream.cancelled && !this.closed : this.session.send_trailers(stream, trailers) !>
+            if isset(trailers) && !stream.cancelled && !this.closed : this.session.send_trailers(stream, trailers) !>
             return
         }
         if !this.send_all_data_slice(stream, body.view(0, size), !has_trailers) !> : return
-        if has_trailers : this.session.send_trailers(stream, trailers) !>
+        if isset(trailers) : this.session.send_trailers(stream, trailers) !>
     }
 
     fn wake_window_waiters() {
