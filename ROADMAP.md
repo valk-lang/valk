@@ -4,7 +4,7 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.1
++ Release 0.10.1
 + Standard library (`http`): added per-path request body size limits (`Server.set_max_request_body_size(route_prefix, max_bytes)`) across HTTP/1.1, HTTP/2, and HTTP/3 with longest-prefix matching and path normalization; lowered default `Server.max_request_body_size` from 32 MiB to 2 MiB
 + Language (`local struct`): added `local struct` for non-escaping structs that hold `local` borrows, with implicit local borrows (`&LocalStruct`, `mut &LocalStruct`, `&[LocalStruct]`) and escape checking across returns, error handlers, closures, and heap/global storage
 + Standard library (`http`): added zero-copy `&RequestView` (`local struct`) + `ResponseWriter` direct handlers across HTTP/1.1, HTTPS, HTTP/2, and HTTP/3 (`Server.new`, `Server.handle` and `http.serve` accept `RequestHandler | DirectHandler`; `ResponseWriter.send_response` and `trailers` on `ResponseWriter.send`; `Router.find`, `Router.allowed_methods`, `Route.param` and `Route.params` take byte slices; `Route.param_view`), replacing the previous fast/view handler API; renamed `Server.direct` to `Server.direct_descriptors`; added `Server.add_listener(host, port)` so a single server and worker pool can serve multiple ports and protocols
