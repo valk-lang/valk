@@ -17,15 +17,19 @@ global gzip_scratch: ByteBuffer (.new(4096))
 // A connection keeps an output buffer of this size between responses; a larger one goes
 // back to the thread's pool, so idle connections hold no large buffers
 value OUTPUT_SMALL_SIZE (2048)
-value OUTPUT_POOL_COUNT (16)
+value OUTPUT_POOL_COUNT (128)
 value OUTPUT_POOL_MAX (1024 * 1024)
-// The largest response sent together with the next read (`can_send_with_read`)
+value OUTPUT_POOL_MAX_BYTES (4 * 1024 * 1024)
+// Largest response kept in a connection's output buffer between requests
 value SEND_WITH_READ_MAX (16 * 1024)
+// Largest response sent together with the next read (`can_send_with_read`)
+value SEND_LINK_MAX (64 * 1024)
 // A body in memory up to this size is copied into the output buffer, a larger one is sent from where it is
 value MEMORY_BODY_COPY_MAX (96 * 1024)
 
 // Large output buffers waiting for the next large response on this thread
 global output_pool: Array[ByteBuffer] (.{})
+global output_pool_bytes: uint (0)
 // Small output buffers recycled when a ResponseWriter temporarily takes a large buffer
 global small_output_pool: Array[ByteBuffer] (.{})
 // Pooled ResponseWriters for HTTP/2 and HTTP/3 direct handlers on this thread
@@ -39,7 +43,28 @@ fn take_small_output() ByteBuffer {
 
 fn give_small_output(buf: ByteBuffer) {
     buf.clear()
-    if buf.size <= SEND_WITH_READ_MAX && small_output_pool.length < 64 : small_output_pool.append(buf)
+    if buf.size <= SEND_WITH_READ_MAX && small_output_pool.length < 128 : small_output_pool.append(buf)
+}
+
+fn take_large_output(needed: uint) ?ByteBuffer {
+    let i = output_pool.length
+    while i > 0 {
+        i--
+        let pooled = output_pool[i]
+        if pooled.size < needed : continue
+        output_pool.swap_remove(i)
+        output_pool_bytes -= pooled.size
+        return pooled
+    }
+    return null
+}
+
+fn give_large_output(buf: ByteBuffer) {
+    let sz = buf.size
+    if sz <= OUTPUT_POOL_MAX && output_pool.length < OUTPUT_POOL_COUNT && output_pool_bytes + sz <= OUTPUT_POOL_MAX_BYTES {
+        output_pool.append(buf)
+        output_pool_bytes += sz
+    }
 }
 
 fn take_direct_rw() ResponseWriter {
@@ -262,7 +287,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         let out = this.output
         out.clear()
         if out.size > SEND_WITH_READ_MAX {
-            if out.size <= OUTPUT_POOL_MAX && output_pool.length < OUTPUT_POOL_COUNT : output_pool.append(out)
+            give_large_output(out)
             this.output = take_small_output()
         }
         this.responded = false
@@ -292,7 +317,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         // A buffer that grew for a large response goes back to the pool, so an idle
         // connection keeps a small one
         if out.size > SEND_WITH_READ_MAX {
-            if out.size <= OUTPUT_POOL_MAX && output_pool.length < OUTPUT_POOL_COUNT : output_pool.append(out)
+            give_large_output(out)
             this.output = take_small_output()
         }
         this.output_pos = 0
@@ -320,12 +345,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         let out = this.output
         let needed = out.length + amount
         if needed <= out.size : return
-        let i = output_pool.length
-        while i > 0 {
-            i--
-            let pooled = output_pool[i]
-            if pooled.size < needed : continue
-            output_pool.swap_remove(i)
+        let pooled = take_large_output(needed)
+        if isset(pooled) {
             pooled.write(out)
             give_small_output(out)
             this.output = pooled
@@ -857,7 +878,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.reserve_output(est)
         let buf = this.output
 
-        if code == 200 && !this.close && !this.keep_alive && !compressible && !isset(headers) && this.alt_svc.bytes == 0 {
+        if code == 200 && !this.close && !this.keep_alive && !isset(headers) && this.alt_svc.bytes == 0 {
             if content_type == "text/plain; charset=utf-8" {
                 buf.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
             } else if content_type == "application/json" {
@@ -870,7 +891,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
                 buf.write("\r\nContent-Length: ")
             }
             buf.write_uint_ascii(body.length)
-            buf.write("\r\n\r\n")
+            if compressible : buf.write("\r\nVary: Accept-Encoding\r\n\r\n")
+            else : buf.write("\r\n\r\n")
             if has_body : buf.write(body)
             return
         }
@@ -981,10 +1003,10 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         return this.output.length - this.output_pos
     }
 
-    // A small, fully written response, which may wait to go out with the connection's next read
+    // A fully written response up to SEND_LINK_MAX, which may wait to go out with the connection's next read
     -+ fn can_send_with_read() bool {
         let count = this.count_bytes_to_send()
-        return count > 0 && count <= SEND_WITH_READ_MAX && !isset(this.body_reader) && !isset(this.body_data) && !isset(this.file_response)
+        return count > 0 && count <= SEND_LINK_MAX && !isset(this.body_reader) && !isset(this.body_data) && !isset(this.file_response)
     }
 
     -+ fn unsent_output() &[u8] {
