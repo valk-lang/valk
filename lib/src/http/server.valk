@@ -113,12 +113,109 @@ fn resolve_max_body_size(limits: ?atomic ServerBodyLimit, default_limit: uint, r
     return match_body_limit(limits, default_limit, norm.view())
 }
 
-class StaticMatch {
+struct StaticMatch {
     path: String
     // The file's metadata, when it was read for the match
     info: ?fs.FileInfo (null)
+    // Pre-resolved cache entry when the path hit the worker's file cache
+    cached: ?CachedFile (null)
     // A directory's index asked for without the trailing slash: redirect first
     redirect: bool
+}
+
+global static_decode_buf: ByteBuffer (.new(256))
+global static_path_scratch: ByteBuffer (.new(256))
+
+fn slice_has_byte(data: local &[u8], target: u8) bool $inline {
+    return (data.index_of_byte(target) !? data.length) < data.length
+}
+
+fn slice_has_pair(data: local &[u8], a: u8, b: u8) bool $inline {
+    let i: uint = 0
+    let len = data.length
+    while i + 1 < len {
+        if data[i] == a && data[i + 1] == b : return true
+        i++
+    }
+    return false
+}
+
+// Like `static_file`, taking a borrowed path slice so cache hits allocate zero Strings.
+fn static_file_view(dirs: ?atomic ServerStaticDir, raw_path: local &[u8]) ?StaticMatch {
+    if !isset(dirs) || raw_path.length == 0 : return null
+    if !static_dirs_may_match(dirs, raw_path) : return null
+    let decoded: local &[u8] = raw_path
+    if slice_has_byte(raw_path, '%') {
+        let buf = static_decode_buf
+        buf.clear()
+        buf.reserve(raw_path.length)
+        let i: uint = 0
+        while i < raw_path.length {
+            let ch = raw_path[i++]
+            if ch == '%' && i + 1 < raw_path.length && raw_path[i].is_hex() && raw_path[i + 1].is_hex() {
+                ch = raw_path[i].hex_byte_to_hex_value() * 16 + raw_path[i + 1].hex_byte_to_hex_value()
+                i += 2
+            }
+            buf.write_byte(ch)
+        }
+        decoded = buf.view(0, buf.length)
+    }
+    if slice_has_pair(decoded, '.', '.') || slice_has_byte(decoded, 0) : return null
+    let dir = dirs
+    while isset(dir) {
+        let found = static_file_in_view(dir, decoded, raw_path)
+        if isset(found) : return found
+        dir = dir.next
+    }
+    return null
+}
+
+fn static_file_in_view(dir: atomic ServerStaticDir, path: local &[u8], raw_path: local &[u8]) ?StaticMatch {
+    let rel: local &[u8] = path
+    if dir.prefix.bytes > 0 {
+        if !path.starts_with(dir.prefix) : return null
+        if path.length > dir.prefix.bytes && path[dir.prefix.bytes] != '/' : return null
+        rel = path.length == dir.prefix.bytes ? "/" : path.view(dir.prefix.bytes, path.length - dir.prefix.bytes)
+    }
+    if slice_has_pair(rel, '/', '/') || slice_has_pair(rel, '/', '.') {
+        let full = fs.resolve(fs.add(dir.path, rel.to_string()))
+        if !full.starts_with(dir.path) : return null
+        let info = fs.stat(full) ! return null
+        if info.kind == fs.FileKind.file : return StaticMatch { path: full, info: info, redirect: false }
+        if info.kind != fs.FileKind.directory || dir.index.bytes == 0 : return null
+        let index = fs.add(full, dir.index)
+        let index_info = fs.stat(index) ! return null
+        if index_info.kind != fs.FileKind.file : return null
+        let ends_slash = raw_path.length > 0 && raw_path[raw_path.length - 1] == '/'
+        return StaticMatch { path: index, info: index_info, redirect: !ends_slash }
+    }
+    let full_buf = static_path_scratch
+    full_buf.clear()
+    full_buf.write(dir.path)
+    if rel.length == 0 || rel[0] != '/' : full_buf.write_byte('/')
+    full_buf.write(rel)
+    let full_view = full_buf.view(0, full_buf.length)
+    if !full_view.starts_with(dir.path) : return null
+    let hit = file_cache_find_view(full_view)
+    if isset(hit) {
+        let info = fs.stat(hit.path) ! return null
+        if info.kind == fs.FileKind.file {
+            if file_cache_same(hit.meta.size, hit.meta.modified, hit.changed, hit.inode, info) {
+                return StaticMatch { path: hit.path, info: info, cached: hit, redirect: false }
+            }
+            return StaticMatch { path: hit.path, info: info, redirect: false }
+        }
+        return null
+    }
+    let full = full_view.to_string()
+    let info = fs.stat(full) ! return null
+    if info.kind == fs.FileKind.file : return StaticMatch { path: full, info: info, redirect: false }
+    if info.kind != fs.FileKind.directory || dir.index.bytes == 0 : return null
+    let index = fs.add(full, dir.index)
+    let index_info = fs.stat(index) ! return null
+    if index_info.kind != fs.FileKind.file : return null
+    let ends_slash = raw_path.length > 0 && raw_path[raw_path.length - 1] == '/'
+    return StaticMatch { path: index, info: index_info, redirect: !ends_slash }
 }
 
 fn normalize_static_prefix(prefix: String) String {
