@@ -1,4 +1,7 @@
+@ignore_access
+
 use valk.http
+use valk.net
 use valk.time
 
 test "HTTP server: direct_handler serves HTTP/1.1, h2c, and HTTP/3 with zero-copy RequestView" {
@@ -6,6 +9,7 @@ test "HTTP server: direct_handler serves HTTP/1.1, h2c, and HTTP/3 with zero-cop
     router.add("GET", "/users/@id", 1)
     router.add("POST", "/echo", 2)
     router.add("GET", "/owned", 3)
+    router.add("GET", "/delegated", 4)
     let routes: atomic http.Router[int] = router
 
     let port: u16 = 18945
@@ -26,6 +30,13 @@ test "HTTP server: direct_handler serves HTTP/1.1, h2c, and HTTP/3 with zero-cop
         }
         if route.handler == 2 {
             res.send(req.body)
+            return
+        }
+        if route.handler == 4 {
+            let resp = http.Response.new("delegated:" + req.path.to_string(), 200, "application/grpc")
+            resp.set_header("x-delegated", "yes")
+            resp.set_trailer("grpc-status", "0")
+            res.send_response(resp)
             return
         }
         let owned = req.to_request()
@@ -88,6 +99,66 @@ test "HTTP server: direct_handler serves HTTP/1.1, h2c, and HTTP/3 with zero-cop
     // 404 via Router.find_view
     let res6 = http.get("http://127.0.0.1:" + port + "/missing") ! panic("h1 404 failed")
     assert(res6.status == 404)
+
+    // ResponseWriter.send_response over HTTP/1.1, HTTP/2 (with trailers), and HTTP/3
+    let del1 = http.get("http://127.0.0.1:" + port + "/delegated") ! panic("h1 delegated failed")
+    assert(del1.status == 200)
+    assert(del1.body == "delegated:/delegated")
+    assert((del1.headers.get("x-delegated") !? "") == "yes")
+
+    let del2 = http.get("http://127.0.0.1:" + port + "/delegated", http.Options {
+        http2: true
+    }) ! panic("h2c delegated failed")
+    assert(del2.status == 200)
+    assert(del2.body == "delegated:/delegated")
+    assert((del2.headers.get("x-delegated") !? "") == "yes")
+    assert((del2.headers.get("content-type") !? "") == "application/grpc")
+
+    // Verify HTTP/2 trailing HEADERS frame carries grpc-status: 0 via send_response
+    let h2_sock = net.tcp_client("127.0.0.1", port) !!
+    h2_sock.read_timeout_ms = 2000
+    h2_sock.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    h2_sock.write(http.H2Frame { kind: 4 }.encode() !!) !!
+    let h2_enc = http.HpackEncoder {}
+    let h2_req = h2_enc.encode(.{
+        http.HpackField { name: ":method", value: "GET" },
+        http.HpackField { name: ":scheme", value: "http" },
+        http.HpackField { name: ":path", value: "/delegated" },
+        http.HpackField { name: ":authority", value: "127.0.0.1:" + port }
+    }, 65_536) !!
+    h2_sock.write(http.H2Frame { kind: 1, flags: 5, stream: 1, payload: h2_req }.encode() !!) !!
+    let h2_in = ByteBuffer.new()
+    let h2_dec = http.HpackDecoder {}
+    let saw_headers = false
+    let saw_trailer_status = ""
+    while saw_trailer_status.bytes == 0 {
+        let frame = h2_tls_frame(h2_sock, h2_in, "delegated response")
+        if frame.kind == 4 && (frame.flags & 1) == 0 {
+            h2_sock.write(http.H2Frame { kind: 4, flags: 1 }.encode() !!) !!
+            continue
+        }
+        if frame.stream == 1 && frame.kind == 1 {
+            let fields = h2_dec.decode(frame.payload) !!
+            if !saw_headers {
+                saw_headers = true
+            } else {
+                each fields as f {
+                    if f.name == "grpc-status" : saw_trailer_status = f.value
+                }
+            }
+        }
+    }
+    h2_sock.close() ! {}
+    assert(saw_headers)
+    assert(saw_trailer_status == "0")
+
+    let del3 = h3_client.get("https://127.0.0.1:" + tls_port + "/delegated", http.Options {
+        verify_tls_cert: false
+    }) ! panic("h3 delegated failed")
+    assert(del3.status == 200)
+    assert(del3.body == "delegated:/delegated")
+    assert((del3.headers.get("x-delegated") !? "") == "yes")
+    assert((del3.headers.get("content-type") !? "") == "application/grpc")
 
     server.shutdown(2000)
     await running ! {}

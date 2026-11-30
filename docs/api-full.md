@@ -13552,6 +13552,8 @@ Trailing headers sent after the response body over HTTP/2 and HTTP/3, created em
     + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null)) void
     // Responds with status `code` and the file at `path`; responds 404 when it cannot be opened.
     + fn send_file(path: String, code: u16 (200), filename: ?String (null), headers: ?Headers (null)) void
+    // Responds with a pre-built `Response`, including headers, trailers, files, streams or WebSocket upgrades. Useful inside a direct handler when delegating a route to code that returns `Response`.
+    + fn send_response(resp: Response) void
     // Responds with `code` and an empty `text/plain` body.
     + fn send_status(code: u16) void
     // Responds with status `code` and a body streamed from `reader`.
@@ -13605,6 +13607,12 @@ name. The body is left out like `send` leaves it out.
 A 200 response to a `GET` or `HEAD` request carries `ETag` and `Last-Modified`,
 answers 304 when the client's copy is current and 206 for a `Range` of bytes,
 unless `headers` sets its own `ETag`, `Last-Modified` or `Content-Encoding`.
+
+#### send_response
+
+Responds with a pre-built `Response`, including headers, trailers, files, streams
+or WebSocket upgrades. Useful inside a direct handler when delegating a route to
+code that returns `Response`.
 
 #### send_status
 
@@ -14128,10 +14136,9 @@ Serves until `request_shutdown`/`shutdown` and every worker has drained.
 Runs `worker_count` workers, one per thread, one of them on the calling thread, so
 use `co` to keep working. A count of 0 uses the number of CPU threads; the
 count is clamped to 1-128. Throws `init` when the server was started before, when
-`http2` or `http3` is set with a fast handler, when `http3` is set without `tls`,
-or when a worker thread cannot be started (after the started workers have drained),
-and a network error when the port cannot be bound. `SIGPIPE` is ignored process-wide
-from then on.
+`http3` is set without `tls`, or when a worker thread cannot be started (after the
+started workers have drained), and a network error when the port cannot be bound.
+`SIGPIPE` is ignored process-wide from then on.
 
 #### tls
 
