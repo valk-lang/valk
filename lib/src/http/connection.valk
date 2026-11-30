@@ -13,7 +13,9 @@ value PARKED_BUFFER_SIZE (32)
 // The first read after a pause: most request heads fit, and a read that fills it doubles the next
 value WOKEN_READ_SIZE (512)
 // Spare buffers a worker keeps per kind for the connections that wake
-value SPARE_BUFFERS (512)
+value SPARE_BUFFERS (64)
+// Largest input buffer kept in `Worker.spare_inputs`
+value INPUT_POOL_MAX (16 * 1024)
 // A connection parks between requests once the client paused at least this long before
 // its last request; clients that keep requests coming stay on their coroutine
 value PARK_GAP_MS (5)
@@ -32,6 +34,7 @@ value BODY_RESERVE_MAX (64 * 1024 * 1024)
 class Connection {
     /// The server worker that accepted the connection.
     ~+ worker: Worker
+    listener: atomic ServerListenerData
     /// The underlying socket connection.
     ~+ netcon: net.TcpConnection
     /// The socket's file descriptor.
@@ -64,9 +67,11 @@ class Connection {
     parked: bool (false)
     // Taken out of the epoll set by the worker: `serve` starts with a read
     woken: bool (false)
-    // Registered in the worker's epoll set (parked at least once); with direct descriptors, a
-    // receive is armed for it
+    // Registered in the worker's epoll set (parked at least once); with direct descriptors or
+    // io_uring WebSockets, a receive is armed for it
     polled: bool (false)
+    // True while `polled` refers to an armed io_uring receive rather than epoll
+    uring_polled: bool (false)
     // Bytes the armed receive of a direct descriptor put in `input` before a wake
     recv_bytes: uint (0)
     // Input or the client's end may be pending without a new edge: the next park checks for it
@@ -87,13 +92,17 @@ class Connection {
     body_window_start: uint (0)
     body_window_bytes: uint (0)
     h2: ?H2Connection
+    ws: ?WebSocket (null)
+    ws_on_message: ?fn(WebSocket, &WebSocketMessageView)() (null)
+    ws_on_close: ?fn(WebSocket)() (null)
 
     fn handle() {
         // Settings
         let worker = this.worker
         let server = worker.server
+        let listener = this.listener
 
-        let tls_context = server.tls_context
+        let tls_context = listener.tls_context
         if isset(tls_context) {
             if worker.connections > park_min_connections : this.netcon.ssl_release_buffers = true
             this.netcon.ssl_accept(tls_context, server.header_timeout_ms) ! {
@@ -105,13 +114,16 @@ class Connection {
                 this.client_subject = accepted.peer_certificate_subject() !? null
                 this.client_certificate_sha256 = accepted.peer_certificate_sha256() !? null
             }
-            this.read_size = 16_384
         }
 
         this.peer_address = this.netcon.peer_address() !? net.SocketAddress {}
         let ssl = this.netcon.ssl
-        let is_h2 = server.http2 && isset(ssl) && (ssl.selected_alpn() ?? "") == "h2"
+        let is_h2 = listener.http2 && isset(ssl) && (ssl.selected_alpn() ?? "") == "h2"
         if is_h2 {
+            // H2 manages its own input/output buffers; return the unused HTTP/1.1 buffers to the worker
+            this.context.drop_views(this.input)
+            worker.give_buffer(this.input, worker.spare_inputs, INPUT_POOL_MAX)
+            worker.give_buffer(this.res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
             let connection = H2Connection.new(this) ! {
                 this.finish()
                 return
@@ -129,7 +141,7 @@ class Connection {
         res.compress = server.compress
         res.compress_level = server.compress_level
         res.websocket_compression = server.websocket_compression
-        res.alt_svc = server.alt_svc
+        res.alt_svc = listener.alt_svc
         res.stop = server.stop
 
         if this.rejected {
@@ -147,7 +159,7 @@ class Connection {
         let worker = this.worker
         let server = worker.server
         let handler = server.handler
-        let fast_handler = server.fast_handler
+        let direct_handler = server.direct_handler
         let input = this.input
         let context = this.context
         let res = this.res
@@ -178,7 +190,7 @@ class Connection {
                 res.send_bytes(this.netcon) ! {}
                 break
             }
-            if server.http2 && !isset(this.netcon.ssl) && !this.served && input.length > 0 && input[0] == 'P' {
+            if this.listener.http2 && !isset(this.netcon.ssl) && !this.served && input.length > 0 && input[0] == 'P' {
                 let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
                 let count = input.length < preface.bytes ? input.length : preface.bytes
                 let match_preface = count == preface.bytes
@@ -190,6 +202,7 @@ class Connection {
                         if bytes == 0 : break
                         continue
                     }
+                    worker.give_buffer(res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
                     let connection = H2Connection.new(this) ! break
                     this.h2 = connection
                     connection.run(input)
@@ -272,22 +285,32 @@ class Connection {
             let is_file = false
             let path_str: ?String = null
             if isset(server.static_dirs) && context.path.length > 0 && static_dirs_may_match(server.static_dirs, context.path) {
-                let p = context.path.to_string()
-                path_str = p
-                let found = static_file(server.static_dirs, p)
+                let found = static_file_view(server.static_dirs, context.path)
                 if isset(found) {
                     if found.redirect {
+                        let p = context.path.to_string()
+                        path_str = p
                         let q = context.query_string.length == 0 ? "" : context.query_string.to_string()
                         res.send_response(Response.redirect(static_redirect_location(p, q), 301))
-                    } else : res.send_file_as(found.path, found.info, null, null, 200)
+                    } else : res.send_file_as(found.path, found.info, null, null, 200, found.cached)
                     is_file = true
                 }
             }
 
             // Response
             if !is_file {
-                if isset(fast_handler) {
-                    fast_handler(context, res)
+                if isset(direct_handler) {
+                    let req = RequestView {
+                        method: context.method
+                        path: context.path
+                        query_string: context.query_string
+                        body: context.chunked ? context.chunks.view() : context.body_data
+                        header_data: context.header_data
+                        peer_address: this.peer_address
+                        client_subject: this.client_subject
+                        client_certificate_sha256: this.client_certificate_sha256
+                    }
+                    direct_handler(&req, res)
                     if !res.responded {
                         this.send_error(400, res)
                     }
@@ -317,16 +340,52 @@ class Connection {
                 res.reset()
                 let leftover = context.parsed_index
                 let socket = WebSocket.from_server(this.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
+                socket.async_worker = worker
                 socket.deflate_level = server.websocket_compression_level
                 socket.deflate_min_size = server.websocket_compression_min_size
                 this.release_body()
                 context.reset()
                 input.clear()
+                context.drop_views(input)
+                worker.give_buffer(input, worker.spare_inputs, INPUT_POOL_MAX)
+                worker.give_buffer(res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
                 // Not "active": a shutdown interrupts the socket, which ends the handler
                 this.active = false
                 ws_handler(socket)
                 socket.abandon()
                 break
+            }
+
+            // An event-mode WebSocket upgrade parks between messages and runs callbacks on pooled coroutines
+            let ws_on_msg = res.websocket_on_message
+            if isset(ws_on_msg) {
+                let ws_on_open = res.websocket_on_open
+                let ws_on_close = res.websocket_on_close
+                res.websocket_on_message = null
+                res.websocket_on_open = null
+                res.websocket_on_close = null
+                res.send_bytes(this.netcon) ! break
+                let deflate_bits = res.websocket_deflate_bits
+                let protocol = res.websocket_protocol
+                res.reset()
+                let leftover = context.parsed_index
+                let socket = WebSocket.from_server(this.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
+                socket.async_worker = worker
+                socket.deflate_level = server.websocket_compression_level
+                socket.deflate_min_size = server.websocket_compression_min_size
+                this.release_body()
+                context.reset()
+                input.clear()
+                context.drop_views(input)
+                worker.give_buffer(input, worker.spare_inputs, INPUT_POOL_MAX)
+                worker.give_buffer(res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
+                this.ws = socket
+                this.ws_on_message = ws_on_msg
+                this.ws_on_close = ws_on_close
+                this.active = false
+                if isset(ws_on_open) : ws_on_open(socket)
+                this.serve_ws()
+                return
             }
 
             // Reset
@@ -340,7 +399,7 @@ class Connection {
                 input.clear()
                 input.shrink_capacity(this.read_size)
                 context.parsed_index = 0
-            } else if context.parsed_index > 1024 {
+            } else if context.parsed_index > 4096 {
                 input.clear_until(context.parsed_index)
                 context.parsed_index = 0
                 input.shrink_capacity(this.read_size)
@@ -369,6 +428,116 @@ class Connection {
         context.reset()
         input.clear()
 
+        this.finish()
+    }
+
+    // Serves an event-mode WebSocket connection on a pooled coroutine, parking between messages
+    fn serve_ws() {
+        let worker = this.worker
+        let server = worker.server
+        let ws = this.ws ?! {
+            this.finish()
+            return
+        }
+        let on_message = this.ws_on_message ?! {
+            this.finish_ws()
+            return
+        }
+
+        let woken = this.woken
+        let had_data = this.recv_bytes > 0
+        if woken {
+            this.woken = false
+            this.recv_bytes = 0
+        }
+        ws.read_short = false
+
+        while server.stopping == 0 && !ws.is_closed {
+            // Event-mode WS connections always park between messages when parking is enabled,
+            // keeping every connection on the same fair FIFO ready queue without holding stacks.
+            // Skip redundant `read_now()` syscalls once a direct recv or short TCP read already
+            // drained the socket buffer.
+            if worker.parking {
+                let uring_ws = this.netcon.direct || (worker.uring_ws && !isset(this.netcon.ssl))
+                let allow_io = uring_ws
+                    ? (this.input_signaled || (woken && !had_data))
+                    : (!ws.read_short || this.input_signaled)
+                if allow_io : this.input_signaled = false
+                this.active = true
+                let handled = ws.dispatch_try_read(on_message, allow_io) ! {
+                    this.active = false
+                    break
+                }
+                this.active = false
+                if handled {
+                    had_data = true
+                    this.served = true
+                    continue
+                }
+                if uring_ws : this.input_signaled = false
+                ws.flush_pending() ! break
+                if server.stopping != 0 || ws.is_closed : break
+                if this.recv_bytes > 0 {
+                    this.recv_bytes = 0
+                    had_data = true
+                    continue
+                }
+                if this.park_ws() : return
+            }
+            if ws.has_buffered() {
+                let msg = ws.read() ! break
+                this.active = true
+                let view = WebSocketMessageView { type: msg.type, data: msg.data }
+                on_message(ws, &view)
+                this.active = false
+                this.served = true
+                continue
+            }
+            let msg = ws.read() ! break
+            this.active = true
+            let view = WebSocketMessageView { type: msg.type, data: msg.data }
+            on_message(ws, &view)
+            this.active = false
+            this.served = true
+        }
+
+        this.finish_ws()
+    }
+
+    fn park_ws() bool {
+        let ssl = this.netcon.ssl
+        if isset(ssl) {
+            ssl.enable_release_buffers()
+            if !ssl.free_buffers() : return false
+        }
+        let ws = this.ws
+        if isset(ws) : ws.release_idle_buffers()
+        this.head_started = 0
+        this.idle_since = 0
+        this.deadline_ms = 0
+        this.active = false
+        this.parked = true
+        if this.worker.park(this) {
+            #if TEST
+            parks++
+            #end
+            return true
+        }
+        this.parked = false
+        return false
+    }
+
+    fn finish_ws() {
+        let ws = this.ws
+        let on_close = this.ws_on_close
+        this.ws = null
+        this.ws_on_message = null
+        this.ws_on_close = null
+        this.worker.unregister(this)
+        if isset(ws) {
+            ws.abandon()
+            if isset(on_close) : on_close(ws)
+        }
         this.finish()
     }
 
@@ -403,18 +572,22 @@ class Connection {
         this.deadline_ms = timeout == 0 ? 0 : now.checked_add(timeout) !? uint.$max
         this.active = false
         this.parked = true
-        // The next request gets new input storage of its own: views a handler kept of this one
-        // must never show another connection's request, so input storage is not shared
         this.read_size = WOKEN_READ_SIZE
-        this.input.release_storage()
         this.context.drop_views(this.input)
+        // Neither regular handlers (copied strings) nor direct handlers (non-escaping RequestView)
+        // can retain views into `input`, so an empty buffer can always return to the worker's pool
+        if this.input.length == 0 {
+            worker.give_buffer(this.input, worker.spare_inputs, INPUT_POOL_MAX)
+        } else {
+            this.input.release_storage()
+        }
         if worker.park(this) {
             #if TEST
             parks++
             #end
             // The output buffer, which no view outside the server reads, goes to the worker for
             // the connections that wake
-            worker.give_buffer(this.res.output_buffer(), worker.spare_outputs)
+            worker.give_buffer(this.res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
             return true
         }
         this.parked = false
@@ -431,9 +604,14 @@ class Connection {
         // with it the request, for as long as that coroutine waits for its next one: the
         // connection holds no input storage from here on
         let size = this.input.size
-        this.input.release_storage()
         this.context.drop_views(this.input)
-        this.worker.body_dropped(size)
+        if this.input.length == 0 && size <= INPUT_POOL_MAX {
+            this.worker.give_buffer(this.input, this.worker.spare_inputs, INPUT_POOL_MAX)
+        } else {
+            this.input.release_storage()
+            this.worker.body_dropped(size)
+        }
+        this.worker.give_buffer(this.res.output_buffer(), this.worker.spare_outputs, SEND_WITH_READ_MAX)
         this.worker.unregister(this)
         this.close()
         this.worker.remove_client(this)
@@ -491,6 +669,9 @@ class Connection {
         }
         this.deadline_ms = timeout == 0 ? 0 : now.checked_add(timeout) !? uint.$max
         // Read straight into the spare capacity instead of through a bounce buffer
+        if buffer.length == 0 && buffer.size <= PARKED_BUFFER_SIZE {
+            worker.take_buffer(buffer, worker.spare_inputs, size)
+        }
         buffer.reserve(size)
         let bytes: uint = 0
         if this.answer_pending {
@@ -560,6 +741,7 @@ class Connection {
     }
 
     fn send_error(code: u16, res: ResponseWriter) {
+        this.worker.take_buffer(res.output_buffer(), this.worker.spare_outputs, OUTPUT_SMALL_SIZE)
         // Every error response is followed by closing the connection
         res.close = true
         res.head = false

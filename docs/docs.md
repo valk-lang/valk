@@ -2027,6 +2027,9 @@ A whole float is written with its `.0` (`2.0`), so it reads back as a float. Rea
 integer (`.int`, `get_int`, `decode_to` into an `int` field) accepts a whole float: `3.0` gives
 `3`, while `3.5` is not an integer.
 
+`json.decode` and `json.decode_to` take a `String` or bytes (`&[u8]`), such as a
+`ByteBuffer`, a stack array or the `body` of an `http.RequestView`.
+
 Objects use string keys and arrays use integer indexes. The same operations work for either:
 
 ```rust
@@ -2932,6 +2935,52 @@ await running ! { println("HTTP server failed") }
 `start` takes a worker thread count and defaults to the number of CPU threads.
 `request_shutdown(5000)` allows up to five seconds for current requests to finish.
 
+A direct handler skips the `Request` and `Response` objects: it reads the
+request through a `&http.RequestView` without copying it and answers through an
+`http.ResponseWriter`. `Server.new`, `handle` and `http.serve` take either kind
+of handler:
+
+```rust
+fn handler(req: &http.RequestView, res: http.ResponseWriter) {
+    if !req.path.equals("/hello") {
+        res.send_status(404)
+        return
+    }
+    let name = req.query_param("name") !? "world"
+    res.send("Hello " + name + "!", 200, "text/html")
+}
+
+fn main() {
+    http.serve("127.0.0.1", 9000, handler) ! panic("Failed to start http server")
+}
+```
+
+`method`, `path`, `query_string` and `body` are byte views (`local &[u8]`) of
+the data the server received. `header(name)`, `query_param(name)` and
+`cookie(name)` return a `String`; `header_view`, `query_param_view` and
+`cookie_view` return a view of the value as it was sent. `headers()`,
+`query()`, `cookies()`, `form()`, `json()` and `files()` work as on a
+`Request`, and `json.decode(req.body)` decodes straight from the view.
+
+A `RequestView` is a [local struct](#local-structs), so it cannot be kept after
+the handler returns: copy a view with `to_string()`, or the whole request with
+`req.to_request()`. The writer answers with `send`, `send_status`, `send_file`,
+`send_stream` or `send_response(response)` for a ready `Response`; only the
+first call counts, and a handler that sends nothing gives a 400. `send` also
+takes `headers` and `trailers`; trailers go out over HTTP/2 and HTTP/3. A router
+takes the views as they are: `router.find(req.method, req.path)`, then
+`route.param(req.path, name)` or `route.param_view(req.path, name)` for the
+part as it was sent. Middleware does not run for a direct handler.
+
+`add_listener(host, port)` serves the same handler on one more address or port,
+with its own `tls`, `http2` and `http3` settings:
+
+```rust
+let secure = s.add_listener("0.0.0.0", 443)
+secure.tls("certificate.pem", "private-key.pem") !!
+secure.http2 = true
+```
+
 HTTP/2 support is experimental and opt-in. Configure TLS before starting:
 
 ```rust
@@ -2940,9 +2989,8 @@ s.http2 = true
 s.start() !!
 ```
 
-HTTP/2 uses the same request handlers and responses, with HTTP/1.1 fallback over
-TLS (or cleartext `h2c` prior knowledge when `tls` is not set). It requires the
-regular handler API, not `fast` handlers.
+HTTP/2 uses the same request and direct handlers, with HTTP/1.1 fallback over
+TLS (or cleartext `h2c` prior knowledge when `tls` is not set).
 
 A server can also ask its clients for a certificate (mutual TLS). A client without a valid
 one then cannot connect, and a handler reads who the client is from the request:
@@ -2973,8 +3021,8 @@ not served.
 A handler turns a request into a WebSocket connection with
 `WebSocket.upgrade(req, handler)`: the server sends the `101` response and then
 runs the handler on the connection, which closes when the handler returns. A
-request that is not a WebSocket upgrade gets a `400` instead. Fast handlers use
-`res.send_websocket(ctx, handler)`. `read` returns whole text or binary messages
+request that is not a WebSocket upgrade gets a `400` instead. Direct handlers use
+`res.send_websocket(req, handler)`. `read` returns whole text or binary messages
 and answers pings by itself; `write` sends a text message, `write_binary` a
 binary one, and `close` runs the closing handshake:
 
@@ -3015,6 +3063,19 @@ Protocol violations by the peer close the connection with 1002 or 1007 and
 throw `protocol`. `Server.request_shutdown` interrupts open WebSockets. Not
 available over HTTP/2.
 
+`WebSocket.upgrade_events(req, on_message, on_open, on_close)` takes callbacks
+instead of a handler that loops over `read`, so a connection that waits for a
+message holds no coroutine; use it for many mostly idle connections. Each
+message runs `on_message` with the socket and a `&http.WebSocketMessageView`,
+whose `data` is a view that is only valid during the call (`to_message()`
+copies it). Direct handlers use `res.send_websocket_events(req, on_message)`:
+
+```rust
+return http.WebSocket.upgrade_events(req, fn(ws: http.WebSocket, msg: &http.WebSocketMessageView) {
+    ws.write(msg.data) ! {}
+})
+```
+
 Messages can be compressed with permessage-deflate (RFC 7692). The client
 offers it by default; a server accepts it when `server.websocket_compression = true`
 or per endpoint with `WebSocket.upgrade(req, handler, true)`. Compression saves
@@ -3031,7 +3092,7 @@ what was agreed. `headers:` adds response fields such as cookies:
 
 ```rust
 return http.WebSocket.upgrade(req, handler, protocol: "chat.v2", headers: http.Headers { "Set-Cookie" => "session=1" })
-res.send_websocket(ctx, handler, protocol: "chat.v2") // the same for fast handlers
+res.send_websocket(req, handler, protocol: "chat.v2") // the same for direct handlers
 ```
 
 To send one message to many connections, prepare it once with
@@ -3659,6 +3720,37 @@ fn main() {
     defer mem.free(pointer)
 }
 ```
+
+### Local structs
+
+A `local struct` may hold `local` borrows in its fields, so it can describe
+data that lives somewhere else without copying it. In return a value of that
+type stays in the frame that made it, like a `local` borrow: it cannot be
+stored in a class, an `Array` or a global, captured by a closure, or handed to
+a coroutine. A function may return one that it built from its parameters.
+
+```rust
+local struct Line {
+    key: local &[u8]
+    value: local &[u8]
+}
+
+fn parse_line(text: local &[u8]) Line {
+    let colon = text.index_of_byte(':') !? text.length
+    let rest = colon < text.length ? colon + 1 : colon
+    return Line { key: text.view(0, colon), value: text.view(rest, text.length - rest) }
+}
+
+fn main() {
+    let raw: [u8 x 6] = { 'a', 'g', 'e', ':', '3', '0' }
+    let line = parse_line(raw)
+    println(line.key.to_string() + " = " + line.value.to_string()) // age = 30
+}
+```
+
+A borrow of a local struct, such as `&Line`, is `local` without writing it.
+Copy what has to stay, for example with `to_string()`. `http.RequestView` is a
+local struct.
 
 ## External libraries
 

@@ -1,0 +1,390 @@
+@ignore_access
+
+use valk.http
+use valk.net
+use valk.time
+
+test "HTTP server: direct_handler serves HTTP/1.1, h2c, and HTTP/3 with zero-copy RequestView" {
+    let router = http.Router[int].new()
+    router.add("GET", "/users/@id", 1)
+    router.add("POST", "/echo", 2)
+    router.add("GET", "/owned", 3)
+    router.add("GET", "/delegated", 4)
+    router.add("GET", "/decoded/@name", 5)
+    router.add("GET", "/direct-trailers", 6)
+    let routes: atomic http.Router[int] = router
+
+    let port: u16 = 18945
+    let tls_port: u16 = 18946
+    let server = http.Server.new("127.0.0.1", port, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        let route = routes.find(req.method, req.path) ! {
+            let allowed = routes.allowed_methods(req.path)
+            if allowed.length == 0 : res.send_status(404)
+            else : res.send("", 405, "text/plain", http.Headers { "Allow" => allowed.join(", ") })
+            return
+        }
+        if route.handler == 1 {
+            let id = route.param_view(req.path, "id") !? ""
+            let tag = req.header_view("x-tag") !? ""
+            let tag_str = req.header("x-tag") !? ""
+            let q = req.query_param_view("mode") !? ""
+            let q_str = req.query_param("mode") !? ""
+            let ck = req.cookie_view("sid") !? ""
+            let ck_str = req.cookie("sid") !? ""
+            // Ensure RequestView survives coroutine suspension safely
+            time.sleep_ms(1)
+            let suffix = (tag_str == tag.to_string() && q_str == q.to_string() && ck_str == ck.to_string()) ? "" : ":mismatch"
+            if ck.length > 0 : res.send(id.to_string() + ":" + tag.to_string() + ":" + q.to_string() + ":" + ck.to_string() + suffix)
+            else : res.send(id.to_string() + ":" + tag.to_string() + ":" + q.to_string() + suffix)
+            return
+        }
+        if route.handler == 2 {
+            res.send(req.body)
+            return
+        }
+        if route.handler == 5 {
+            let name = route.param(req.path, "name") !? ""
+            let raw = route.param_view(req.path, "name") !? ""
+            res.send(name + "|" + raw.to_string() + "|" + (route.params(req.path).get("name") !? ""))
+            return
+        }
+        if route.handler == 6 {
+            res.send("with-trailers", 200, "application/grpc", http.Headers { "x-direct" => "yes" }, http.Headers { "grpc-status" => "0", "x-tail" => "done" })
+            return
+        }
+        if route.handler == 4 {
+            let resp = http.Response.new("delegated:" + req.path.to_string(), 200, "application/grpc")
+            resp.set_header("x-delegated", "yes")
+            resp.set_trailer("grpc-status", "0")
+            res.send_response(resp)
+            return
+        }
+        let owned = req.to_request()
+        res.send(owned.method + " " + owned.path + " " + (owned.header("x-tag") !? ""))
+    })
+    server.http2 = true
+    let tls_l = server.add_listener("127.0.0.1", tls_port)
+    tls_l.tls(tls_cert_path(), tls_key_path()) !!
+    tls_l.http2 = true
+    tls_l.http3 = true
+
+    let running = co server.start(1)
+    time.sleep_ms(60)
+
+    // HTTP/1.1 GET with path param, query param, custom header, and cookie
+    let res1 = http.get("http://127.0.0.1:" + port + "/users/42?mode=fast", http.Options {
+        headers: http.Headers { "X-Tag" => "v1", "Cookie" => "other=1; sid=\"abc=123\"; sid=second" }
+    }) ! panic("h1 get failed")
+    assert(res1.status == 200)
+    assert(res1.body == "42:v1:fast:abc=123")
+
+    // HTTP/1.1 POST body
+    let res2 = http.post("http://127.0.0.1:" + port + "/echo", "hello-view") ! panic("h1 post failed")
+    assert(res2.status == 200)
+    assert(res2.body == "hello-view")
+
+    // HTTP/1.1 to_request() conversion
+    let res3 = http.get("http://127.0.0.1:" + port + "/owned", http.Options {
+        headers: http.Headers { "X-Tag" => "kept" }
+    }) ! panic("h1 owned failed")
+    assert(res3.status == 200)
+    assert(res3.body == "GET /owned kept")
+
+    // HTTP/2 (h2c) GET with path param, query param, custom header, and cookie
+    let res4 = http.get("http://127.0.0.1:" + port + "/users/99?mode=h2", http.Options {
+        http2: true
+        headers: http.Headers { "X-Tag" => "v2", "Cookie" => "sid=h2cookie" }
+    }) ! panic("h2c get failed")
+    assert(res4.status == 200)
+    assert(res4.body == "99:v2:h2:h2cookie")
+
+    // HTTP/2 (h2c) POST body
+    let res5 = http.post("http://127.0.0.1:" + port + "/echo", "h2-body", http.Options {
+        http2: true
+    }) ! panic("h2c post failed")
+    assert(res5.status == 200)
+    assert(res5.body == "h2-body")
+
+    // HTTP/3 GET with path param, query param, custom header
+    let h3_client = http.Client.new()
+    h3_client.http3 = true
+    defer h3_client.close()
+    let res_h3 = h3_client.get("https://127.0.0.1:" + tls_port + "/users/77?mode=h3", http.Options {
+        verify_tls_cert: false
+        headers: http.Headers { "X-Tag" => "v3" }
+    }) ! panic("h3 get failed")
+    assert(res_h3.status == 200)
+    assert(res_h3.body == "77:v3:h3")
+
+    // 404 and 405 via Router.find and Router.allowed_methods
+    let res6 = http.get("http://127.0.0.1:" + port + "/missing") ! panic("h1 404 failed")
+    assert(res6.status == 404)
+    let res7 = http.post("http://127.0.0.1:" + port + "/owned", "") ! panic("h1 405 failed")
+    assert(res7.status == 405)
+    assert((res7.headers.get("allow") !? "") == "GET")
+
+    // Route.param decodes a borrowed path, Route.param_view keeps it as sent
+    let res8 = http.get("http://127.0.0.1:" + port + "/decoded/a%20b") ! panic("h1 decoded failed")
+    assert(res8.body == "a b|a%20b|a b")
+
+    // ResponseWriter.send_response over HTTP/1.1, HTTP/2 (with trailers), and HTTP/3
+    let del1 = http.get("http://127.0.0.1:" + port + "/delegated") ! panic("h1 delegated failed")
+    assert(del1.status == 200)
+    assert(del1.body == "delegated:/delegated")
+    assert((del1.headers.get("x-delegated") !? "") == "yes")
+
+    let del2 = http.get("http://127.0.0.1:" + port + "/delegated", http.Options {
+        http2: true
+    }) ! panic("h2c delegated failed")
+    assert(del2.status == 200)
+    assert(del2.body == "delegated:/delegated")
+    assert((del2.headers.get("x-delegated") !? "") == "yes")
+    assert((del2.headers.get("content-type") !? "") == "application/grpc")
+
+    // The trailing HEADERS frame over HTTP/2: from send_response, and from send with trailers
+    assert((h2c_trailers(port, "/delegated").get("grpc-status") !? "") == "0")
+    let sent = h2c_trailers(port, "/direct-trailers")
+    assert((sent.get("grpc-status") !? "") == "0")
+    assert((sent.get("x-tail") !? "") == "done")
+    // HTTP/1.1 leaves the trailers out; HTTP/3 carries them after the body
+    let tr1 = http.get("http://127.0.0.1:" + port + "/direct-trailers") ! panic("h1 trailers failed")
+    assert(tr1.status == 200 && tr1.body == "with-trailers")
+    let tr3 = h3_client.get("https://127.0.0.1:" + tls_port + "/direct-trailers", http.Options {
+        verify_tls_cert: false
+    }) ! panic("h3 trailers failed")
+    assert(tr3.status == 200 && tr3.body == "with-trailers")
+    assert((tr3.headers.get("x-direct") !? "") == "yes")
+
+    let del3 = h3_client.get("https://127.0.0.1:" + tls_port + "/delegated", http.Options {
+        verify_tls_cert: false
+    }) ! panic("h3 delegated failed")
+    assert(del3.status == 200)
+    assert(del3.body == "delegated:/delegated")
+    assert((del3.headers.get("x-delegated") !? "") == "yes")
+    assert((del3.headers.get("content-type") !? "") == "application/grpc")
+
+    server.shutdown(2000)
+    await running ! {}
+}
+
+// Opens an h2c connection: preface and an empty SETTINGS frame
+fn h2c_connect(port: u16) net.TcpConnection {
+    let sock = net.tcp_client("127.0.0.1", port) !!
+    sock.read_timeout_ms = 2000
+    sock.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    sock.write(http.H2Frame { kind: 4 }.encode() !!) !!
+    return sock
+}
+
+fn h2c_get(sock: net.TcpConnection, encoder: http.HpackEncoder, stream: u32, port: u16, path: String) {
+    let block = encoder.encode(.{
+        http.HpackField { name: ":method", value: "GET" },
+        http.HpackField { name: ":scheme", value: "http" },
+        http.HpackField { name: ":path", value: path },
+        http.HpackField { name: ":authority", value: "127.0.0.1:" + port }
+    }, 65_536) !!
+    sock.write(http.H2Frame { kind: 1, flags: 5, stream: stream, payload: block }.encode() !!) !!
+}
+
+// The trailer fields of the response to `GET path` over h2c
+fn h2c_trailers(port: u16, path: String) Map[String] {
+    let sock = h2c_connect(port)
+    h2c_get(sock, http.HpackEncoder {}, 1, port, path)
+    let input = ByteBuffer.new()
+    let decoder = http.HpackDecoder {}
+    let trailers = Map[String]{}
+    let saw_headers = false
+    while true {
+        let frame = h2_tls_frame(sock, input, "the response to " + path)
+        if frame.kind == 4 && (frame.flags & 1) == 0 {
+            sock.write(http.H2Frame { kind: 4, flags: 1 }.encode() !!) !!
+            continue
+        }
+        if frame.stream != 1 : continue
+        if frame.kind == 1 {
+            let fields = decoder.decode(frame.payload) !!
+            if saw_headers {
+                each fields as f : trailers.set(f.name, f.value)
+            }
+            saw_headers = true
+        }
+        if (frame.kind == 0 || frame.kind == 1) && (frame.flags & 1) != 0 : break
+    }
+    sock.close() ! {}
+    return trailers
+}
+
+global h2_trailer_test_body: String (h2_trailer_test_fill())
+
+fn h2_trailer_test_fill() String {
+    let buf = ByteBuffer.new(100_000)
+    each 0 .. 100_000 as _ : buf.write_byte('x')
+    return buf.into_string()
+}
+
+fn h2_trailer_flow_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    let id = req.query_param("id") !? ""
+    if req.path.equals("/response") {
+        let response = http.Response.new(h2_trailer_test_body, 200, "application/grpc")
+        response.set_trailer("x-id", id)
+        res.send_response(response)
+        return
+    }
+    res.send(h2_trailer_test_body, 200, "application/grpc", null, http.Headers { "x-id" => id })
+}
+
+// Two responses whose bodies both wait for flow-control credit. Returns the `x-id` trailer
+// and the body size of stream 1 and of stream 3, and whether both were seen waiting
+fn h2_trailers_under_flow_control(port: u16, path: String) String {
+    let sock = h2c_connect(port)
+    let encoder = http.HpackEncoder {}
+    h2c_get(sock, encoder, 1, port, path + "?id=one")
+    h2c_get(sock, encoder, 3, port, path + "?id=two")
+    let input = ByteBuffer.new()
+    let decoder = http.HpackDecoder {}
+    let received = Map[uint]{ "1" => 0, "3" => 0 }
+    let started = Map[bool]{}
+    let ids = Map[String]{}
+    let credited = false
+    while ids.length < 2 {
+        let frame = h2_tls_frame(sock, input, "two responses with trailers")
+        if frame.kind == 4 && (frame.flags & 1) == 0 {
+            sock.write(http.H2Frame { kind: 4, flags: 1 }.encode() !!) !!
+            continue
+        }
+        if frame.stream != 1 && frame.stream != 3 : continue
+        let key = frame.stream.to_string()
+        if frame.kind == 0 : received.set(key, (received.get(key) !? 0) + frame.payload.bytes)
+        if frame.kind == 1 {
+            let fields = decoder.decode(frame.payload) !!
+            if started.has(key) {
+                each fields as f {
+                    if f.name == "x-id" : ids.set(key, f.value)
+                }
+            }
+            started.set(key, true)
+        }
+        // The connection window is spent on the first body and both responses have begun:
+        // both now wait with their trailers still to send
+        if !credited && (received.get("1") !? 0) + (received.get("3") !? 0) == 65_535 && started.length == 2 {
+            credited = ids.length == 0
+            each Array[u32]{ 0, 1, 3 } as stream {
+                sock.write(http.H2Frame { kind: 8, stream: stream, payload: http.h2_number(1_000_000) }.encode() !!) !!
+            }
+        }
+    }
+    sock.close() ! {}
+    return (ids.get("1") !? "") + ":" + (received.get("1") !? 0) + " " + (ids.get("3") !? "") + ":" + (received.get("3") !? 0) + (credited ? " waited" : "")
+}
+
+test "HTTP2: trailers stay with their response while bodies wait for flow control" {
+    let port: u16 = 18949
+    let server = http.Server.new("127.0.0.1", port, h2_trailer_flow_handler)
+    server.http2 = true
+    let running = co server.start(1)
+    time.sleep_ms(50)
+    assert(h2_trailers_under_flow_control(port, "/response") == "one:100000 two:100000 waited")
+    assert(h2_trailers_under_flow_control(port, "/direct") == "one:100000 two:100000 waited")
+    server.shutdown(2000)
+    await running ! {}
+}
+
+global h2_test_saved_req: ?http.Request (null)
+
+test "HTTP2: RequestView.to_request isolates headers across recycled streams" {
+    let port: u16 = 18947
+    let server = http.Server.new("127.0.0.1", port, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if req.path.equals("/first") {
+            h2_test_saved_req = req.to_request()
+            res.send("first-ok")
+            return
+        }
+        let prev = h2_test_saved_req
+        h2_test_saved_req = null
+        let prev_secret = isset(prev) ? (prev.header("x-secret") !? "missing") : "none"
+        let cur_secret = req.header("x-secret") !? "missing"
+        res.send(prev_secret + "|" + cur_secret)
+    })
+    server.http2 = true
+    let running = co server.start(1)
+    time.sleep_ms(50)
+
+    let client = http.Client.new()
+    client.http2 = true
+    defer client.close()
+
+    let r1 = client.get("http://127.0.0.1:" + port + "/first", http.Options {
+        http2: true
+        headers: http.Headers { "X-Secret" => "alpha-secret" }
+    }) ! panic("h2 first failed")
+    assert(r1.status == 200)
+    assert(r1.body == "first-ok")
+
+    let r2 = client.get("http://127.0.0.1:" + port + "/second", http.Options {
+        http2: true
+        headers: http.Headers { "X-Secret" => "beta-secret" }
+    }) ! panic("h2 second failed")
+    assert(r2.status == 200)
+    assert(r2.body == "alpha-secret|beta-secret")
+
+    server.shutdown(2000)
+    await running ! {}
+}
+
+fn request_view_parse_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    let tags = req.query_grouped().get("t") !? Array[String]{}
+    let file = req.files().get("avatar") !? null
+    let strict = "ok"
+    req.parse_json() ! { strict = "invalid" }
+    res.send(tags.join(",") + "|" + (req.form().get("a") !? "-") + "|" + (isset(file) ? file.to_string() : "-")
+        + "|" + (req.json().get_string("a") !? "-") + "|" + strict)
+}
+
+test "HTTP server: RequestView parses forms, files, JSON and grouped query values" {
+    let port: u16 = 18948
+    let server = http.Server.new("127.0.0.1", port, request_view_parse_handler)
+    server.http2 = true
+    let running = co server.start(1)
+    time.sleep_ms(50)
+    let url = "http://127.0.0.1:" + port + "/parse?t=1&t=2"
+
+    let boundary = "----request-view-boundary"
+    let multipart = "--" + boundary + "\r\n"
+    multipart += "Content-Disposition: form-data; name=\"a\"\r\n\r\nfield\r\n"
+    multipart += "--" + boundary + "\r\n"
+    multipart += "Content-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\n\r\nfile body\r\n"
+    multipart += "--" + boundary + "--\r\n"
+
+    each Array[bool]{ false, true } as h2 {
+        let form = http.request("POST", url, http.Options {
+            http2: h2
+            body: "a=x+y"
+            headers: http.Headers { "content-type" => "application/x-www-form-urlencoded" }
+        }) ! panic("form request failed")
+        assert(form.body == "1,2|x y|-|x y|ok")
+
+        let json_body = http.request("POST", url, http.Options {
+            http2: h2
+            body: "{\"a\":\"j\"}"
+            headers: http.Headers { "content-type" => "application/json" }
+        }) ! panic("json request failed")
+        assert(json_body.body == "1,2|j|-|j|ok")
+
+        let upload = http.request("POST", url, http.Options {
+            http2: h2
+            body: multipart
+            headers: http.Headers { "content-type" => "multipart/form-data; boundary=" + boundary }
+        }) ! panic("multipart request failed")
+        assert(upload.body == "1,2|field|file body|field|ok")
+
+        let plain = http.request("POST", url, http.Options {
+            http2: h2
+            body: "not json"
+            headers: http.Headers { "content-type" => "text/plain" }
+        }) ! panic("plain request failed")
+        assert(plain.body == "1,2|-|-|-|invalid")
+    }
+
+    server.shutdown(2000)
+    await running ! {}
+}

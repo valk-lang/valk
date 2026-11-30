@@ -17,18 +17,73 @@ global gzip_scratch: ByteBuffer (.new(4096))
 // A connection keeps an output buffer of this size between responses; a larger one goes
 // back to the thread's pool, so idle connections hold no large buffers
 value OUTPUT_SMALL_SIZE (2048)
-value OUTPUT_POOL_COUNT (16)
+value OUTPUT_POOL_COUNT (128)
 value OUTPUT_POOL_MAX (1024 * 1024)
-// The largest response sent together with the next read (`can_send_with_read`)
+value OUTPUT_POOL_MAX_BYTES (4 * 1024 * 1024)
+// Largest response kept in a connection's output buffer between requests
 value SEND_WITH_READ_MAX (16 * 1024)
+// Largest response sent together with the next read (`can_send_with_read`)
+value SEND_LINK_MAX (64 * 1024)
 // A body in memory up to this size is copied into the output buffer, a larger one is sent from where it is
-value MEMORY_BODY_COPY_MAX (64 * 1024)
+value MEMORY_BODY_COPY_MAX (96 * 1024)
 
 // Large output buffers waiting for the next large response on this thread
 global output_pool: Array[ByteBuffer] (.{})
+global output_pool_bytes: uint (0)
+// Small output buffers recycled when a ResponseWriter temporarily takes a large buffer
+global small_output_pool: Array[ByteBuffer] (.{})
+// Pooled ResponseWriters for HTTP/2 and HTTP/3 direct handlers on this thread
+global direct_rw_pool: Array[ResponseWriter] (.{})
+
+fn take_small_output() ByteBuffer {
+    let buf = small_output_pool.pop_last() !? ByteBuffer.new(OUTPUT_SMALL_SIZE)
+    buf.clear()
+    return buf
+}
+
+fn give_small_output(buf: ByteBuffer) {
+    buf.clear()
+    if buf.size <= SEND_WITH_READ_MAX && small_output_pool.length < 128 : small_output_pool.append(buf)
+}
+
+fn take_large_output(needed: uint) ?ByteBuffer {
+    let i = output_pool.length
+    while i > 0 {
+        i--
+        let pooled = output_pool[i]
+        if pooled.size < needed : continue
+        output_pool.swap_remove(i)
+        output_pool_bytes -= pooled.size
+        return pooled
+    }
+    return null
+}
+
+fn give_large_output(buf: ByteBuffer) {
+    let sz = buf.size
+    if sz <= OUTPUT_POOL_MAX && output_pool.length < OUTPUT_POOL_COUNT && output_pool_bytes + sz <= OUTPUT_POOL_MAX_BYTES {
+        output_pool.append(buf)
+        output_pool_bytes += sz
+    }
+}
+
+fn take_direct_rw() ResponseWriter {
+    let rw = direct_rw_pool.pop_last() !? ResponseWriter { output: ByteBuffer.new(OUTPUT_SMALL_SIZE), buffered_mode: true }
+    rw.buffered_mode = true
+    rw.responded = false
+    return rw
+}
+
+fn give_direct_rw(rw: ResponseWriter) {
+    rw.reset_direct()
+    if direct_rw_pool.length < 32 : direct_rw_pool.append(rw)
+}
 
 // Content types worth compressing
 fn response_gzip_type(content_type: String) bool {
+    if content_type == "application/json" || content_type == "text/plain; charset=utf-8"
+        || content_type == "text/html; charset=utf-8" || content_type == "text/css"
+        || content_type == "application/javascript" || content_type == "text/javascript" : return true
     let t = content_type
     let i: uint = 0
     while i < t.bytes {
@@ -43,24 +98,32 @@ fn response_gzip_type(content_type: String) bool {
         || t.starts_with("application/xml") || t.starts_with("image/svg+xml") || t.contains("+json") || t.contains("+xml")
 }
 
+// Fast check for built-in safe content types before scanning every byte
+fn response_content_type_is_safe(content_type: String) bool $inline {
+    if content_type == "text/plain; charset=utf-8" || content_type == "application/json"
+        || content_type == "text/html; charset=utf-8" || content_type == "application/octet-stream"
+        || content_type == "text/plain" : return true
+    return response_header_value_is_safe(content_type)
+}
+
 // Whether an `Accept-Encoding` value explicitly takes brotli (`br`) without `q=0`
-fn request_accepts_br(value: String) bool {
+fn request_accepts_br(value: local &[u8]) bool {
     return request_accepts_coding(value, "br", false)
 }
 
 // Whether an `Accept-Encoding` value explicitly takes zstd without `q=0`
-fn request_accepts_zstd(value: String) bool {
+fn request_accepts_zstd(value: local &[u8]) bool {
     return request_accepts_coding(value, "zstd", false)
 }
 
 // Whether an `Accept-Encoding` value takes gzip (and does not rule it out with q=0)
-fn request_accepts_gzip(value: String) bool {
+fn request_accepts_gzip(value: local &[u8]) bool {
     return request_accepts_coding(value, "gzip", true)
 }
 
-fn request_accepts_coding(value: String, target: String, allow_wildcard: bool) bool {
+fn request_accepts_coding(value: local &[u8], target: String, allow_wildcard: bool) bool {
     // Scanned in place: each comma-separated item is a coding with optional `;` parameters
-    let length = value.bytes
+    let length = value.length
     let pos: uint = 0
     while pos < length {
         let end = value.index_of_byte(',', pos) !? length
@@ -155,12 +218,13 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     }
 }
 
-/// Writes the HTTP/1.1 response for one request; passed to `fast` handlers.
+/// Writes the response for one request; passed to direct handlers.
 ///
-/// Only the first `send`, `send_status`, `send_file` or `send_stream` call per request
-/// has an effect; later calls are ignored. A fast handler that does not respond makes
-/// the server answer 400 and close the connection. Output is buffered and sent by the
-/// server after the handler returns.
+/// Only the first `send`, `send_status`, `send_file`, `send_stream`, `send_response`,
+/// `send_websocket` or `send_websocket_events` call per request has an effect; later
+/// calls are ignored. A direct handler that does not respond makes the server answer
+/// 400. Output is buffered and sent by the server after the handler returns. Works
+/// across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
 + class ResponseWriter {
     - output: ByteBuffer (ByteBuffer.new(0))
     - file_response: ?fs.FileStream
@@ -186,6 +250,9 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     - body_chunked: bool (false)
     // Set by a WebSocket upgrade response; the server hands the connection to it
     -+ websocket_handler: ?fn(WebSocket)() (null)
+    -+ websocket_on_message: ?fn(WebSocket, &WebSocketMessageView)() (null)
+    -+ websocket_on_open: ?fn(WebSocket)() (null)
+    -+ websocket_on_close: ?fn(WebSocket)() (null)
     // The window bits of the negotiated permessage-deflate, 0 without it
     -+ websocket_deflate_bits: uint (0)
     // The subprotocol sent in the upgrade response
@@ -201,6 +268,46 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     -+ request_context: ?Context (null)
     // Ends event streams when the server shuts down
     -+ stop: ?sync.CancelToken (null)
+    // Buffered capture mode for HTTP/2 and HTTP/3 direct handlers
+    -+ buffered_mode: bool (false)
+    -+ direct_status: u16 (200)
+    -+ direct_content_type: String ("text/plain; charset=utf-8")
+    -+ direct_headers: ?Headers (null)
+    -+ direct_trailers: ?Headers (null)
+    -+ direct_file: ?String (null)
+    -+ direct_filename: ?String (null)
+    -+ direct_stream: ?io.Reader (null)
+    -+ direct_stream_size: ?uint (null)
+    -+ direct_response: ?Response (null)
+    // Direct HTTP/2 fast path: `send()` writes straight into the H2 session without copying into `output`
+    -+ h2_conn: ?H2Connection (null)
+    -+ h2_stream: ?H2Stream (null)
+    -+ h2_head: bool (false)
+    -+ h2_sent: bool (false)
+
+    -+ fn reset_direct() {
+        let out = this.output
+        out.clear()
+        if out.size > SEND_WITH_READ_MAX {
+            give_large_output(out)
+            this.output = take_small_output()
+        }
+        this.responded = false
+        this.direct_status = 200
+        // A store into a pooled writer is recorded for the collector: write only what changed
+        if this.direct_content_type != "text/plain; charset=utf-8" : this.direct_content_type = "text/plain; charset=utf-8"
+        if isset(this.direct_headers) : this.direct_headers = null
+        if isset(this.direct_trailers) : this.direct_trailers = null
+        if isset(this.direct_file) : this.direct_file = null
+        if isset(this.direct_filename) : this.direct_filename = null
+        if isset(this.direct_stream) : this.direct_stream = null
+        this.direct_stream_size = null
+        if isset(this.direct_response) : this.direct_response = null
+        this.h2_conn = null
+        this.h2_stream = null
+        this.h2_head = false
+        this.h2_sent = false
+    }
 
     // The output buffer, which a parked connection lends to its worker
     -+ fn output_buffer() ByteBuffer {
@@ -214,8 +321,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         // A buffer that grew for a large response goes back to the pool, so an idle
         // connection keeps a small one
         if out.size > SEND_WITH_READ_MAX {
-            if out.size <= OUTPUT_POOL_MAX && output_pool.length < OUTPUT_POOL_COUNT : output_pool.append(out)
-            this.output = ByteBuffer.new(OUTPUT_SMALL_SIZE)
+            give_large_output(out)
+            this.output = take_small_output()
         }
         this.output_pos = 0
         this.body_reader = null
@@ -224,6 +331,9 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.body_open = false
         this.body_chunked = false
         this.websocket_handler = null
+        this.websocket_on_message = null
+        this.websocket_on_open = null
+        this.websocket_on_close = null
         this.websocket_deflate_bits = 0
         this.websocket_protocol = null
 
@@ -235,17 +345,14 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     }
 
     // Makes room for `amount` more bytes, with a pooled buffer when one fits
-    - fn reserve_output(amount: uint) {
+    -+ fn reserve_output(amount: uint) {
         let out = this.output
         let needed = out.length + amount
         if needed <= out.size : return
-        let i = output_pool.length
-        while i > 0 {
-            i--
-            let pooled = output_pool[i]
-            if pooled.size < needed : continue
-            output_pool.swap_remove(i)
+        let pooled = take_large_output(needed)
+        if isset(pooled) {
             pooled.write(out)
+            give_small_output(out)
             this.output = pooled
             return
         }
@@ -256,41 +363,58 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.responded = false
     }
 
-    fn send_response(resp: Response) {
+    /// Responds with a pre-built `Response`, including headers, trailers, files, streams
+    /// or WebSocket upgrades. Useful inside a direct handler when delegating a route to
+    /// code that returns `Response`.
+    + fn send_response(response: Response) {
         if this.responded : return
+        if this.buffered_mode {
+            this.responded = true
+            this.direct_response = response
+            return
+        }
 
-        let filepath = resp.filepath
+        let filepath = response.filepath
         if isset(filepath) {
-            this.send_file(filepath, resp.status, resp.filename, resp.header_list)
+            this.send_file(filepath, response.status, response.filename, response.header_list)
             return
         }
-        let reader = resp.stream_reader
+        let reader = response.stream_reader
         if isset(reader) {
-            let events = resp.event_reader
+            let events = response.event_reader
             if isset(events) : events.stop = this.stop
-            this.send_stream(reader, resp.status, resp.content_type, resp.stream_size, resp.filename, resp.header_list)
+            this.send_stream(reader, response.status, response.content_type, response.stream_size, response.filename, response.header_list)
             return
         }
 
-        let ws = resp.websocket_handler
+        let ws = response.websocket_handler
         if isset(ws) {
-            this.send_upgrade(resp.header_list, ws, resp.websocket_compression)
+            this.send_upgrade(response.header_list, ws, response.websocket_compression)
             return
         }
-        this.send(resp.body, resp.status, resp.content_type, resp.header_list)
+        let ws_msg = response.websocket_on_message
+        if isset(ws_msg) {
+            this.send_upgrade_events(response.header_list, ws_msg, response.websocket_on_open, response.websocket_on_close, response.websocket_compression)
+            return
+        }
+        this.send(response.body, response.status, response.content_type, response.header_list)
     }
 
     /// Answers with the WebSocket upgrade and runs `handler` on the connection once the
-    /// response is sent; the fast-handler form of `WebSocket.upgrade`.
+    /// response is sent; the direct-handler form of `WebSocket.upgrade`.
     ///
     /// A request that is not a valid WebSocket upgrade gets a `400` response and the
     /// handler never runs. `compression` accepts or declines permessage-deflate for this
     /// endpoint; null follows `Server.websocket_compression`. `protocol` and `headers`
     /// work as in `WebSocket.upgrade`.
-    + fn send_websocket(context: Context, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) {
+    + fn send_websocket(request: &RequestView, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) {
         if this.responded : return
-        let request_headers = context.headers()
-        let accept = websocket_accept_key(context.method.to_string(), request_headers)
+        if this.buffered_mode {
+            this.send("WebSocket upgrade requires HTTP/1.1", 400)
+            return
+        }
+        let request_headers = request.headers()
+        let accept = websocket_accept_key(request.method.to_string(), request_headers)
         if !isset(accept) {
             this.send("Expected a WebSocket upgrade request", 400)
             return
@@ -300,7 +424,47 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.send_upgrade(response_headers, handler, compression)
     }
 
+    /// Answers with the WebSocket upgrade in event mode (parked between messages,
+    /// callbacks dispatched on pooled coroutines); the direct-handler form of
+    /// `WebSocket.upgrade_events`.
+    + fn send_websocket_events(
+        request: &RequestView,
+        on_message: fn(WebSocket, &WebSocketMessageView)(),
+        on_open: ?fn(WebSocket)() (null),
+        on_close: ?fn(WebSocket)() (null),
+        compression: ?bool (null),
+        protocol: ?String (null),
+        headers: ?Headers (null)
+    ) {
+        if this.responded : return
+        if this.buffered_mode {
+            this.send("WebSocket upgrade requires HTTP/1.1", 400)
+            return
+        }
+        let request_headers = request.headers()
+        let accept = websocket_accept_key(request.method.to_string(), request_headers)
+        if !isset(accept) {
+            this.send("Expected a WebSocket upgrade request", 400)
+            return
+        }
+        let response_headers = Headers.new()
+        websocket_upgrade_headers(response_headers, accept, request_headers, protocol, headers)
+        this.send_upgrade_events(response_headers, on_message, on_open, on_close, compression)
+    }
+
     - fn send_upgrade(headers: ?Headers, handler: fn(WebSocket)(), compression: ?bool) {
+        this.prepare_upgrade(headers, compression)
+        this.websocket_handler = handler
+    }
+
+    - fn send_upgrade_events(headers: ?Headers, on_message: fn(WebSocket, &WebSocketMessageView)(), on_open: ?fn(WebSocket)(), on_close: ?fn(WebSocket)(), compression: ?bool) {
+        this.prepare_upgrade(headers, compression)
+        this.websocket_on_message = on_message
+        this.websocket_on_open = on_open
+        this.websocket_on_close = on_close
+    }
+
+    - fn prepare_upgrade(headers: ?Headers, compression: ?bool) {
         // Compression is negotiated here, where the server's setting is known
         let context = this.request_context
         if (compression ?? this.websocket_compression) && isset(context) {
@@ -318,7 +482,6 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.close = false
         this.keep_alive = false
         this.send("", 101, "text/plain", headers)
-        this.websocket_handler = handler
     }
 
     /// Responds with `code` and an empty `text/plain` body.
@@ -337,11 +500,20 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     /// answers 304 when the client's copy is current and 206 for a `Range` of bytes,
     /// unless `headers` sets its own `ETag`, `Last-Modified` or `Content-Encoding`.
     + fn send_file(path: String, code: u16 (200), filename: ?String (null), headers: ?Headers (null)) {
+        if this.buffered_mode {
+            if this.responded : return
+            this.responded = true
+            this.direct_status = code
+            this.direct_file = path
+            this.direct_filename = filename
+            this.direct_headers = headers
+            return
+        }
         this.send_file_as(path, null, filename, headers, code)
     }
 
     // `send_file` with the file's metadata when the caller already has it
-    -+ fn send_file_as(path: String, known: ?fs.FileInfo, filename: ?String, headers: ?Headers, code: u16) {
+    -+ fn send_file_as(path: String, known: ?fs.FileInfo, filename: ?String, headers: ?Headers, code: u16, known_cached: ?CachedFile (null)) {
         if this.responded : return
 
         let found = known
@@ -355,20 +527,26 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
             return
         }
 
-        let content_type = fs.mime_type(fs.extension(path))
-        if isset(headers) : content_type = headers.get("content-type") !? content_type
-        let accept_encoding = ""
         let req_ctx = this.request_context
-        if isset(req_ctx) : accept_encoding = req_ctx.header("accept-encoding") !? ""
-        let cached = cached_file(path, info)
-        let plan = this.file_plan_for(code, isset(cached) ? cached.meta : file_meta(info.size, info.modified_time), content_type, headers, accept_encoding)
-        if isset(plan) && (plan.status == 304 || plan.status == 416) {
+        let want_plan = code == 200 && isset(req_ctx) && !(isset(headers) && (headers.has("etag") || headers.has("last-modified") || headers.has("content-encoding")))
+        let is_get = want_plan && isset(req_ctx) && req_ctx.method.equals("GET")
+        let is_head = want_plan && !is_get && isset(req_ctx) && req_ctx.method.equals("HEAD")
+        let has_plan = is_get || is_head
+        let fh = isset(req_ctx) ? scan_h1_file_headers(req_ctx.header_data, is_get) : FileRequestHeaders {}
+        let cached = known_cached ?? cached_file(path, info)
+        let content_type = isset(cached) ? cached.content_type : fs.mime_type(fs.extension(path))
+        if isset(headers) : content_type = headers.get("content-type") !? content_type
+        let plan = has_plan
+            ? file_plan(isset(cached) ? cached.meta : file_meta(info.size, info.modified_time), content_type, this.compress,
+                fh.if_none_match, fh.if_modified_since, fh.range, fh.if_range, fh.accept_encoding)
+            : FilePlan {}
+        if has_plan && (plan.status == 304 || plan.status == 416) {
             this.send_file_status(plan, headers)
             return
         }
         if isset(cached) {
-            if isset(plan) {
-                let sidecar = cached_precompressed(cached, content_type, this.compress, accept_encoding, plan)
+            if has_plan {
+                let sidecar = cached_precompressed(cached, content_type, this.compress, fh.accept_encoding, &plan)
                 if isset(sidecar) {
                     this.send_memory_file(sidecar, content_type, filename, headers, 200, plan)
                     return
@@ -378,29 +556,30 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
                 this.send("", 500, "text/plain", headers)
                 return
             }
-            if isset(plan) && plan.zstd {
+            if has_plan && plan.zstd {
                 plan.zstd = false
                 plan.encoding = "zstd"
                 plan.vary = true
                 this.send_memory_file(cached_file_zstd(cached, data, this.compress_level), content_type, filename, headers, 200, plan)
                 return
             }
-            if isset(plan) && plan.gzip {
+            if has_plan && plan.gzip {
                 plan.gzip = false
                 plan.encoding = "gzip"
                 plan.vary = true
                 this.send_memory_file(cached_file_gzip(cached, data, this.compress_level), content_type, filename, headers, 200, plan)
                 return
             }
-            if isset(plan) {
-                this.send_memory_file(data.range(plan.start, plan.length), content_type, filename, headers, plan.status, plan)
+            if has_plan {
+                let slice = (plan.start == 0 && plan.length == data.bytes) ? data : data.range(plan.start, plan.length)
+                this.send_memory_file(slice, content_type, filename, headers, plan.status, plan)
                 return
             }
             this.send_memory_file(data, content_type, filename, headers, code, null)
             return
         }
-        if isset(plan) {
-            let sidecar = open_precompressed_sidecar(path, info, content_type, this.compress, accept_encoding, plan)
+        if has_plan {
+            let sidecar = open_precompressed_sidecar(path, info, content_type, this.compress, fh.accept_encoding, &plan)
             if isset(sidecar) {
                 this.stream_response(sidecar.to(io.Reader), plan.length, content_type, filename, headers, 200, plan)
                 // A HEAD answer has no body to read the file for
@@ -416,18 +595,19 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         // A HEAD answer has no body to read the file for, nor to compress only to count its bytes
         if this.head {
             stream.close() ! core.cleanup_warning("Failed to close HTTP response file", __FILE__, __LINE__)
-            if isset(plan) && plan.zstd {
+            if has_plan && plan.zstd {
                 this.send_encoded("", 200, content_type, headers, plan, false, "zstd")
                 return
             }
-            if isset(plan) && plan.gzip {
+            if has_plan && plan.gzip {
                 this.send_encoded("", 200, content_type, headers, plan, false, "gzip")
                 return
             }
-            this.stream_response(ByteReader.new(""), isset(plan) ? plan.length : info.size, content_type, filename, headers, isset(plan) ? plan.status : code, plan)
+            let opt_plan: ?FilePlan = has_plan ? plan : null
+            this.stream_response(ByteReader.new(""), has_plan ? plan.length : info.size, content_type, filename, headers, has_plan ? plan.status : code, opt_plan)
             return
         }
-        if isset(plan) {
+        if has_plan {
             if plan.zstd || plan.gzip {
                 let data = io.read_all(stream) !? null
                 stream.close() ! core.cleanup_warning("Failed to close HTTP response file", __FILE__, __LINE__)
@@ -449,21 +629,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         }
 
         this.file_response = stream
-        this.stream_response(stream, isset(plan) ? plan.length : info.size, content_type, filename, headers, isset(plan) ? plan.status : code, plan)
-    }
-
-    // The caching and range answer for a file, or null when the response is not a
-    // plain 200 to a GET or HEAD request
-    - fn file_plan_for(code: u16, meta: FileMeta, content_type: String, headers: ?Headers, accept_encoding: String) ?FilePlan {
-        if code != 200 : return null
-        let context = this.request_context ?! return null
-        let get = context.method.equals("GET")
-        if !get && !context.method.equals("HEAD") : return null
-        if isset(headers) && (headers.has("etag") || headers.has("last-modified") || headers.has("content-encoding")) : return null
-        // Ranges are only defined for GET (RFC 9110 14.2)
-        let range = get ? context.header("range") !? "" : ""
-        return file_plan(meta, content_type, this.compress, context.header("if-none-match") !? "",
-            context.header("if-modified-since") !? "", range, context.header("if-range") !? "", accept_encoding)
+        let opt_plan: ?FilePlan = has_plan ? plan : null
+        this.stream_response(stream, has_plan ? plan.length : info.size, content_type, filename, headers, has_plan ? plan.status : code, opt_plan)
     }
 
     // Answers 304 or 416 for a file
@@ -520,6 +687,16 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     /// is not read.
     + fn send_stream(reader: io.Reader, code: u16 (200), content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null), headers: ?Headers (null)) {
         if this.responded : return
+        if this.buffered_mode {
+            this.responded = true
+            this.direct_status = code
+            this.direct_content_type = content_type
+            this.direct_stream = reader
+            this.direct_stream_size = size
+            this.direct_filename = filename
+            this.direct_headers = headers
+            return
+        }
         if isset(headers) : content_type = headers.get("content-type") !? content_type
         this.stream_response(reader, size, content_type, filename, headers, code, null)
     }
@@ -552,13 +729,15 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     // Sends a file's bytes from memory; a large body goes out after the head without a copy
     - fn send_memory_file(data: String, content_type: String, filename: ?String, headers: ?Headers, code: u16, plan: ?FilePlan) {
         this.responded = true
+        let with_body = ResponseWriter.status_has_body(code) && !this.head
+        let inline_body = with_body && data.bytes <= MEMORY_BODY_COPY_MAX
+        this.reserve_output(256 + content_type.bytes + (inline_body ? data.bytes : 0))
         this.write_file_head(data.bytes, content_type, filename, headers, code, plan)
-        if !ResponseWriter.status_has_body(code) || this.head : return
-        if data.bytes > MEMORY_BODY_COPY_MAX {
+        if !with_body : return
+        if !inline_body {
             this.body_data = data
             return
         }
-        this.reserve_output(data.bytes)
         this.output.write(data)
     }
 
@@ -648,39 +827,89 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     /// values. The body is left out for `1xx`, 204 and 304 responses and for a `HEAD`
     /// request; a `HEAD` response keeps the `Content-Length` of `body`, and 1xx and 204
     /// responses have no `Content-Length`.
-    + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null)) {
+    ///
+    /// `trailers` are sent after the body over HTTP/2 and HTTP/3, like the trailers of a
+    /// `Response`; an HTTP/1.1 response leaves them out.
+    + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) {
         if this.responded : return
+        if this.buffered_mode {
+            this.responded = true
+            let h2c = this.h2_conn
+            let h2s = this.h2_stream
+            if isset(h2c) && isset(h2s) {
+                this.h2_sent = true
+                h2c.respond_direct_body(h2s, body, code, content_type, headers, this, trailers)
+                return
+            }
+            this.direct_status = code
+            this.direct_content_type = content_type
+            this.direct_headers = headers
+            if isset(trailers) : this.direct_trailers = trailers
+            if body.length > 0 {
+                this.reserve_output(body.length)
+                this.output.write(body)
+            }
+            return
+        }
 
         if isset(headers) : content_type = headers.get("content-type") !? content_type
         // A compressible response varies by Accept-Encoding, compressed or not
         let compressible = this.compress && ResponseWriter.status_has_body(code) && body.length >= GZIP_MIN_SIZE
             && response_gzip_type(content_type) && !(isset(headers) && headers.has("content-encoding"))
-        if compressible && this.client_accepts_zstd() {
-            let encoded = gzip_scratch
-            encoded.clear()
-            compress.zstd_into(body, encoded, this.compress_level) ! panic("Compressing into memory cannot fail")
-            this.send_encoded(encoded, code, content_type, headers, null, true, "zstd")
-            if encoded.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
-            return
-        }
-        if compressible && this.client_accepts_gzip() {
-            // Compressed into a buffer of the thread, so no response allocates its own
-            let gzipped = gzip_scratch
-            gzipped.clear()
-            compress.gzip_into(body, gzipped, this.compress_level) ! panic("Compressing into memory cannot fail")
-            this.send_encoded(gzipped, code, content_type, headers, null, true, "gzip")
-            if gzipped.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
-            return
+        if compressible {
+            let context = this.request_context
+            let accept_enc: local &[u8] = isset(context) ? (find_header_view(context.header_data, "accept-encoding") ?? "") : ""
+            if accept_enc.length > 0 {
+                if request_accepts_zstd(accept_enc) {
+                    let encoded = gzip_scratch
+                    encoded.clear()
+                    compress.zstd_into(body, encoded, this.compress_level) ! panic("Compressing into memory cannot fail")
+                    this.send_encoded(encoded, code, content_type, headers, null, true, "zstd")
+                    if encoded.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
+                    return
+                }
+                if request_accepts_gzip(accept_enc) {
+                    // Compressed into a buffer of the thread, so no response allocates its own
+                    let gzipped = gzip_scratch
+                    gzipped.clear()
+                    compress.gzip_into(body, gzipped, this.compress_level) ! panic("Compressing into memory cannot fail")
+                    this.send_encoded(gzipped, code, content_type, headers, null, true, "gzip")
+                    if gzipped.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
+                    return
+                }
+            }
         }
         this.responded = true
 
+        let has_body = ResponseWriter.status_has_body(code) && !this.head
+        let est = 96 + content_type.bytes + (has_body ? body.length : 0)
+        this.reserve_output(est)
         let buf = this.output
+
+        if code == 200 && !this.close && !this.keep_alive && !isset(headers) && this.alt_svc.bytes == 0 {
+            if content_type == "text/plain; charset=utf-8" {
+                buf.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+            } else if content_type == "application/json" {
+                buf.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ")
+            } else if content_type == "text/html; charset=utf-8" {
+                buf.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ")
+            } else {
+                buf.write("HTTP/1.1 200 OK\r\nContent-Type: ")
+                buf.write(response_content_type_is_safe(content_type) ? content_type : "text/plain")
+                buf.write("\r\nContent-Length: ")
+            }
+            buf.write_uint_ascii(body.length)
+            if compressible : buf.write("\r\nVary: Accept-Encoding\r\n\r\n")
+            else : buf.write("\r\n\r\n")
+            if has_body : buf.write(body)
+            return
+        }
 
         this.write_status_line(code)
         // A 1xx response has no body, so it names no content type either
         if code >= 200 {
             buf.write("Content-Type: ")
-            buf.write(response_header_value_is_safe(content_type) ? content_type : "text/plain")
+            buf.write(response_content_type_is_safe(content_type) ? content_type : "text/plain")
             buf.write("\r\n")
         }
         this.write_content_length(code, body.length)
@@ -690,10 +919,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
 
         this.write_headers(headers)
         buf.write("\r\n")
-        if ResponseWriter.status_has_body(code) && !this.head {
-            this.reserve_output(body.length)
-            this.output.write(body)
-        }
+        if has_body : buf.write(body)
     }
 
     // Sends a compressed body (`gzip` or `zstd`)
@@ -717,16 +943,6 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
             this.reserve_output(body.length)
             this.output.write(body)
         }
-    }
-
-    - fn client_accepts_zstd() bool {
-        let context = this.request_context ?! return false
-        return request_accepts_zstd(context.header("accept-encoding") !? "")
-    }
-
-    - fn client_accepts_gzip() bool {
-        let context = this.request_context ?! return false
-        return request_accepts_gzip(context.header("accept-encoding") !? "")
     }
 
     // 1xx, 204 and 304 responses never carry a body (RFC 9110 §6.4.1)
@@ -795,10 +1011,10 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         return this.output.length - this.output_pos
     }
 
-    // A small, fully written response, which may wait to go out with the connection's next read
+    // A fully written response up to SEND_LINK_MAX, which may wait to go out with the connection's next read
     -+ fn can_send_with_read() bool {
         let count = this.count_bytes_to_send()
-        return count > 0 && count <= SEND_WITH_READ_MAX && !isset(this.body_reader) && !isset(this.body_data) && !isset(this.file_response)
+        return count > 0 && count <= SEND_LINK_MAX && !isset(this.body_reader) && !isset(this.body_data) && !isset(this.file_response)
     }
 
     -+ fn unsent_output() &[u8] {

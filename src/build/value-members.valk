@@ -1803,7 +1803,7 @@ fn value_check_call_args(func: Func, callee: Value, args: Array[Value], scope: S
                 && !av.rett.is_nullable_type()
             let lent_locked = lends_plain && (av.rett.get_non_nullable().is_locked || value_is_locked_storage(av))
             if lends_plain && av.rett.get_non_nullable().is_locked : av = vgen_cast(av, av.rett.plain_type())
-            let lent_local = param.type.is_stack_borrow() && !value_is_owned_storage(av)
+            let lent_local = param.type.has_borrowed_refs() && !value_is_owned_storage(av)
             let was_locked = av.rett.has_locked_refs()
             av = value_try_convert(av, scope, ctx, param.type, true, accepts_borrow) !>
             if lent_local : av.ensure_meta().lent_local = true
@@ -2348,6 +2348,7 @@ fn type_refs_all_shared(type: Type) bool {
 
 // A borrow that names its owner, or data that lives on its own: never frame storage
 fn value_is_owned_storage(av: Value) bool {
+    if av.rett.has_borrowed_refs() : return false
     let nn = av.rett.get_non_nullable()
     if nn.is_fat_borrow() || nn.kind == TYPE.ref_of : return !nn.is_local
     return !av.rett.is_inline_type()
@@ -2381,32 +2382,99 @@ fn value_call_lends_local(callee: Value, args: Array[Value]) bool {
     return false
 }
 
+fn value_collect_lent_setup(step: Value, inner_lent: Array[Decl]) {
+    if step.type == VAL.block {
+        each (step.values ?? Array[Value]{}) as inner : value_collect_lent_setup(inner, inner_lent)
+        return
+    }
+    if step.type != VAL.assign : return
+    let target = step.value1 ?! return
+    let source = step.value2 ?! return
+    let decl = target.decl ?! return
+    if target.type == VAL.decl && value_lent_from_args(source, inner_lent) : inner_lent.append(decl)
+}
+
 // A `local` result must come from what the caller lent: a parameter, or a call that was only
 // lent such storage. Storage of the function's own frame dies with it
 fn value_lent_from_args(v: Value, lent: ?Array[Decl] (null)) bool {
+    let t = v.type
+    if t == VAL.null || t == VAL.string || t == VAL.int || t == VAL.float || t == VAL.bool || t == VAL.undefined : return true
     let nn = v.rett.get_non_nullable()
     let borrow = nn.is_fat_borrow() || nn.kind == TYPE.ref_of
     if !v.is_implicit_borrow() && (!borrow || !nn.is_local) : return true
-    let t = v.type
-    if t == VAL.decl : return value_decl_is_lent(v, lent)
-    // A borrow made with '&': where its storage lives
+    if t == VAL.decl {
+        let decl = v.decl ?! return false
+        let pre = v.get_pre_value()
+        if isset(pre) {
+            if decl.is_buffer && pre.type == VAL.assign {
+                let rhs = pre.value2 ?! return false
+                return value_lent_from_args(rhs, lent)
+            }
+            let inner_lent = Array[Decl]{}
+            if isset(lent) : inner_lent.append_many(lent)
+            value_collect_lent_setup(pre, inner_lent)
+            return value_decl_is_lent(v, inner_lent)
+        }
+        return value_decl_is_lent(v, lent)
+    }
+    if t == VAL.class_init || t == VAL.array_init {
+        let base = v.value1
+        if isset(base) && !value_lent_from_args(base, lent) : return false
+        let items = v.values ?! return true
+        each items as item {
+            if !value_lent_from_args(item, lent) : return false
+        }
+        return true
+    }
+    // A borrow made with '&' or a tuple: where its storage lives
     if t == VAL.multi {
         // A part of a borrow, like its data pointer: lent when the borrow is
         let whole = v.value1
-        if isset(whole) && !isset(v.values) : return whole.type == VAL.decl ? value_decl_is_lent(whole, lent) : value_lent_from_args(whole, lent)
+        if isset(whole) && !isset(v.values) : return value_lent_from_args(whole, lent)
+        if nn.is_tuple_type() || v.rett.is_tagged_nullable() {
+            let items = v.values ?! return true
+            each items as item {
+                if !value_lent_from_args(item, lent) : return false
+            }
+            return true
+        }
         let address = (v.values ?? Array[Value]{}).get(1) ! return false
+        while address.type == VAL.ptr_offset || address.type == VAL.cast || address.type == VAL.wrap {
+            address = address.value1 ?! return false
+        }
+        if address.type == VAL.multi {
+            let part_whole = address.value1
+            if isset(part_whole) && !isset(address.values) : return value_lent_from_args(part_whole, lent)
+            return false
+        }
         if address.type != VAL.ptr_of : return false
         let storage = address.value1 ?! return false
+        let through_deref = false
         while true {
             let narrowed = value_narrowed_owned_borrow_source(storage)
             if isset(narrowed) {
                 storage = narrowed
+                through_deref = true
                 continue
             }
-            if storage.type != VAL.prop && storage.type != VAL.ptrv && storage.type != VAL.cast && storage.type != VAL.wrap : break
-            storage = storage.value1 ?! return false
+            if storage.type == VAL.prop || storage.type == VAL.ptrv {
+                through_deref = true
+                storage = storage.value1 ?! return false
+                continue
+            }
+            if storage.type == VAL.cast || storage.type == VAL.wrap {
+                storage = storage.value1 ?! return false
+                continue
+            }
+            break
         }
-        if storage.type == VAL.decl : return value_decl_is_lent(storage, lent)
+        if storage.type == VAL.global : return true
+        if storage.type == VAL.decl {
+            if through_deref && storage.rett.is_gc_type() : return true
+            let snn = storage.rett.get_non_nullable()
+            if !snn.is_fat_borrow() && snn.kind != TYPE.ref_of : return false
+            return value_lent_from_args(storage, lent)
+        }
         return value_lent_from_args(storage, lent)
     }
     if t == VAL.call {
@@ -2425,18 +2493,23 @@ fn value_lent_from_args(v: Value, lent: ?Array[Decl] (null)) bool {
         let inner = v.value1 ?! return false
         return value_lent_from_args(inner, lent)
     }
-    // A value computed after some setup, like a bounds check
+    if t == VAL.load {
+        let addr = v.value1 ?! return false
+        while addr.type == VAL.ptr_offset || addr.type == VAL.cast || addr.type == VAL.wrap {
+            addr = addr.value1 ?! return false
+        }
+        return value_lent_from_args(addr, lent)
+    }
+    // A value computed after some setup, like a bounds check or union pack/extract
     if t == VAL.block {
+        let gs = v.get_graph_source()
+        if isset(gs) : return value_lent_from_args(gs, lent)
         let result = v.value1 ?! return false
         // Temporaries the setup fills from lent values are lent too
         let inner_lent = Array[Decl]{}
         if isset(lent) : inner_lent.append_many(lent)
         each (v.values ?? Array[Value]{}) as step {
-            if step.type != VAL.assign : continue
-            let target = step.value1 ?! continue
-            let source = step.value2 ?! continue
-            let decl = target.decl ?! continue
-            if target.type == VAL.decl && value_lent_from_args(source, inner_lent) : inner_lent.append(decl)
+            value_collect_lent_setup(step, inner_lent)
         }
         return value_lent_from_args(result, inner_lent)
     }
@@ -2445,13 +2518,24 @@ fn value_lent_from_args(v: Value, lent: ?Array[Decl] (null)) bool {
         let no = (v.values ?? Array[Value]{}).get(0) ! return false
         return value_lent_from_args(yes, lent) && value_lent_from_args(no, lent)
     }
+    if t == VAL.error_handler {
+        let call = v.get_pre_value() ?! return false
+        if !value_lent_from_args(call, lent) : return false
+        if v.op.@cast(ERRH_KIND) == ERRH_KIND.value {
+            let alt = v.value2 ?! return false
+            return value_lent_from_args(alt, lent)
+        }
+        return true
+    }
     return false
 }
 
-// A parameter that is itself a borrow: what it points at belongs to the caller
+// A parameter or local proven to only hold caller-lent storage
 fn value_decl_is_lent(v: Value, lent: ?Array[Decl] (null)) bool {
     let decl = v.decl ?! return false
     if isset(lent) && lent.contains(decl) : return true
+    if decl.frame_assigned : return false
+    if decl.lent_from_args : return true
     let nn = decl.type.get_non_nullable()
     return decl.is_arg && (nn.is_fat_borrow() || nn.kind == TYPE.ref_of)
 }
@@ -2468,6 +2552,7 @@ fn value_converts_by_call(av: Value, target: Type) bool {
 }
 
 fn value_is_stack_borrow_source(av: Value) bool {
+    if av.rett.has_borrowed_refs() : return true
     let nn = av.rett.get_non_nullable()
     // A variable holding a borrow is not storage to lend; only a local borrow is
     if nn.is_fat_borrow() : return nn.is_local
