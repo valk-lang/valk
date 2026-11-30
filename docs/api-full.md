@@ -13286,14 +13286,16 @@ wins. Throws `LookupError` when the query string has no such parameter.
     + fn cookie(name: String) String !LookupError
     // Parses the request's `Cookie` header into a new `Map[String]`.
     + fn cookies() Map[String]
+    // Returns the value of the first header called `name` (case-insensitive).
+    + fn header(name: local &[u8]) String !LookupError
     // Returns a zero-copy view of the first header called `name` (case-insensitive).
-    + fn header(name: local &[u8]) local &[u8] !LookupError
+    + fn header_view(name: local &[u8]) local &[u8] !LookupError
     // Parses all request headers into a new `Headers` map.
     + fn headers() Headers
     // Parses all query string parameters into a new `Map[String]`.
     + fn query() Map[String]
     // Returns the URL-decoded value of query parameter `name`.
-    + fn query_param(name: String) String !LookupError
+    + fn query_param(name: local &[u8]) String !LookupError
     // Returns a zero-copy view of the undecoded value of query parameter `name`.
     + fn query_param_view(name: local &[u8]) local &[u8] !LookupError
     // Copies the borrowed request data into an owned `Request` that may outlive the handler.
@@ -13348,6 +13350,12 @@ Returns the value of one cookie; throws `LookupError` when absent.
 Parses the request's `Cookie` header into a new `Map[String]`.
 
 #### header
+
+Returns the value of the first header called `name` (case-insensitive).
+
+Throws `LookupError` when the request has no such header.
+
+#### header_view
 
 Returns a zero-copy view of the first header called `name` (case-insensitive).
 
