@@ -29,8 +29,10 @@ value BATCH_RATE_WINDOW_MS (100)
 // save little and hold every request they gather
 value BATCH_EXPECTED (4)
 // Serving coroutines kept per worker: each drains the ready queue, then waits on its waker for
-// the next batch. When all are busy, temporary ones help out up to SERVE_ACTIVE_MAX
-value SERVE_POOL_MAX (64)
+// the next batch. Created lazily on demand when handlers suspend; when idle, trimmed back to
+// SERVE_IDLE_MAX. Past SERVE_POOL_MAX, temporary ones help out up to SERVE_ACTIVE_MAX
+value SERVE_POOL_MAX (1024)
+value SERVE_IDLE_MAX (64)
 value SERVE_ACTIVE_MAX (4096)
 value H2_SERVE_POOL_MAX (32)
 value SPARE_CONNECTIONS (64)
@@ -253,6 +255,13 @@ class Worker {
     overflow_servers: uint (0)
     serve_runners: uint (0)
     serve_waking: uint (0)
+    // Adaptive wake burst for parked connections: 1 for synchronous handlers, ramps up
+    // exponentially when handlers suspend so async batches start in parallel without
+    // one-connection-per-event-loop-turn stalls
+    serve_burst: uint (1)
+    serve_trim_to: uint (SERVE_POOL_MAX)
+    serve_dispatches: uint (0)
+    idle_serve_dispatches: uint (0)
     // HTTP/2 connections with ready streams and the pool of coroutines serving them
     h2_ready: Deque[H2Connection] (.new())
     h2_idle_servers: Array[sync.Waker] (.{})
@@ -272,6 +281,9 @@ class Worker {
     }
 
     fn has_idle_memory() bool {
+        #if OS == "linux"
+        if this.servers > SERVE_IDLE_MAX : return true
+        #end
         return gc.gc.mem_usage_thread >= IDLE_RELEASE || this.mem_held >= this.mem_released + IDLE_RELEASE
     }
 
@@ -490,6 +502,24 @@ class Worker {
         if usage > this.mem_held : this.mem_held = usage
         if now - this.last_idle_check < IDLE_CHECK_MS : return
         this.last_idle_check = now
+        #if OS == "linux"
+        let dispatches = this.serve_dispatches
+        let pool_idle = dispatches == this.idle_serve_dispatches
+        this.idle_serve_dispatches = dispatches
+        if pool_idle && this.servers > SERVE_IDLE_MAX && this.ready.length == 0
+            && this.serve_runners == 0 && this.serve_waking == 0
+            && this.idle_servers.length == this.servers {
+            this.serve_trim_to = SERVE_IDLE_MAX
+            this.serve_burst = 1
+            let excess = this.servers - SERVE_IDLE_MAX
+            while excess > 0 {
+                let waker = this.idle_servers.pop_last() ! break
+                this.serve_waking++
+                waker.wake()
+                excess--
+            }
+        }
+        #end
         gc.flush_allocations()
         let allocated = gc.gc.mem_new
         let collections = gc.gc.collect_count
@@ -1011,22 +1041,34 @@ class Worker {
     }
 
     // Serving coroutines that wait get the woken connections; one runner drains a synchronous
-    // batch without waking extra coroutines, and `worker_serve_on_yield` wakes another the
-    // instant a handler actually suspends (on I/O, timers, or database work).
+    // batch without waking extra coroutines, and `worker_serve_on_yield` ramps up wakes
+    // exponentially when handlers suspend (on I/O, timers, or database work).
     fn dispatch_ready() {
-        if this.ready.length == 0 : return
+        let avail = this.ready.length
+        if avail == 0 : return
+        this.serve_dispatches++
+        this.serve_trim_to = SERVE_POOL_MAX
+        let want = this.serve_burst
+        if want > avail : want = avail
+        let active = this.serve_runners + this.serve_waking
+        while active < want {
+            let idle = this.idle_servers.pop_last() ! break
+            this.serve_waking++
+            active++
+            idle.wake()
+        }
         if this.serve_runners == 0 && this.serve_waking == 0 {
             this.wake_one_server()
         }
     }
 
-    fn wake_one_server() {
-        if this.ended : return
+    fn wake_one_server() bool {
+        if this.ended : return false
         let idle = this.idle_servers.pop_last() !? null
         if isset(idle) {
             this.serve_waking++
             idle.wake()
-            return
+            return true
         }
         if this.servers < SERVE_POOL_MAX {
             let waker = sync.Waker.new() !? null
@@ -1034,20 +1076,30 @@ class Worker {
                 this.servers++
                 this.serve_waking++
                 co this.serve_loop(waker)
-                return
+                return true
             }
         }
         if this.servers + this.overflow_servers < SERVE_ACTIVE_MAX {
             this.overflow_servers++
             this.serve_waking++
             co this.serve_overflow()
+            return true
         }
+        return false
     }
 
     fn serve_runner_yielded() {
         this.serve_runners--
-        if this.ready.length > 0 && this.serve_runners == 0 && this.serve_waking == 0 {
-            this.wake_one_server()
+        let avail = this.ready.length
+        if avail == 0 : return
+        if this.serve_burst < WATCH_BATCH {
+            this.serve_burst *= 2
+            if this.serve_burst > WATCH_BATCH : this.serve_burst = WATCH_BATCH
+        }
+        let want = this.serve_burst
+        if want > avail : want = avail
+        while this.serve_runners + this.serve_waking < want {
+            if !this.wake_one_server() : break
         }
     }
 
@@ -1063,6 +1115,7 @@ class Worker {
             this.serve_waking--
             this.serve_ready()
             if this.ended : break
+            if this.servers > this.serve_trim_to && this.ready.length == 0 : break
             this.idle_servers.append(waker)
             waker.wait()
             if this.ended : break
@@ -1086,6 +1139,7 @@ class Worker {
             } else {
                 self_coro.on_yield_fn = null
                 self_coro.on_yield_arg = null
+                if this.serve_burst > 1 : this.serve_burst = this.serve_burst >> 1
             }
         }
         this.serve_runners--
