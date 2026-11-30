@@ -4034,7 +4034,9 @@ type RequestHandler (atomic fn(Request)(Response))
     + query_string: local &[u8]
 
     // Returns the value of one cookie; throws `LookupError` when absent.
-    + fn cookie(name: String) String !LookupError
+    + fn cookie(name: local &[u8]) String !LookupError
+    // Returns a zero-copy view of one cookie's value; throws `LookupError` when absent.
+    + fn cookie_view(name: local &[u8]) local &[u8] !LookupError
     // Parses the request's `Cookie` header into a new `Map[String]`.
     + fn cookies() Map[String]
     // Returns the value of the first header called `name` (case-insensitive).
