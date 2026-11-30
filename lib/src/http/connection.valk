@@ -333,6 +333,7 @@ class Connection {
                 res.reset()
                 let leftover = context.parsed_index
                 let socket = WebSocket.from_server(this.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
+                socket.async_worker = worker
                 socket.deflate_level = server.websocket_compression_level
                 socket.deflate_min_size = server.websocket_compression_min_size
                 this.release_body()
@@ -362,6 +363,7 @@ class Connection {
                 res.reset()
                 let leftover = context.parsed_index
                 let socket = WebSocket.from_server(this.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
+                socket.async_worker = worker
                 socket.deflate_level = server.websocket_compression_level
                 socket.deflate_min_size = server.websocket_compression_min_size
                 this.release_body()
@@ -435,21 +437,27 @@ class Connection {
             return
         }
 
-        if this.woken {
+        let woken = this.woken
+        let had_data = this.recv_bytes > 0
+        if woken {
             this.woken = false
-            if this.recv_bytes > 0 {
-                ws.append_received(this.input.view(0, this.recv_bytes))
-                this.input.clear()
-                this.recv_bytes = 0
-                worker.give_buffer(this.input, worker.spare_inputs, INPUT_POOL_MAX)
-            }
+            this.recv_bytes = 0
         }
+        ws.read_short = false
 
         while server.stopping == 0 && !ws.is_closed {
-            // Busy WS connections stay on their coroutine; ones that paused park between messages
-            if worker.parking && this.last_gap_ms >= PARK_GAP_MS {
-                let msg = ws.try_read() ! break
+            // Event-mode WS connections always park between messages when parking is enabled,
+            // keeping every connection on the same fair FIFO ready queue without holding stacks.
+            // Skip redundant `read_now()` syscalls once a direct recv or short TCP read already
+            // drained the socket buffer.
+            if worker.parking {
+                let allow_io = this.netcon.direct
+                    ? (this.input_signaled || (woken && !had_data))
+                    : (!ws.read_short || this.input_signaled)
+                if allow_io : this.input_signaled = false
+                let msg = ws.try_read(allow_io) ! break
                 if isset(msg) {
+                    had_data = true
                     this.active = true
                     on_message(ws, msg)
                     this.active = false
@@ -469,9 +477,7 @@ class Connection {
                 this.served = true
                 continue
             }
-            let wait_start = time.mono_ms()
             let msg = ws.read() ! break
-            if this.served : this.last_gap_ms = time.mono_ms() - wait_start
             this.active = true
             on_message(ws, msg)
             this.active = false
@@ -489,12 +495,8 @@ class Connection {
         }
         let ws = this.ws
         if isset(ws) : ws.release_idle_buffers()
-        let now = time.mono_ms()
-        this.worker.now = now
         this.head_started = 0
-        // Set `idle_since` so `Worker.wake` tracks `last_gap_ms` for adaptive parking,
-        // while `deadline_ms = 0` keeps parked WS connections from HTTP idle eviction
-        this.idle_since = now
+        this.idle_since = 0
         this.deadline_ms = 0
         this.active = false
         this.parked = true
@@ -505,7 +507,6 @@ class Connection {
             return true
         }
         this.parked = false
-        this.idle_since = 0
         return false
     }
 

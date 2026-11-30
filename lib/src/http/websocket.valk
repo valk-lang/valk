@@ -87,6 +87,8 @@ value WS_COMPRESS_MIN_SIZE (256)
 value WS_HEADER_ROOM (14)
 // Bytes queued behind a pending write before further writes wait for it
 value WS_MAX_QUEUE (4 * 1024 * 1024)
+// Per-thread scratch buffer for small unmasked server frames (Linux non-TLS synchronous send)
+global ws_send_scratch: ByteBuffer (.new(4106))
 // Frames per vectored write: `send_parts_now` takes 64 parts per call
 value WS_MAX_PARTS (64)
 value WS_DEFLATE_TAIL ("\x00\x00\xff\xff")
@@ -144,7 +146,7 @@ fn ws_clear_pools() {
 /// }
 /// ```
 + class WebSocket {
-    - con: net.TcpConnection
+    -+ con: net.TcpConnection
     - input: ByteBuffer
     - input_pos: uint (0)
     - read_size: uint (WS_INITIAL_READ_SIZE)
@@ -162,12 +164,14 @@ fn ws_clear_pools() {
     - in_fragment: bool (false)
     - is_client: bool
     // A write owns the socket; others append to `queue`, which it sends next
-    - writing: bool (false)
-    - queue: ByteBuffer (ByteBuffer.new(0))
+    -+ writing: bool (false)
+    -+ queue: ByteBuffer (ByteBuffer.new(0))
     - sending: ByteBuffer (ByteBuffer.new(0))
+    -+ async_worker: ?Worker (null)
+    -+ read_short: bool (false)
     - max_queue: uint (WS_MAX_QUEUE)
     - close_sent: bool (false)
-    - closed: bool (false)
+    -+ closed: bool (false)
     /// The largest message accepted, in bytes (after decompression); a larger one closes
     /// the connection with code 1009. Defaults to 16 MB.
     + max_message_size: uint (WS_DEFAULT_MAX_MESSAGE_SIZE)
@@ -548,6 +552,18 @@ fn ws_clear_pools() {
             this.flush_deferred() !>
             return
         }
+        #if URING
+        let worker = this.async_worker
+        if isset(worker) && this.con.direct && !this.close_sent && !isset(this.con.ssl) {
+            let total: uint = 0
+            each parts as part : total += part.length
+            if total > 0 && total <= 65536 {
+                this.writing = true
+                if worker.submit_ws_send_parts(this, parts, total) : return
+                this.writing = false
+            }
+        }
+        #end
         this.writing = true
         let sent = this.con.write_now(parts) ! {
             this.writing = false
@@ -575,6 +591,14 @@ fn ws_clear_pools() {
     - fn flush_deferred() !WebSocketError {
         if this.closed : throw .net(.io(.closed))
         if this.writing || this.queue.length == 0 : return
+        #if URING
+        let worker = this.async_worker
+        if isset(worker) && this.con.direct && !this.close_sent && !isset(this.con.ssl) && this.queue.length <= 65536 {
+            this.writing = true
+            if worker.submit_ws_send_buf(this, this.queue) : return
+            this.writing = false
+        }
+        #end
         this.writing = true
         let out = this.queue
         this.queue = this.sending
@@ -639,6 +663,16 @@ fn ws_clear_pools() {
         input.write(data)
     }
 
+    fn append_received_raw(data: ptr, bytes: uint) {
+        if bytes == 0 : return
+        @unsafe
+        let input = this.input
+        ws_take_buf(input, input.length + bytes)
+        input.reserve(bytes)
+        mem.copy_bytes(data, input.view_spare(bytes).data, bytes)
+        input.skip(bytes)
+    }
+
     fn release_idle_buffers() {
         if this.input.length == 0 : ws_give_buf(this.input)
         if this.output.length == 0 : ws_give_buf(this.output)
@@ -668,19 +702,31 @@ fn ws_clear_pools() {
             let batch_limit = this.max_queue < 65536 ? this.max_queue : 65536
             let batching = !isset(this.con.ssl) && !this.close_sent && this.input_pos < this.input.length && this.queue.length < batch_limit
             if this.writing || batching || this.queue.length > 0 {
+                if this.queue.length == 0 : ws_take_buf(this.queue, data.length + 10)
                 websocket_append_unmasked(this.queue, first.to(u8), data)
                 if !this.writing && (!batching || this.queue.length >= batch_limit) : this.flush_deferred() !>
                 return
             }
             if data.length <= 4096 {
+                #if OS == "linux"
+                if !isset(this.con.ssl) && !this.con.direct {
+                    let frame = ws_send_scratch
+                    frame.clear()
+                    websocket_append_unmasked(frame, first.to(u8), data)
+                    this.write_out(.{ frame.view() }) !>
+                    return
+                }
+                #end
                 let frame = this.output
                 frame.clear()
+                ws_take_buf(frame, data.length + 10)
                 websocket_append_unmasked(frame, first.to(u8), data)
                 this.write_out(.{ frame.view() }) !>
                 return
             }
             let frame = this.output
             frame.clear()
+            ws_take_buf(frame, WS_HEADER_ROOM)
             frame.skip(WS_HEADER_ROOM)
             this.finish_frame(first, data.length, data) !>
             return
@@ -967,10 +1013,11 @@ fn ws_clear_pools() {
     }
 
     // Non-blocking read of the next complete message; returns null when more bytes are needed.
-    fn try_read() ?WebSocketMessage !WebSocketError {
+    // When `allow_io` is false, only decodes bytes already buffered in `this.input`.
+    fn try_read(allow_io: bool (true)) ?WebSocketMessage !WebSocketError {
         if this.closed : throw .net(.io(.closed))
         if !this.in_fragment {
-            if !this.try_fill(2) !> : return null
+            if !this.try_fill(2, allow_io) !> : return null
             let input = this.input
             let pos = this.input_pos
             let b0 = input.get(pos)
@@ -982,12 +1029,12 @@ fn ws_clear_pools() {
                 let header: uint = 2
                 let ok = true
                 if length == 126 {
-                    if !this.try_fill(4) !> : return null
+                    if !this.try_fill(4, allow_io) !> : return null
                     pos = this.input_pos
                     length = (input.get(pos + 2).to(uint) << 8) | input.get(pos + 3).to(uint)
                     header = 4
                 } else if length == 127 {
-                    if !this.try_fill(10) !> : return null
+                    if !this.try_fill(10, allow_io) !> : return null
                     pos = this.input_pos
                     length = u64.read_big_endian(input.view(pos + 2, 8)).to(uint)
                     if (length >> 63) != 0 : ok = false
@@ -996,7 +1043,7 @@ fn ws_clear_pools() {
                 let max = this.max_message_size
                 if ok && (max == 0 || length <= max) {
                     if masked : header += 4
-                    if !this.try_fill(header + length) !> : return null
+                    if !this.try_fill(header + length, allow_io) !> : return null
                     pos = this.input_pos
                     let payload = input.view(pos + header, length)
                     if masked {
@@ -1016,7 +1063,7 @@ fn ws_clear_pools() {
         let out: ?ByteBuffer = null
         while true {
             let writer: ?io.Writer = isset(out) ? out.to(io.Writer) : null
-            let state = this.try_read_frame_into(writer) !>
+            let state = this.try_read_frame_into(writer, allow_io) !>
             if state == 0 : return null
             if state == 2 {
                 let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
@@ -1027,7 +1074,7 @@ fn ws_clear_pools() {
                 // First payload frame needed an output buffer; retry once with `out` allocated
                 let buf = ByteBuffer.new(256)
                 out = buf
-                let s2 = this.try_read_frame_into(buf.to(io.Writer)) !>
+                let s2 = this.try_read_frame_into(buf.to(io.Writer), allow_io) !>
                 if s2 == 0 : return null
                 if s2 == 2 {
                     let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
@@ -1040,9 +1087,9 @@ fn ws_clear_pools() {
 
     // 0: would block, 1: frame consumed (control or non-final fragment), 2: message complete,
     // 3: complete message needs an output buffer before consuming
-    - fn try_read_frame_into(out: ?io.Writer) uint !WebSocketError {
+    - fn try_read_frame_into(out: ?io.Writer, allow_io: bool) uint !WebSocketError {
         if this.closed : throw .net(.io(.closed))
-        if !this.try_fill(2) !> : return 0
+        if !this.try_fill(2, allow_io) !> : return 0
         let input = this.input
         let pos = this.input_pos
         let b0 = input.get(pos)
@@ -1058,12 +1105,12 @@ fn ws_clear_pools() {
         let length = (b1 & 0x7f).to(uint)
         let header: uint = 2
         if length == 126 {
-            if !this.try_fill(4) !> : return 0
+            if !this.try_fill(4, allow_io) !> : return 0
             pos = this.input_pos
             length = (input.get(pos + 2).to(uint) << 8) | input.get(pos + 3).to(uint)
             header = 4
         } else if length == 127 {
-            if !this.try_fill(10) !> : return 0
+            if !this.try_fill(10, allow_io) !> : return 0
             pos = this.input_pos
             length = 0
             let i: uint = 2
@@ -1091,14 +1138,14 @@ fn ws_clear_pools() {
             let max = this.max_message_size
             if max > 0 && (length > max || this.fragments.length > max || length > max - this.fragments.length) : this.fail(1009, "Message too large") !>
         }
-        if !this.try_fill(header + length) !> : return 0
+        if !this.try_fill(header + length, allow_io) !> : return 0
         if !is_control && fin && !isset(out) : return 3
         let done = this.read_frame_into(out) !>
         return done ? 2 : 1
     }
 
     // Non-blocking version of `fill`: returns true when `needed` bytes are buffered, false on EAGAIN
-    - fn try_fill(needed: uint) bool !WebSocketError {
+    - fn try_fill(needed: uint, allow_io: bool) bool !WebSocketError {
         let input = this.input
         if input.length - this.input_pos >= needed : return true
         if !this.writing && this.queue.length > 0 : this.flush_deferred() !>
@@ -1107,6 +1154,7 @@ fn ws_clear_pools() {
             else : input.clear_until(this.input_pos)
             this.input_pos = 0
         }
+        if !allow_io : return false
         while input.length < needed {
             let need_now = needed - input.length
             let ask = need_now > WS_READ_SIZE ? need_now : WS_READ_SIZE
@@ -1121,9 +1169,11 @@ fn ws_clear_pools() {
                 throw E
             }
             if !isset(got) {
+                this.read_short = true
                 if input.length == 0 : ws_give_buf(input)
                 return false
             }
+            this.read_short = !isset(this.con.ssl) && got < ask
             input.skip(got)
         }
         return true
@@ -1167,12 +1217,13 @@ fn ws_clear_pools() {
         throw .protocol
     }
 
-    - fn finish() {
+    fn finish() {
         if this.closed : return
         if !this.writing && this.queue.length > 0 : this.flush_deferred() ! {}
         this.closed = true
         // A pending write sends what was queued (such as a close frame) first
         while this.writing : time.sleep_ms(1)
+        this.async_worker = null
         this.queue.clear()
         ws_give_buf(this.queue)
         this.sending.clear()
