@@ -241,6 +241,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 
 ```js
 + extend &[u8] {
+    // Compares this byte slice with `cmp` in unsigned byte order; returns negative, 0, or positive.
+    + fn compare(cmp: local &[u8]) int
     // Returns whether the bytes are exactly the bytes of `cmp`.
     + fn equals(cmp: String) bool
     // Returns whether the `length` bytes at `offset` are exactly the bytes of `cmp`.
@@ -3500,6 +3502,8 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 + fn escape(code: local &[u8], options: ?EscapeOptions (null)) String
 // Writes `code` escaped as `escape` does to `out` and returns the bytes written.
 + fn escape_into(code: local &[u8], out: Writer, options: ?EscapeOptions (null)) uint !io:IoError
+// Writes `code` with `<`, `>`, `"`, `'` and `&` escaped directly into `buf`.
++ fn escape_to_buffer(code: local &[u8], buf: ByteBuffer) void
 // Returns `code` with the value of every URL attribute whose scheme is not allowed emptied.
 + fn sanitize_url_attributes(code: String, allowed_schemes: Array[String] (.{ "http", "https", "mailto" })) String
 // Writes `sanitize_url_attributes(code, allowed_schemes)` to `out` and returns the bytes written.
@@ -3531,7 +3535,7 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 ## Aliases for 'http'
 
 ```js
-type DirectHandler (atomic fn(RequestView, ResponseWriter)())
+type DirectHandler (atomic fn(&RequestView, ResponseWriter)())
 // Length in bytes of an HTTP date string (`Sun, 06 Nov 1994 08:49:37 GMT`, 29 bytes).
 + value HTTP_DATE_SIZE (29)
 type RequestHandler (atomic fn(Request)(Response))
@@ -3576,9 +3580,9 @@ type RequestHandler (atomic fn(Request)(Response))
 // Sends a request and returns the final response, following redirects.
 + fn request(method: String, url: String, options: ?Options (null)) ClientResponse !HttpError
 // Creates a `Server` with default settings for `handler` and runs it; see `Server.start`.
-+ fn serve(host: String, port: u16, handler: atomic fn(RequestView, ResponseWriter)() | atomic fn(Request)(Response), worker_count: uint (0)) void !HttpError
++ fn serve(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response), worker_count: uint (0)) void !HttpError
 // Like `serve`, with a zero-copy direct handler receiving a non-escaping `RequestView` and writing straight to a `ResponseWriter`.
-+ fn serve_direct(host: String, port: u16, handler: atomic fn(RequestView, ResponseWriter)(), worker_count: uint (0)) void !HttpError
++ fn serve_direct(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)(), worker_count: uint (0)) void !HttpError
 ```
 
 ## Classes for 'http'
@@ -4116,9 +4120,9 @@ type RequestHandler (atomic fn(Request)(Response))
     // Responds with status `code` and a body streamed from `reader`.
     + fn send_stream(reader: Reader, code: u16 (200), content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null), headers: ?Headers (null)) void
     // Answers with the WebSocket upgrade and runs `handler` on the connection once the response is sent; the direct-handler form of `WebSocket.upgrade`.
-    + fn send_websocket(req: RequestView, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
+    + fn send_websocket(req: &RequestView, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
     // Answers with the WebSocket upgrade in event mode (parked between messages, callbacks dispatched on pooled coroutines); the direct-handler form of `WebSocket.upgrade_events`.
-    + fn send_websocket_events(req: RequestView, on_message: fn(WebSocket, WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
+    + fn send_websocket_events(req: &RequestView, on_message: fn(WebSocket, WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
 }
 ```
 
@@ -4220,11 +4224,11 @@ type RequestHandler (atomic fn(Request)(Response))
     // Serves files from the directory `dir` under `route_prefix` before a request reaches the handler.
     + fn add_static_dir(route_prefix: String, dir: String, index: ?String (null)) void !io:IoError
     // Sets the handler that answers each request: either a regular `Request -> Response` handler or a zero-copy direct `(RequestView, ResponseWriter)` handler.
-    + fn handle(handler: atomic fn(RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
+    + fn handle(handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
     // Sets a zero-copy direct handler receiving a non-escaping `RequestView` and writing directly to a `ResponseWriter`, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
-    + fn handle_direct(handler: atomic fn(RequestView, ResponseWriter)()) void
+    + fn handle_direct(handler: atomic fn(&RequestView, ResponseWriter)()) void
     // Creates a server for `host` and `port`; nothing is opened until `start`.
-    + static fn new(host: String, port: u16, handler: atomic fn(RequestView, ResponseWriter)() | atomic fn(Request)(Response) (handler_default)) Server
+    + static fn new(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response) (handler_default)) Server
     // Stops accepting connections and gives in-flight requests `timeout_ms` to finish.
     + fn request_shutdown(timeout_ms: uint (5000)) void
     // Sets the largest accepted request body in bytes for requests whose path matches `route_prefix`; 0 means no limit.
