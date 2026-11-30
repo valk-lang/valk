@@ -4118,7 +4118,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Answers with the WebSocket upgrade and runs `handler` on the connection once the response is sent; the direct-handler form of `WebSocket.upgrade`.
     + fn send_websocket(req: RequestView, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
     // Answers with the WebSocket upgrade in event mode (parked between messages, callbacks dispatched on pooled coroutines); the direct-handler form of `WebSocket.upgrade_events`.
-    + fn send_websocket_events(req: RequestView, on_message: fn(WebSocket, WebSocketMessage)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
+    + fn send_websocket_events(req: RequestView, on_message: fn(WebSocket, WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
 }
 ```
 
@@ -4273,7 +4273,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Answers a server request with the WebSocket upgrade, then runs `handler` on the connection.
     + static fn upgrade(request: Request, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
     // Answers a server request with the WebSocket upgrade using event callbacks.
-    + static fn upgrade_events(request: Request, on_message: fn(WebSocket, WebSocketMessage)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
+    + static fn upgrade_events(request: Request, on_message: fn(WebSocket, WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
     // Sends `text` as one text message; the bytes must be UTF-8.
     + fn write(text: local &[u8]) void !WebSocketError
     // Sends `data` as one binary message.
@@ -4321,6 +4321,21 @@ type RequestHandler (atomic fn(Request)(Response))
 
     // Whether this is a text message.
     + get is_text: bool
+}
+```
+
+```js
+// A non-escaping zero-copy view of a WebSocket message, borrowing from the connection's read buffer for the duration of an `upgrade_events` callback.
++ local struct WebSocketMessageView {
+    // The message payload; valid UTF-8 for a text message.
+    + data: local &[u8]
+    // Whether the message is text or binary.
+    + type: WebSocketMessageType
+
+    // Whether this is a text message.
+    + get is_text: bool
+    // Copies the borrowed payload into an owned `WebSocketMessage`.
+    + fn to_message() WebSocketMessage
 }
 ```
 

@@ -70,6 +70,28 @@ use mem
     }
 }
 
+/// A non-escaping zero-copy view of a WebSocket message, borrowing from the
+/// connection's read buffer for the duration of an `upgrade_events` callback.
+///
+/// Copy `data` with `data.to_string()` (or call `to_message()`) when message data
+/// needs to outlive the callback.
++ local struct WebSocketMessageView {
+    /// Whether the message is text or binary.
+    + type: WebSocketMessageType (.text)
+    /// The message payload; valid UTF-8 for a text message.
+    + data: local &[u8] ("")
+
+    /// Whether this is a text message.
+    + get is_text: bool {
+        return this.type == WebSocketMessageType.text
+    }
+
+    /// Copies the borrowed payload into an owned `WebSocketMessage`.
+    + fn to_message() WebSocketMessage {
+        return WebSocketMessage { type: this.type, data: this.data.to_string() }
+    }
+}
+
 value WS_OP_CONTINUATION (0)
 value WS_OP_TEXT (1)
 value WS_OP_BINARY (2)
@@ -249,7 +271,7 @@ fn ws_clear_pools() {
     /// coroutine so handlers can freely block on database or network I/O.
     + static fn upgrade_events(
         request: Request,
-        on_message: fn(WebSocket, WebSocketMessage)(),
+        on_message: fn(WebSocket, WebSocketMessageView)(),
         on_open: ?fn(WebSocket)() (null),
         on_close: ?fn(WebSocket)() (null),
         compression: ?bool (null),
@@ -708,6 +730,14 @@ fn ws_clear_pools() {
                 return
             }
             if data.length <= 4096 {
+                #if URING
+                let worker = this.async_worker
+                if isset(worker) && this.con.direct && !this.close_sent && !isset(this.con.ssl) {
+                    this.writing = true
+                    if worker.submit_ws_send_frame(this, first.to(u8), data) : return
+                    this.writing = false
+                }
+                #end
                 #if OS == "linux"
                 if !isset(this.con.ssl) && !this.con.direct {
                     let frame = ws_send_scratch
@@ -1012,12 +1042,13 @@ fn ws_clear_pools() {
         if isset(out) : out.write(data) ! throw .net(.io(.write))
     }
 
-    // Non-blocking read of the next complete message; returns null when more bytes are needed.
+    // Non-blocking zero-copy dispatch of the next complete message to `on_message`.
+    // Returns true if a message was dispatched, false when more bytes are needed.
     // When `allow_io` is false, only decodes bytes already buffered in `this.input`.
-    fn try_read(allow_io: bool (true)) ?WebSocketMessage !WebSocketError {
+    fn dispatch_try_read(on_message: fn(WebSocket, WebSocketMessageView)(), allow_io: bool (true)) bool !WebSocketError {
         if this.closed : throw .net(.io(.closed))
         if !this.in_fragment {
-            if !this.try_fill(2, allow_io) !> : return null
+            if !this.try_fill(2, allow_io) !> : return false
             let input = this.input
             let pos = this.input_pos
             let b0 = input.get(pos)
@@ -1029,12 +1060,12 @@ fn ws_clear_pools() {
                 let header: uint = 2
                 let ok = true
                 if length == 126 {
-                    if !this.try_fill(4, allow_io) !> : return null
+                    if !this.try_fill(4, allow_io) !> : return false
                     pos = this.input_pos
                     length = (input.get(pos + 2).to(uint) << 8) | input.get(pos + 3).to(uint)
                     header = 4
                 } else if length == 127 {
-                    if !this.try_fill(10, allow_io) !> : return null
+                    if !this.try_fill(10, allow_io) !> : return false
                     pos = this.input_pos
                     length = u64.read_big_endian(input.view(pos + 2, 8)).to(uint)
                     if (length >> 63) != 0 : ok = false
@@ -1043,7 +1074,7 @@ fn ws_clear_pools() {
                 let max = this.max_message_size
                 if ok && (max == 0 || length <= max) {
                     if masked : header += 4
-                    if !this.try_fill(header + length, allow_io) !> : return null
+                    if !this.try_fill(header + length, allow_io) !> : return false
                     pos = this.input_pos
                     let payload = input.view(pos + header, length)
                     if masked {
@@ -1053,10 +1084,17 @@ fn ws_clear_pools() {
                     if opcode == WS_OP_TEXT && !websocket_utf8_is_valid(payload) {
                         this.fail(1007, "Invalid UTF-8") !>
                     }
-                    let data = payload.to_string()
-                    this.consume_input(header + length)
+                    // Advance `input_pos` before calling `on_message` so `send_frame` sees
+                    // whether pipelined frames follow, while keeping `input` intact until return
+                    this.input_pos = pos + header + length
                     let kind = opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
-                    return WebSocketMessage { type: kind, data: data }
+                    on_message(this, WebSocketMessageView { type: kind, data: payload })
+                    if this.input_pos >= input.length {
+                        input.clear()
+                        if input.size > 65536 : input.shrink_capacity(WS_READ_SIZE)
+                        this.input_pos = 0
+                    }
+                    return true
                 }
             }
         }
@@ -1064,25 +1102,30 @@ fn ws_clear_pools() {
         while true {
             let writer: ?io.Writer = isset(out) ? out.to(io.Writer) : null
             let state = this.try_read_frame_into(writer, allow_io) !>
-            if state == 0 : return null
+            if state == 0 : return false
             if state == 2 {
                 let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
-                let text = isset(out) ? out.to_string() : ""
-                return WebSocketMessage { type: kind, data: text }
+                if isset(out) {
+                    on_message(this, WebSocketMessageView { type: kind, data: out.view(0, out.length) })
+                } else {
+                    on_message(this, WebSocketMessageView { type: kind, data: "" })
+                }
+                return true
             }
             if state == 3 {
                 // First payload frame needed an output buffer; retry once with `out` allocated
                 let buf = ByteBuffer.new(256)
                 out = buf
                 let s2 = this.try_read_frame_into(buf.to(io.Writer), allow_io) !>
-                if s2 == 0 : return null
+                if s2 == 0 : return false
                 if s2 == 2 {
                     let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
-                    return WebSocketMessage { type: kind, data: buf.to_string() }
+                    on_message(this, WebSocketMessageView { type: kind, data: buf.view(0, buf.length) })
+                    return true
                 }
             }
         }
-        return null
+        return false
     }
 
     // 0: would block, 1: frame consumed (control or non-final fragment), 2: message complete,
