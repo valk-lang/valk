@@ -751,13 +751,13 @@ gives an empty view.
     // Compares this byte slice with `cmp` in unsigned byte order; returns negative, 0, or positive.
     + fn compare(cmp: local &[u8]) int
     // Returns whether the bytes are exactly the bytes of `cmp`.
-    + fn equals(cmp: String) bool
+    + fn equals(cmp: local &[u8]) bool
     // Returns whether the `length` bytes at `offset` are exactly the bytes of `cmp`.
-    + fn equals_at(offset: uint, length: uint, cmp: String) bool
+    + fn equals_at(offset: uint, length: uint, cmp: local &[u8]) bool
     // Returns whether the `length` bytes at `offset` equal `cmp`, ignoring ASCII case.
-    + fn equals_at_ignore_ascii_case(offset: uint, length: uint, cmp: String) bool
+    + fn equals_at_ignore_ascii_case(offset: uint, length: uint, cmp: local &[u8]) bool
     // Returns whether the bytes equal `cmp` when ASCII letters are compared case-insensitively.
-    + fn equals_ignore_ascii_case(cmp: String) bool
+    + fn equals_ignore_ascii_case(cmp: local &[u8]) bool
     // Returns whether any byte is an ASCII control character (below 32, or 127 DEL).
     + fn has_ascii_control(allow_tab: bool (false)) bool
     // Returns the index of the first `byte` at or after `start_index`.
@@ -765,7 +765,7 @@ gives an empty view.
     // Returns a `ByteReader` that reads these bytes from the start without copying them.
     + fn reader() ByteReader
     // Returns whether the slice begins with the bytes of `cmp`; an empty `cmp` always matches.
-    + fn starts_with(cmp: String) bool
+    + fn starts_with(cmp: local &[u8]) bool
     // Returns a new `String` holding a copy of the bytes with `A`-`Z` lowered to `a`-`z`.
     + fn to_ascii_lower_string() String
     // Parses the bytes as a decimal floating-point number, with the rules of `String.to_float`.
@@ -11590,8 +11590,6 @@ Set at startup: `true` in `GC_DEBUG` builds (such as `make test`), `false` other
 + fn escape(code: local &[u8], options: ?EscapeOptions (null)) String
 // Writes `code` escaped as `escape` does to `out` and returns the bytes written.
 + fn escape_into(code: local &[u8], out: Writer, options: ?EscapeOptions (null)) uint !io:IoError
-// Writes `code` with `<`, `>`, `"`, `'` and `&` escaped directly into `buf`.
-+ fn escape_to_buffer(code: local &[u8], buf: ByteBuffer) void
 // Returns `code` with the value of every URL attribute whose scheme is not allowed emptied.
 + fn sanitize_url_attributes(code: String, allowed_schemes: Array[String] (.{ "http", "https", "mailto" })) String
 // Writes `sanitize_url_attributes(code, allowed_schemes)` to `out` and returns the bytes written.
@@ -11613,10 +11611,6 @@ Writes `code` escaped as `escape` does to `out` and returns the bytes written.
 
 A `ByteBuffer` is written directly; any other writer receives the escaped text in one
 write. Throws when `out` fails.
-
-### escape_to_buffer
-
-Writes `code` with `<`, `>`, `"`, `'` and `&` escaped directly into `buf`.
 
 ### sanitize_url_attributes
 
@@ -11749,10 +11743,8 @@ The kind of a WebSocket message.
 + fn put(url: String, body: String, options: ?Options (null)) ClientResponse !HttpError
 // Sends a request and returns the final response, following redirects.
 + fn request(method: String, url: String, options: ?Options (null)) ClientResponse !HttpError
-// Creates a `Server` with default settings for `handler` and runs it; see `Server.start`.
+// Creates a `Server` with default settings for `handler` and runs it; see `Server.start` and `Server.handle`.
 + fn serve(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response), worker_count: uint (0)) void !HttpError
-// Like `serve`, with a zero-copy direct handler receiving a non-escaping `RequestView` and writing straight to a `ResponseWriter`.
-+ fn serve_direct(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)(), worker_count: uint (0)) void !HttpError
 ```
 
 ### create_request
@@ -11840,15 +11832,8 @@ println(res.status)
 
 ### serve
 
-Creates a `Server` with default settings for `handler` and runs it; see `Server.start`.
-
-### serve_direct
-
-Like `serve`, with a zero-copy direct handler receiving a non-escaping `RequestView`
-and writing straight to a `ResponseWriter`.
-
-Skips allocating `Request` and `Response` per call and works across HTTP/1.1, HTTPS,
-HTTP/2 and HTTP/3.
+Creates a `Server` with default settings for `handler` and runs it; see `Server.start`
+and `Server.handle`.
 
 ## Classes for 'http'
 
@@ -12131,7 +12116,7 @@ stored between requests: a client that wants to send these back adds them to the
 `Cookie` header of its next request itself.
 
 ```js
-// The parse state of one HTTP/1.x message; `fast` handlers receive it as the request.
+// The parse state of one HTTP/1.x message.
 + class Context {
     // The request method as sent, such as `GET`.
     ~+ method: &[u8]
@@ -12175,10 +12160,10 @@ stored between requests: a client that wants to send these back adds them to the
 
 ### Context
 
-The parse state of one HTTP/1.x message; `fast` handlers receive it as the request.
+The parse state of one HTTP/1.x message.
 
-`method`, `path` and `query_string` are views into the connection's input buffer and
-are only valid during the handler call; copy them with `to_string()` to keep them.
+`method`, `path` and `query_string` are views into the input buffer and are only valid
+until the next message is parsed; copy them with `to_string()` to keep them.
 `headers()`, `query()`, `form()`, `json()` and `files()` parse on first use and
 cache the result.
 
@@ -13288,17 +13273,27 @@ wins. Throws `LookupError` when the query string has no such parameter.
     + fn cookie_view(name: local &[u8]) local &[u8] !LookupError
     // Parses the request's `Cookie` header into a new `Map[String]`.
     + fn cookies() Map[String]
+    // Returns the uploaded files of a `multipart/form-data` body, like `Request.files`.
+    + fn files() Map[InMemoryFile]
+    // Returns the form fields of the request body, read like `Request.form`.
+    + fn form() Map[String]
     // Returns the value of the first header called `name` (case-insensitive).
     + fn header(name: local &[u8]) String !LookupError
     // Returns a zero-copy view of the first header called `name` (case-insensitive).
     + fn header_view(name: local &[u8]) local &[u8] !LookupError
     // Parses all request headers into a new `Headers` map.
     + fn headers() Headers
+    // Returns the request body as JSON, like `Request.json`: a body that is not valid JSON gives an empty object.
+    + fn json() Value
+    // Returns the request body as JSON, like `Request.parse_json`: throws when it is not valid JSON.
+    + fn parse_json() Value !json:ParseError
     // Parses all query string parameters into a new `Map[String]`.
     + fn query() Map[String]
+    // Returns every value of each query string parameter, in order, in a new map.
+    + fn query_grouped() Map[Array[String]]
     // Returns the URL-decoded value of query parameter `name`.
     + fn query_param(name: local &[u8]) String !LookupError
-    // Returns a zero-copy view of the undecoded value of query parameter `name`.
+    // Returns a zero-copy view of the value of query parameter `name` as sent: neither the name nor the value is percent-decoded.
     + fn query_param_view(name: local &[u8]) local &[u8] !LookupError
     // Copies the borrowed request data into an owned `Request` that may outlive the handler.
     + fn to_request() Request
@@ -13355,6 +13350,17 @@ Returns a zero-copy view of one cookie's value; throws `LookupError` when absent
 
 Parses the request's `Cookie` header into a new `Map[String]`.
 
+#### files
+
+Returns the uploaded files of a `multipart/form-data` body, like `Request.files`.
+
+#### form
+
+Returns the form fields of the request body, read like `Request.form`.
+
+`form`, `files`, `json` and `parse_json` each copy the request to parse it; call
+`to_request()` once when a handler uses several of them.
+
 #### header
 
 Returns the value of the first header called `name` (case-insensitive).
@@ -13371,9 +13377,23 @@ Throws `LookupError` when the request has no such header.
 
 Parses all request headers into a new `Headers` map.
 
+#### json
+
+Returns the request body as JSON, like `Request.json`: a body that is not valid
+JSON gives an empty object.
+
+#### parse_json
+
+Returns the request body as JSON, like `Request.parse_json`: throws when it is not
+valid JSON.
+
 #### query
 
 Parses all query string parameters into a new `Map[String]`.
+
+#### query_grouped
+
+Returns every value of each query string parameter, in order, in a new map.
 
 #### query_param
 
@@ -13383,7 +13403,8 @@ Throws `LookupError` when absent.
 
 #### query_param_view
 
-Returns a zero-copy view of the undecoded value of query parameter `name`.
+Returns a zero-copy view of the value of query parameter `name` as sent: neither
+the name nor the value is percent-decoded.
 
 Throws `LookupError` when absent.
 
@@ -13567,7 +13588,7 @@ Creates a `text/plain; charset=utf-8` response.
 Trailing headers sent after the response body over HTTP/2 and HTTP/3, created empty on first access.
 
 ```js
-// Writes the response for one request; passed to `direct` handlers.
+// Writes the response for one request; passed to direct handlers.
 + class ResponseWriter {
     // Whether a response has been written for the current request.
     ~ responded: bool
@@ -13579,26 +13600,27 @@ Trailing headers sent after the response body over HTTP/2 and HTTP/3, created em
     // Responds with status `code` and the file at `path`; responds 404 when it cannot be opened.
     + fn send_file(path: String, code: u16 (200), filename: ?String (null), headers: ?Headers (null)) void
     // Responds with a pre-built `Response`, including headers, trailers, files, streams or WebSocket upgrades. Useful inside a direct handler when delegating a route to code that returns `Response`.
-    + fn send_response(resp: Response) void
+    + fn send_response(response: Response) void
     // Responds with `code` and an empty `text/plain` body.
     + fn send_status(code: u16) void
     // Responds with status `code` and a body streamed from `reader`.
     + fn send_stream(reader: Reader, code: u16 (200), content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null), headers: ?Headers (null)) void
     // Answers with the WebSocket upgrade and runs `handler` on the connection once the response is sent; the direct-handler form of `WebSocket.upgrade`.
-    + fn send_websocket(req: &RequestView, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
+    + fn send_websocket(request: &RequestView, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
     // Answers with the WebSocket upgrade in event mode (parked between messages, callbacks dispatched on pooled coroutines); the direct-handler form of `WebSocket.upgrade_events`.
-    + fn send_websocket_events(req: &RequestView, on_message: fn(WebSocket, WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
+    + fn send_websocket_events(request: &RequestView, on_message: fn(WebSocket, &WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) void
 }
 ```
 
 ### ResponseWriter
 
-Writes the response for one request; passed to `direct` handlers.
+Writes the response for one request; passed to direct handlers.
 
-Only the first `send`, `send_status`, `send_file` or `send_stream` call per request
-has an effect; later calls are ignored. A direct handler that does not respond makes
-the server answer 400. Output is buffered and sent by the server after the handler
-returns. Works across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
+Only the first `send`, `send_status`, `send_file`, `send_stream`, `send_response`,
+`send_websocket` or `send_websocket_events` call per request has an effect; later
+calls are ignored. A direct handler that does not respond makes the server answer
+400. Output is buffered and sent by the server after the handler returns. Works
+across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
 
 #### responded
 
@@ -13681,11 +13703,11 @@ callbacks dispatched on pooled coroutines); the direct-handler form of
     // Returns an independent copy of the route.
     + fn clone() Route[T]
     // Returns the value of one `@name` part (or `*` for a wildcard part) from `path`, like `params(path, decode).get(name)` without extracting the other parts.
-    + fn param(path: String, name: String, decode: bool (true)) String !LookupError
-    // Returns a zero-copy slice of one `@name` part from borrowed `path` (not percent-decoded).
+    + fn param(path: local &[u8], name: local &[u8], decode: bool (true)) String !LookupError
+    // Returns a zero-copy view of one `@name` part of `path`, not percent-decoded.
     + fn param_view(path: local &[u8], name: local &[u8]) local &[u8] !LookupError
     // Returns the values of the route's `@name` parts, taken from `path`, and the rest of the path matched by a `*` part under the name `*`.
-    + fn params(path: String, decode: bool (true)) Map[String]
+    + fn params(path: local &[u8], decode: bool (true)) Map[String]
 }
 ```
 
@@ -13710,7 +13732,7 @@ Throws `LookupError` when the route has no such part or `path` is shorter than i
 
 #### param_view
 
-Returns a zero-copy slice of one `@name` part from borrowed `path` (not percent-decoded).
+Returns a zero-copy view of one `@name` part of `path`, not percent-decoded.
 
 Throws `LookupError` when the route has no such part or `path` is shorter than it.
 
@@ -13730,13 +13752,11 @@ missing leading `/` do not shift the values; missing parts are left out.
     // Registers `handler` for `method` and the path pattern `path`.
     + fn add(method: String, path: String, handler: T) void
     // Returns the methods with a route for `path`, sorted.
-    + fn allowed_methods(path: String) Array[String]
+    + fn allowed_methods(path: local &[u8]) Array[String]
     // Returns an independent copy of the router and its routes.
     + fn clone() Router[T]
     // Returns the route that matches `method` and `path`.
-    + fn find(method: String, path: String) Route[T] !LookupError
-    // Returns the route that matches borrowed `method` and `path` slices without allocating.
-    + fn find_view(method: local &[u8], path: local &[u8]) Route[T] !LookupError
+    + fn find(method: local &[u8], path: local &[u8]) Route[T] !LookupError
     // Creates an empty router; also backs `Router[T]{}` and default construction.
     + static fn new() Router[T]
 }
@@ -13790,12 +13810,6 @@ Returns the route that matches `method` and `path`.
 
 Throws `missing` when no route matches. `path` must not contain the query string.
 
-#### find_view
-
-Returns the route that matches borrowed `method` and `path` slices without allocating.
-
-Throws `missing` when no route matches. `path` must not contain the query string.
-
 #### new
 
 Creates an empty router; also backs `Router[T]{}` and default construction.
@@ -13814,7 +13828,7 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     // The compression level `compress` uses, from 1 (fastest) to 9 (smallest). Defaults to 1: on JSON and HTML it is about 40% faster than level 6 and the output only a few percent larger, the trade nginx makes by default.
     + compress_level: uint
     // On Linux, plain connections live in io_uring's own table of sockets instead of the process's, so the open-file limit (`RLIMIT_NOFILE`) does not cap how many a server holds, and waiting connections receive into a buffer pool the kernel fills. Such a socket has no descriptor number: its local address and socket options are not available. Ignored with TLS, on other systems and on kernels before 5.19.
-    + direct: bool
+    + direct_descriptors: bool
     // How long a request head may take to arrive once it started, and how long the TLS handshake may take, in milliseconds.
     + header_timeout_ms: uint
     // The address the server listens on.
@@ -13862,10 +13876,8 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     + fn add_middleware(middleware: atomic fn(Request, atomic fn(Request)(Response))(Response)) void
     // Serves files from the directory `dir` under `route_prefix` before a request reaches the handler.
     + fn add_static_dir(route_prefix: String, dir: String, index: ?String (null)) void !io:IoError
-    // Sets the handler that answers each request: either a regular `Request -> Response` handler or a zero-copy direct `(RequestView, ResponseWriter)` handler.
+    // Sets the handler that answers each request: a regular handler that gets a `Request` and returns a `Response`, or a direct handler that gets a `&RequestView` and answers through a `ResponseWriter`.
     + fn handle(handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
-    // Sets a zero-copy direct handler receiving a non-escaping `RequestView` and writing directly to a `ResponseWriter`, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
-    + fn handle_direct(handler: atomic fn(&RequestView, ResponseWriter)()) void
     // Creates a server for `host` and `port`; nothing is opened until `start`.
     + static fn new(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response) (handler_default)) Server
     // Stops accepting connections and gives in-flight requests `timeout_ms` to finish.
@@ -13933,7 +13945,7 @@ The compression level `compress` uses, from 1 (fastest) to 9 (smallest). Default
 on JSON and HTML it is about 40% faster than level 6 and the output only a few percent
 larger, the trade nginx makes by default.
 
-#### direct
+#### direct_descriptors
 
 On Linux, plain connections live in io_uring's own table of sockets instead of the
 process's, so the open-file limit (`RLIMIT_NOFILE`) does not cap how many a server
@@ -13956,14 +13968,11 @@ Enables HTTP/2: negotiated through ALPN with HTTP/1.1 as fallback when `tls` is
 configured, or cleartext HTTP/2 (`h2c` prior knowledge) with HTTP/1.1 as fallback
 without `tls`.
 
-Requires the regular handler; `start` fails with `init` when a `fast` handler is set.
-
 #### http3
 
 Enables HTTP/3 over QUIC (UDP) on the same port alongside the TCP listener.
 
-Requires `tls` and the regular handler; `start` fails with `init` without `tls` or
-when a `fast` handler is set.
+Requires `tls`; `start` fails with `init` without it.
 
 #### idle_timeout_ms
 
@@ -14074,7 +14083,7 @@ handler.
 
 It gets the request and `next`, the rest of the chain: it can answer by itself, or
 call `next(req)` and change or inspect the response, for logging, authentication or
-CORS headers. Middleware added first runs first. Static files and a `direct` handler
+CORS headers. Middleware added first runs first. Static files and a direct handler
 are served without it.
 
 ```valk
@@ -14106,25 +14115,21 @@ current copy and 206 for a `Range`.
 
 #### handle
 
-Sets the handler that answers each request: either a regular `Request -> Response`
-handler or a zero-copy direct `(RequestView, ResponseWriter)` handler.
+Sets the handler that answers each request: a regular handler that gets a `Request`
+and returns a `Response`, or a direct handler that gets a `&RequestView` and answers
+through a `ResponseWriter`.
 
-#### handle_direct
-
-Sets a zero-copy direct handler receiving a non-escaping `RequestView` and writing
-directly to a `ResponseWriter`, supported across HTTP/1.1, HTTPS, HTTP/2 and HTTP/3.
-
-Used instead of the regular `Request` handler when set. A handler that does not
-respond makes the server answer 400. Call `req.to_request()` or copy slices when
-request data needs to outlive the handler call.
+A direct handler reads the request from the connection buffer without copying it,
+over HTTP/1.1, HTTPS, HTTP/2 and HTTP/3. The view cannot leave the handler: copy
+what has to stay with `to_string()` or `req.to_request()`. A direct handler that
+does not respond makes the server answer 400.
 
 #### new
 
 Creates a server for `host` and `port`; nothing is opened until `start`.
 
-Accepts either a regular `Request -> Response` handler or a zero-copy direct
-`(RequestView, ResponseWriter)` handler. The default handler answers every
-request with "Hello world!".
+`handler` is a regular or a direct handler, see `handle`. The default handler
+answers every request with "Hello world!".
 
 #### request_shutdown
 
@@ -14216,7 +14221,7 @@ cannot be read.
     // Answers a server request with the WebSocket upgrade, then runs `handler` on the connection.
     + static fn upgrade(request: Request, handler: fn(WebSocket)(), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
     // Answers a server request with the WebSocket upgrade using event callbacks.
-    + static fn upgrade_events(request: Request, on_message: fn(WebSocket, WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
+    + static fn upgrade_events(request: Request, on_message: fn(WebSocket, &WebSocketMessageView)(), on_open: ?fn(WebSocket)() (null), on_close: ?fn(WebSocket)() (null), compression: ?bool (null), protocol: ?String (null), headers: ?Headers (null)) Response
     // Sends `text` as one text message; the bytes must be UTF-8.
     + fn write(text: local &[u8]) void !WebSocketError
     // Sends `data` as one binary message.
