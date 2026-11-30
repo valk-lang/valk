@@ -4045,8 +4045,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + fn query() Map[String]
     // Returns the URL-decoded value of query parameter `name`.
     + fn query_param(name: String) String !LookupError
-    // Returns a zero-copy view of the raw (undecoded) value of query parameter `name`.
-    + fn query_param_raw(name: local &[u8]) local &[u8] !LookupError
+    // Returns a zero-copy view of the undecoded value of query parameter `name`.
+    + fn query_param_view(name: local &[u8]) local &[u8] !LookupError
     // Copies the borrowed request data into an owned `Request` that may outlive the handler.
     + fn to_request() Request
 }
