@@ -94,10 +94,19 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
         now: time.mono_ms()
     }
     #if URING
-    // Plain connections live in this thread's io_uring table when it has one: they do not count
-    // against the process's descriptor limit, and wait for their next request on a poll there
-    if !io.use_epoll_backend() && server.direct && server.has_plain_listener && io.uring_files() > 0 : worker.side = coro.side_channel()
-    worker.direct = isset(worker.side)
+    // Plain connections live in this thread's io_uring table when `direct` is enabled;
+    // even without `direct`, plain WebSockets use io_uring multishot recv + async send
+    // over regular fds when the kernel supports provided buffer rings and full sends.
+    if !io.use_epoll_backend() && server.has_plain_listener {
+        if server.direct && io.uring_files() > 0 {
+            worker.side = coro.side_channel()
+            worker.direct = true
+            worker.uring_ws = true
+        } else if io.uring_links_full_sends() && io.uring_recv_buffers() {
+            worker.side = coro.side_channel()
+            worker.uring_ws = true
+        }
+    }
     if worker.direct {
         #if TEST
         let first_slot = first_slot_for_test
@@ -107,6 +116,8 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
             worker.slot_gens.append(0)
         }
         #end
+    }
+    if isset(worker.side) {
         worker.parking = true
         co worker.watch_direct()
     }
@@ -218,6 +229,8 @@ class Worker {
     // Connections are direct descriptors of this thread's io_uring, parked on polls there whose
     // completions come through `side`
     direct: bool (false)
+    // Plain WebSocket connections use io_uring multishot recv + async send through `side`
+    uring_ws: bool (false)
     #if URING
     side: ?coro.SideChannel (null)
     ws_sends: Array[WsSendSlot] (.{})
@@ -400,6 +413,7 @@ class Worker {
             pooled.parked = false
             pooled.woken = false
             pooled.polled = false
+            pooled.uring_polled = false
             pooled.recv_bytes = 0
             pooled.input_signaled = false
             pooled.in_parked_list = false
@@ -490,6 +504,12 @@ class Worker {
         if !burst && !retry : return
         output_pool.clear()
         ws_clear_pools()
+        #if URING
+        each this.free_ws_sends as sid {
+            let slot = this.ws_sends.get(sid) ! continue
+            slot.buf.release_storage()
+        }
+        #end
         this.spare_inputs.clear()
         this.spare_outputs.clear()
         this.empty_holders.clear()
@@ -601,7 +621,8 @@ class Worker {
     fn park(connection: Connection) bool {
         let fd = connection.fd
         #if URING
-        if connection.netcon.direct {
+        let use_uring = connection.netcon.direct || (this.uring_ws && isset(connection.ws) && !isset(connection.netcon.ssl))
+        if use_uring {
             // Checking through the ring would yield while the connection counts as parked, and
             // a wake meanwhile would serve it twice: it reads on its coroutine instead
             if connection.input_signaled {
@@ -610,13 +631,19 @@ class Worker {
             }
             // A slot past the payload's bits would name another connection: it reads on its coroutine
             if connection.slot + 1 >= (1 << SLOT_BITS) : return false
+            // If this connection was previously registered in epoll (e.g. HTTP keep-alive before
+            // upgrading to WebSocket), detach it from epoll before arming io_uring.
+            if connection.polled && !connection.uring_polled : this.unregister(connection)
             if !connection.polled {
+                let ring: uint = connection.netcon.direct ? connection.netcon.direct_ring : 0
+                let direct = connection.netcon.direct
                 let armed = isset(connection.ws)
-                    ? (io.recv_direct_multishot(connection.netcon.direct_ring, fd, this.poll_payload(connection.slot))
-                        || io.recv_direct_select(connection.netcon.direct_ring, fd, this.poll_payload(connection.slot)))
-                    : io.recv_direct_select(connection.netcon.direct_ring, fd, this.poll_payload(connection.slot))
+                    ? (io.recv_multishot(ring, fd, direct, this.poll_payload(connection.slot))
+                        || io.recv_select(ring, fd, direct, this.poll_payload(connection.slot)))
+                    : io.recv_select(ring, fd, direct, this.poll_payload(connection.slot))
                 if !armed : return false
                 connection.polled = true
+                connection.uring_polled = true
             }
             if !connection.in_parked_list {
                 this.unlink(connection)
@@ -681,6 +708,7 @@ class Worker {
                 i++
                 if slot == uint.$max : continue
                 let connection = (this.parked.get(slot) !? null) ?! continue
+                if connection.uring_polled : continue
                 // The client's end gets no later edge, and a read of its last request stops before it
                 if events & (io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP) != 0 : connection.input_signaled = true
                 if !connection.parked {
@@ -737,12 +765,13 @@ class Worker {
         if buf.size < data.length + 10 : ws_take_buf(buf, data.length + 10)
         websocket_append_unmasked(buf, first, data)
         slot.ws = ws
-        if io.send_direct_async(ws.con.direct_ring, ws.con.fd, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
+        let ring: uint = ws.con.direct ? ws.con.direct_ring : 0
+        if io.send_async(ring, ws.con.fd, ws.con.direct, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
             return true
         }
         slot.ws = null
         buf.clear()
-        if buf.size > 8192 || this.free_ws_sends.length >= 128 : ws_give_buf(buf)
+        if buf.size > 4096 || this.free_ws_sends.length >= 2048 : ws_give_buf(buf)
         this.free_ws_sends.append(id)
         return false
     }
@@ -756,12 +785,13 @@ class Worker {
         if buf.size < total : ws_take_buf(buf, total)
         each parts as part : buf.write(part)
         slot.ws = ws
-        if io.send_direct_async(ws.con.direct_ring, ws.con.fd, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
+        let ring: uint = ws.con.direct ? ws.con.direct_ring : 0
+        if io.send_async(ring, ws.con.fd, ws.con.direct, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
             return true
         }
         slot.ws = null
         buf.clear()
-        if buf.size > 8192 || this.free_ws_sends.length >= 128 : ws_give_buf(buf)
+        if buf.size > 4096 || this.free_ws_sends.length >= 2048 : ws_give_buf(buf)
         this.free_ws_sends.append(id)
         return false
     }
@@ -774,7 +804,8 @@ class Worker {
         buf.clear()
         buf.swap(src)
         slot.ws = ws
-        if io.send_direct_async(ws.con.direct_ring, ws.con.fd, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
+        let ring: uint = ws.con.direct ? ws.con.direct_ring : 0
+        if io.send_async(ring, ws.con.fd, ws.con.direct, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
             return true
         }
         slot.ws = null
@@ -826,7 +857,7 @@ class Worker {
             return
         }
         buf.clear()
-        if buf.size > 8192 || this.free_ws_sends.length >= 128 : ws_give_buf(buf)
+        if buf.size > 4096 || this.free_ws_sends.length >= 2048 : ws_give_buf(buf)
         this.free_ws_sends.append(send_id)
         ws.writing = false
         if ws.queue.length > 0 && !ws.closed {
@@ -870,7 +901,10 @@ class Worker {
                     continue
                 }
                 let more = (event.flags & io.IORING_CQE_F_MORE.to(u32)) != 0
-                if !more : connection.polled = false
+                if !more {
+                    connection.polled = false
+                    connection.uring_polled = false
+                }
                 if buffered {
                     if event.res > 0 : this.take_received(connection, event.ring, bid, event.res.to(uint), more)
                     io.give_recv_buffer(event.ring, bid)
@@ -1256,9 +1290,11 @@ class Worker {
         if !client.polled : return
         client.polled = false
         #if URING
-        if client.netcon.direct {
+        if client.uring_polled {
+            client.uring_polled = false
             // Before the close: an armed receive keeps the socket of a closed slot alive
-            io.cancel_side(client.netcon.direct_ring, this.poll_payload(client.slot))
+            let ring: uint = client.netcon.direct ? client.netcon.direct_ring : 0
+            io.cancel_side(ring, this.poll_payload(client.slot))
             return
         }
         #end

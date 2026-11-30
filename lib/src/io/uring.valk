@@ -60,9 +60,15 @@ fn uring() *ext.io_uring !IoError {
     // completion queue stays large for many connections that finish at once
     let params: [u32 x 30] = @undefined
     mem.clear_bytes(@ref(params).@cast(ptr), 120)
-    params[1] = 2048
+    params[1] = 4096
     params[2] = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG
-    let err = ext.io_uring_queue_init_params(256, inst, @ref(params).@cast(ptr))
+    let err = ext.io_uring_queue_init_params(512, inst, @ref(params).@cast(ptr))
+    if err < 0 {
+        mem.clear_bytes(@ref(params).@cast(ptr), 120)
+        params[1] = 2048
+        params[2] = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG
+        err = ext.io_uring_queue_init_params(256, inst, @ref(params).@cast(ptr))
+    }
     if err < 0 {
         mem.clear_bytes(@ref(params).@cast(ptr), 120)
         params[1] = 2048
@@ -100,6 +106,21 @@ value DIRECT_TABLE_MAX ((1 << 18) - 64)
 
 global uring_files_size: uint
 global uring_files_tried: bool
+global uring_recv_tried: bool
+
+// Registers the main ring's provided buffer ring without a fixed-file table, so regular
+// socket descriptors can use `recv_multishot` / `recv_select` too (Linux 5.19+).
+fn uring_recv_buffers() bool {
+    let ring = uring() ! return false
+    let main = uring_instance ?! return false
+    if isset(main.recv) : return true
+    if uring_recv_tried : return false
+    uring_recv_tried = true
+    let buffers = recv_buffers(ring) ?! return false
+    main.recv_memory = buffers.memory
+    main.recv = buffers
+    return true
+}
 
 // The size of this thread's table of direct descriptors, registered on first use; 0 when the
 // kernel has none (before 5.19)
@@ -114,10 +135,7 @@ fn uring_files() uint {
     if size > DIRECT_TABLE_MAX : size = DIRECT_TABLE_MAX
     if size < 64 : return 0
     if !register_files_sparse(ring, size) : return 0
-    let main = uring_instance ?! return 0
-    let buffers = recv_buffers(ring) ?! return 0
-    main.recv_memory = buffers.memory
-    main.recv = buffers
+    if !uring_recv_buffers() : return 0
     uring_files_size = size
     return size
 }
@@ -484,38 +502,38 @@ fn close_direct(index: uint, slot: i32) {
     close.file_index = (slot + 1).to(u32)
 }
 
-// Arms one receive on the direct descriptor `slot` of ring `index`, into a buffer the kernel
-// picks from the ring's group (`RecvBuffers`). It completes as a side event with `payload`;
-// with data, its flags carry `IORING_CQE_F_BUFFER` and the buffer id above bit 16
-fn recv_direct_select(index: uint, slot: i32, payload: uint) bool {
+// Arms one receive on `fd` (a direct slot when `direct` is true, or a regular fd on ring 0),
+// into a buffer the kernel picks from the ring's group (`RecvBuffers`). It completes as a side
+// event with `payload`; with data, its flags carry `IORING_CQE_F_BUFFER` and the buffer id above bit 16
+fn recv_select(index: uint, fd: i32, direct: bool, payload: uint) bool {
     @unsafe
     let sqe = detached_sqe(index, payload) ! return false
-    io_uring_prep_rw(ext.IORING_OP.RECV, sqe, slot, null, RECV_BUFFER_SIZE.to(u32), 0)
-    sqe.flags = (IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT).to(u8)
+    io_uring_prep_rw(ext.IORING_OP.RECV, sqe, fd, null, RECV_BUFFER_SIZE.to(u32), 0)
+    sqe.flags = (direct ? (IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT) : IOSQE_BUFFER_SELECT).to(u8)
     return true
 }
 
-// Arms a multishot receive on the direct descriptor `slot` of ring `index` (Linux 6.0+).
-// Stays armed across completions while `IORING_CQE_F_MORE` is set in the CQE flags.
-fn recv_direct_multishot(index: uint, slot: i32, payload: uint) bool {
+// Arms a multishot receive on `fd` (a direct slot when `direct` is true, or a regular fd on ring 0;
+// Linux 6.0+). Stays armed across completions while `IORING_CQE_F_MORE` is set in the CQE flags.
+fn recv_multishot(index: uint, fd: i32, direct: bool, payload: uint) bool {
     @unsafe
     if !uring_links_full_sends() : return false
     let sqe = detached_sqe(index, payload) ! return false
-    io_uring_prep_rw(ext.IORING_OP.RECV, sqe, slot, null, 0, 0)
+    io_uring_prep_rw(ext.IORING_OP.RECV, sqe, fd, null, 0, 0)
     sqe.ioprio = IORING_RECV_MULTISHOT.to(u16)
-    sqe.flags = (IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT).to(u8)
+    sqe.flags = (direct ? (IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT) : IOSQE_BUFFER_SELECT).to(u8)
     return true
 }
 
-// Sends `len` bytes from `data` on the direct descriptor `slot` of ring `index` without
-// waiting; completes as a side event with `payload`. Caller keeps `data` alive until the
-// completion arrives.
-fn send_direct_async(index: uint, slot: i32, data: ptr, len: u32, payload: uint) bool {
+// Sends `len` bytes from `data` on `fd` (a direct slot when `direct` is true, or a regular fd on
+// ring 0) without waiting; completes as a side event with `payload`. Caller keeps `data` alive
+// until the completion arrives.
+fn send_async(index: uint, fd: i32, direct: bool, data: ptr, len: u32, payload: uint) bool {
     @unsafe
     if !uring_links_full_sends() : return false
     let sqe = detached_sqe(index, payload) ! return false
-    io_uring_prep_send(sqe, slot, data, len, ext.MSG_NOSIGNAL | ext.MSG_WAITALL)
-    sqe.flags = IOSQE_FIXED_FILE.to(u8)
+    io_uring_prep_send(sqe, fd, data, len, ext.MSG_NOSIGNAL | ext.MSG_WAITALL)
+    if direct : sqe.flags = IOSQE_FIXED_FILE.to(u8)
     return true
 }
 
@@ -582,7 +600,7 @@ fn sq_space_left(ring: *ext.io_uring) uint {
 }
 
 fn uring_flush_space(ring: *ext.io_uring, needed: uint) {
-    if uring_unsubmitted + needed <= 128 && sq_space_left(ring) >= needed : return
+    if uring_unsubmitted + needed <= 256 && sq_space_left(ring) >= needed : return
     uring_submit(ring)
     while sq_space_left(ring) < needed {
         if uring_submit(ring) == 0 : break
