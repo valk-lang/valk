@@ -1,0 +1,165 @@
+use time
+
+// Per-thread min-heap of lightweight callback timers (sync.after, sync.ticker, CancelToken.cancel_after).
+// Avoids allocating a 1-4 MiB coroutine stack per pending timer and allows immediate cancellation.
+global cb_timers: Array[CallbackTimer] (.new(16))
+
+class CallbackBox $atomic {
+    func: atomic fn()(bool)
+}
+
+class CallbackTimer $atomic {
+    deadline_ns: uint (0)
+    interval_ns: uint (0)
+    repeating: bool (false)
+    // 1-based index in owner thread's `cb_timers` heap (0 = not in heap); touched only by owner thread
+    slot: uint (0)
+    owner_home: ?ptr (null)
+    // 1 = armed, 0 = cancelled or finished
+    active: uint (1)
+    callback: ?CallbackBox (null)
+
+    fn cancel() @threadsafe {
+        if !atomic_cas(this.active, 1, 0) : return
+        this.callback = null
+        if this.owner_home == home_ptr {
+            cb_timer_remove(this)
+        }
+    }
+}
+
+fn cb_timer_start(delay_ms: uint, interval_ms: uint, repeating: bool, cb: atomic fn()(bool)) CallbackTimer {
+    let h = home()
+    let now = time.mono_ns()
+    let delay_ns = delay_ms > (uint.$max - now) / 1_000_000 ? uint.$max - now : delay_ms * 1_000_000
+    let interval_ns = interval_ms > uint.$max / 1_000_000 ? uint.$max : interval_ms * 1_000_000
+    let timer = CallbackTimer {
+        deadline_ns: now + delay_ns
+        interval_ns: interval_ns
+        repeating: repeating
+        owner_home: h.@cast(ptr)
+        active: 1
+        callback: CallbackBox { func: cb }
+    }
+    cb_timer_insert(timer)
+    return timer
+}
+
+fn cb_timer_insert(timer: CallbackTimer) {
+    cb_timers.append(timer)
+    cb_timer_up(cb_timers.length - 1, timer)
+}
+
+fn cb_timer_remove(timer: CallbackTimer) {
+    let slot = timer.slot
+    if slot == 0 : return
+    timer.slot = 0
+    let last = cb_timers.pop_last() ! return
+    if slot - 1 == cb_timers.length : return
+    cb_timer_down(cb_timer_up(slot - 1, last), last)
+}
+
+fn cb_timer_up(index: uint, timer: CallbackTimer) uint {
+    while index > 0 {
+        let above = (index - 1) / 2
+        let parent = cb_timers.get(above) ! break
+        if parent.deadline_ns <= timer.deadline_ns : break
+        cb_timers.set(index, parent) _
+        parent.slot = index + 1
+        index = above
+    }
+    cb_timers.set(index, timer) _
+    timer.slot = index + 1
+    return index
+}
+
+fn cb_timer_down(index: uint, timer: CallbackTimer) {
+    let len = cb_timers.length
+    while true {
+        let below = index * 2 + 1
+        if below >= len : break
+        let child = cb_timers.get(below) ! break
+        let other = cb_timers.get(below + 1) !? child
+        if other.deadline_ns < child.deadline_ns {
+            child = other
+            below++
+        }
+        if timer.deadline_ns <= child.deadline_ns : break
+        cb_timers.set(index, child) _
+        child.slot = index + 1
+        index = below
+    }
+    cb_timers.set(index, timer) _
+    timer.slot = index + 1
+}
+
+fn run_cb_timers() {
+    if cb_timers.length == 0 : return
+    let now = time.mono_ns()
+    while cb_timers.length > 0 {
+        let timer = cb_timers.get(0) ! break
+        if atomic_load(timer.active) == 0 {
+            cb_timer_remove(timer)
+            continue
+        }
+        if timer.deadline_ns > now : break
+        cb_timer_remove(timer)
+        if !timer.repeating {
+            if !atomic_cas(timer.active, 1, 0) : continue
+            let box = timer.callback
+            timer.callback = null
+            if isset(box) : box.func()
+        } else {
+            let box = timer.callback
+            if !isset(box) || atomic_load(timer.active) == 0 {
+                atomic_store(timer.active, 0)
+                timer.callback = null
+                continue
+            }
+            let keep = box.func()
+            if keep && atomic_load(timer.active) == 1 {
+                let interval = timer.interval_ns
+                let next_at = timer.deadline_ns > uint.$max - interval ? uint.$max : timer.deadline_ns + interval
+                if next_at <= now {
+                    next_at = interval > uint.$max - now ? uint.$max : now + interval
+                }
+                if next_at <= now : next_at = now + 1
+                timer.deadline_ns = next_at
+                cb_timer_insert(timer)
+            } else {
+                atomic_store(timer.active, 0)
+                timer.callback = null
+            }
+        }
+    }
+}
+
+fn cb_timer_wait_ns(now: uint) uint {
+    while cb_timers.length > 0 {
+        let top = cb_timers.get(0) ! return uint.$max
+        if atomic_load(top.active) == 0 {
+            cb_timer_remove(top)
+            continue
+        }
+        if top.deadline_ns <= now : return 0
+        return top.deadline_ns - now
+    }
+    return uint.$max
+}
+
+fn cb_timer_wait_ms() uint {
+    if cb_timers.length == 0 : return uint.$max
+    let rem = cb_timer_wait_ns(time.mono_ns())
+    if rem == uint.$max : return uint.$max
+    if rem == 0 : return 0
+    return rem > uint.$max - 999_999 ? rem / 1_000_000 : (rem + 999_999) / 1_000_000
+}
+
+fn cb_timers_clear() {
+    while cb_timers.length > 0 {
+        let timer = cb_timers.pop_last() ! break
+        timer.slot = 0
+        atomic_store(timer.active, 0)
+        timer.callback = null
+    }
+}
