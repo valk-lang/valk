@@ -188,5 +188,85 @@ status=$?
 check_build "$out" "C ABI test"
 "$workdir/c-abi" || exit $?
 
+echo "> Load dynamic library with TLS via dlopen"
+cat << 'EOF' > "$workdir/tls_lib.valk"
+global tls_counter: int (10)
+export fn tls_bump(delta: int) int {
+    tls_counter += delta
+    return tls_counter
+}
+EOF
+tls_shared="$workdir/libtls$shared_ext"
+out=$("$VALK" build "$workdir/tls_lib.valk" --lib --no-warn -o "$tls_shared" 2>&1)
+status=$?
+check_build "$out" "TLS dynamic library"
+cat << 'EOF' > "$workdir/dlopen_tls.c"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
+    int64_t (*bump)(int64_t) = (int64_t(*)(int64_t))dlsym(h, "tls_bump");
+    if (!bump) { fprintf(stderr, "dlsym failed: %s\n", dlerror()); return 2; }
+    int64_t a = bump(5);
+    int64_t b = bump(7);
+    dlclose(h);
+    return (a == 5 && b == 12) ? 0 : 3;
+}
+EOF
+dl_flags=""
+if [[ "$(uname -s)" != Darwin* ]]; then dl_flags="-ldl"; fi
+"$cc" "$workdir/dlopen_tls.c" $dl_flags -o "$workdir/dlopen_tls" || exit $?
+"$workdir/dlopen_tls" "$tls_shared" || exit $?
+
+echo "> Deduplicate identical extern shared globals across namespaces"
+mkdir -p "$workdir/dup_ext/src" "$workdir/dup_ext/other"
+cat << 'EOF' > "$workdir/dup_ext/valk.json"
+{ "name": "dupext", "namespaces": { "main": "src", "other": "other" } }
+EOF
+cat << 'EOF' > "$workdir/dup_ext/dup.c"
+int dup_ext_val = 42;
+EOF
+"$cc" -c "$workdir/dup_ext/dup.c" -o "$workdir/dup.o" || exit $?
+ar rcs "$workdir/libdupext.a" "$workdir/dup.o" || exit $?
+cat << 'EOF' > "$workdir/dup_ext/other/other.valk"
+link "dupext"
+extern shared dup_ext_val: i32
++ fn read_other() i32 { return dup_ext_val }
+EOF
+cat << 'EOF' > "$workdir/dup_ext/src/main.valk"
+use other
+link "dupext"
+extern shared dup_ext_val: i32
+fn main() i32 {
+    return (dup_ext_val == 42 && other.read_other() == 42) ? 0 : 1
+}
+EOF
+out=$("$VALK" build "$workdir/dup_ext" --no-warn -L "$workdir" -o "$workdir/dup_ext_bin" 2>&1)
+status=$?
+check_build "$out" "duplicate extern shared global"
+"$workdir/dup_ext_bin" || exit $?
+
+echo "> Keep leaf function frame on shift panic under --stack-traces"
+cat << 'EOF' > "$workdir/leaf_shift.valk"
+fn leaf_shift_boom(n: int) int $noinline {
+    return 1 << n
+}
+fn main() {
+    println(leaf_shift_boom(70))
+}
+EOF
+out=$("$VALK" build "$workdir/leaf_shift.valk" --no-warn --stack-traces -o "$workdir/leaf_shift" 2>&1)
+status=$?
+check_build "$out" "leaf shift stack trace"
+trace_out=$("$workdir/leaf_shift" 2>&1)
+trace_status=$?
+if [ "$trace_status" -eq 0 ] || [[ "$trace_out" != *"leaf_shift_boom"* ]]; then
+    echo "# Expected --stack-traces output to include leaf_shift_boom (exit $trace_status)"
+    echo "$trace_out"
+    exit 1
+fi
+
 echo "# Library tests passed"
-echo "# Test count: 8"
+echo "# Test count: 11"

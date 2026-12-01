@@ -85,23 +85,25 @@ fn generate_unit_module(build: Build, unit: Unit) String !Error {
     out.append_text("\n")
 
     let declared_global_externs = Map[bool]{}
+    let tls_attr = build.options.mode == BUILDTYPE.lib ? "thread_local " : "thread_local(initialexec) "
     each unit.globals as global {
         if !global.is_used : continue
         let type = global.get_type() !>
         let external = global.is_extern
+        let sym = global_ir_name(global)
         // Same as extern functions: one declaration per raw C symbol
         if external {
-            if declared_global_externs.has(global.name) : continue
-            declared_global_externs.set(global.name, true)
+            if declared_global_externs.has(sym) : continue
+            declared_global_externs.set(sym, true)
         }
         out.append_text("@\"")
-        out.append_text(global_ir_name(global))
+        out.append_text(sym)
         out.append_text("\" = ")
         if external : out.append_text("external ")
         else if !global.is_export && build.options.single_unit && build.options.mode == BUILDTYPE.exe {
             out.append_text("internal ")
         }
-        if !global.shared : out.append_text("thread_local(initialexec) ")
+        if !global.shared : out.append_text(tls_attr)
         out.append_text("global ")
         out.append_text(ir_type(type) !>)
         if !external {
@@ -114,10 +116,13 @@ fn generate_unit_module(build: Build, unit: Unit) String !Error {
     }
     each unit.extern_globals as global {
         if !global.is_used : continue
+        let sym = global_ir_name(global)
+        if declared_global_externs.has(sym) : continue
+        declared_global_externs.set(sym, true)
         out.append_text("@\"")
-        out.append_text(global_ir_name(global))
+        out.append_text(sym)
         out.append_text("\" = external ")
-        if !global.shared : out.append_text("thread_local(initialexec) ")
+        if !global.shared : out.append_text(tls_attr)
         out.append_text("global ")
         out.append_text(ir_type(global.get_type() !>) !>)
         out.append_text("\n")
@@ -197,8 +202,8 @@ fn ir_write_allocator_helpers(out: ByteBuffer, build: Build, unit: Unit) !Error 
 
         each build.lists.allocators as allocator, i {
             if !allocator.global.is_used : continue
-            if allocator.props.length == 0 : continue
-            ir_write_layout_constant(out, ir_allocator_layout_name(site, i), allocator_layout_words(allocator.props, 0, 0, 0, build.options.target.ptr_size.to(uint)))
+            if !allocator.has_layout() : continue
+            ir_write_layout_constant(out, ir_allocator_layout_name(site, i), allocator_layout_words(allocator.props, 0, 0, 0, build.options.target.ptr_size.to(uint), allocator.repeats))
         }
 
         let ir = IRFunc {func: owner}
@@ -221,7 +226,7 @@ fn ir_write_allocator_helpers(out: ByteBuffer, build: Build, unit: Unit) !Error 
             ir.write("(i64 ")
             ir.write_uint(allocator.size.to(uint))
             ir.write(", ptr ")
-            if allocator.props.length > 0 {
+            if allocator.has_layout() {
                 ir.write(ir_symbol_address(ir_allocator_layout_name(site, i)))
             } else {
                 ir.write("null")
@@ -838,6 +843,31 @@ fn ir_clean_type_gc_fields(ir: IRFunc, type: Type, address: String, alignment: u
         if !isset(sub) : return
         if !sub.has_gc_refs() : return
         let stride = sub.byte_size() !>
+        if t.length > FIXED_ARRAY_UNROLL_MAX {
+            let idx_slot = ir_emit_alloca(ir, "i64", 8)
+            ir_emit_store(ir, "i64", "0", idx_slot)
+            let cond = ir.block("clean.loop")
+            let body = ir.block("clean.body")
+            let done = ir.block("clean.done")
+            ir.jump(cond)
+            ir.label(cond)
+            let idx = ir_emit_load(ir, "i64", idx_slot)
+            let more = ir_emit_binary_instruction(ir, "icmp ult", "i64", idx, t.length.to_string())
+            ir.cond_jump(more, body, done)
+            ir.label(body)
+            let byte_off = ir_emit_binary_instruction(ir, "mul", "i64", idx, stride.to_string())
+            let elem = ir.var()
+            ir.line_start()
+            ir.write(elem + " = getelementptr i8, ptr " + address + ", i64 " + byte_off)
+            ir.line_end()
+            let elem_align = ir_offset_alignment(alignment, stride)
+            ir_clean_type_gc_fields(ir, sub, elem, elem_align) !>
+            let next = ir_emit_binary_instruction(ir, "add", "i64", idx, "1")
+            ir_emit_store(ir, "i64", next, idx_slot)
+            ir.jump(cond)
+            ir.label(done)
+            return
+        }
         let i : u32 = 0
         while i < t.length {
             let element_offset = stride * i
@@ -1116,10 +1146,13 @@ fn ir_emit_arg_copy(ir: IRFunc, arg: Value, type: Type) String !Error {
         ir_emit_call(ir, arg, slot) !>
     } else if ir_is_plain_aggregate_init(arg) && (ir_type(arg.rett) !>) == (ir_type(type) !>) {
         ir_emit_aggregate_into(ir, arg, slot) !>
-    } else if ir_copies_by_memcpy(arg) !> {
+    } else if !type.is_nullable_type() && (ir_copies_by_memcpy(arg) !>) {
         let from = ir_emit_address(ir, arg) !>
         if ir.terminated : return "undef"
         ir_emit_memcpy(ir, slot, from, (type.byte_size() !>).to(uint))
+        if arg.type != VAL.decl && type.has_gc_refs() {
+            ir_clean_type_gc_fields(ir, type, slot, type.storage_alignment() !>) !>
+        }
     } else {
         let rendered = ir_emit_value(ir, arg) !>
         if ir.terminated : return "undef"
