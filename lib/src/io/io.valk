@@ -1,6 +1,7 @@
 use ext
 use coro
 use core
+use gc
 use mem
 use time
 
@@ -42,20 +43,30 @@ use time
 /// With `data_only`, Linux skips metadata that is not needed to read the data back
 /// (`fdatasync`); other platforms always do a full sync. Throws `.os` on failure.
 + fn sync(fd: Fd, data_only: bool (false)) !IoError {
+    let failed = false
+    gc.unlock()
     #if OS == "win"
-    if ext.FlushFileBuffers(fd) == 0 : throw .os
+    failed = ext.FlushFileBuffers(fd) == 0
     #elif OS == "linux"
     while true {
         let result = data_only ? ext.fdatasync(fd) : ext.fsync(fd)
-        if result == 0 : return
-        if ext.get_errno() != ext.EINTR : throw .os
+        if result == 0 : break
+        if ext.get_errno() != ext.EINTR {
+            failed = true
+            break
+        }
     }
     #else
     while true {
-        if ext.fsync(fd) == 0 : return
-        if ext.get_errno() != ext.EINTR : throw .os
+        if ext.fsync(fd) == 0 : break
+        if ext.get_errno() != ext.EINTR {
+            failed = true
+            break
+        }
     }
     #end
+    gc.lock()
+    if failed : throw .os
 }
 
 /// Moves the position of `fd` to `offset` bytes from `from` and returns the new position.
@@ -100,7 +111,9 @@ fn read_bytes_sync(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     #if OS == "win"
     if fd == 0 {
         @unsafe
+        gc.unlock()
         let rcvd = ext.read(fd.to(i32), buf, amount.to(u32))
+        gc.lock()
         if rcvd < 0 : throw .read
         return rcvd
     }
@@ -117,17 +130,20 @@ fn read_bytes_sync(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     ov.hEvent = event | 1
 
     let transferred: u32 = 0
+    let error: u32 = 0
+    gc.unlock()
     let ok = ext.ReadFile(fd, buf, amount.to(u32), null, @ref(ov))
     if ok == 0 {
-        let error = ext.GetLastError()
-        if error != ext.ERROR_IO_PENDING {
-            ext.CloseHandle(event)
-            if error == ext.ERROR_HANDLE_EOF || error == ext.ERROR_BROKEN_PIPE : return 0
-            throw .read
+        error = ext.GetLastError()
+        if error == ext.ERROR_IO_PENDING {
+            ok = ext.GetOverlappedResult(fd, @ref(ov), @ref(transferred), 1)
+            if ok == 0 : error = ext.GetLastError()
         }
+    } else {
+        ok = ext.GetOverlappedResult(fd, @ref(ov), @ref(transferred), 1)
+        if ok == 0 : error = ext.GetLastError()
     }
-    ok = ext.GetOverlappedResult(fd, @ref(ov), @ref(transferred), 1)
-    let error = ext.GetLastError()
+    gc.lock()
     ext.CloseHandle(event)
     if ok == 0 {
         if error == ext.ERROR_HANDLE_EOF || error == ext.ERROR_BROKEN_PIPE : return 0
@@ -137,12 +153,16 @@ fn read_bytes_sync(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     return transferred
     #else
     @unsafe
+    let rcvd: int = 0
+    gc.unlock()
     while true {
-        let rcvd = read_at(fd, buf, amount, offset)
-        if rcvd >= 0 : return rcvd
-        if ext.get_errno() == ext.EINTR : continue
-        throw .read
+        rcvd = read_at(fd, buf, amount, offset)
+        if rcvd >= 0 : break
+        if ext.get_errno() != ext.EINTR : break
     }
+    gc.lock()
+    if rcvd < 0 : throw .read
+    return rcvd.to(uint)
     #end
 }
 
@@ -226,8 +246,11 @@ fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     let ok = ext.ReadFile(fd, buf, amount.to(u32), null, ov.@cast(ptr))
     if ok == 0 {
         let error = ext.GetLastError()
-        if error == ext.ERROR_HANDLE_EOF || error == ext.ERROR_BROKEN_PIPE : return 0
-        if error != ext.ERROR_IO_PENDING : throw .read
+        if error != ext.ERROR_IO_PENDING {
+            ov.base.in_use = false
+            if error == ext.ERROR_HANDLE_EOF || error == ext.ERROR_BROKEN_PIPE : return 0
+            throw .read
+        }
     }
     coro.yield()
 
@@ -433,6 +456,28 @@ fn write_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint (uint.$max)) uint !I
 
     #elif OS == "win"
     @unsafe
+    if !isset(coro) {
+        if fd == 1 || fd == 2 : return write_bytes_sync(fd, buf, amount) !>
+        let ov: ext.OVERLAPPED = @undefined
+        mem.clear_bytes(@ref(ov), size_of(ext.OVERLAPPED))
+        let position = win_position(fd, offset)
+        ov.Offset = (position & 0xFFFFFFFF).to(u32)
+        ov.OffsetHigh = (position >> 32).to(u32)
+        let event = ext.CreateEventW(null, 1, 0, null)
+        if event == 0 : throw .os
+        ov.hEvent = event | 1
+        let transferred: u32 = 0
+        let ok = ext.WriteFile(fd, buf, amount.to(u32), null, @ref(ov))
+        if ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING {
+            ext.CloseHandle(event)
+            throw .write
+        }
+        ok = ext.GetOverlappedResult(fd, @ref(ov), @ref(transferred), 1)
+        ext.CloseHandle(event)
+        if ok == 0 : throw .write
+        win_advance(fd, offset, transferred)
+        return transferred
+    }
     let ov = overlap()
     ov.buflen = amount
     ov.buf = buf
@@ -442,6 +487,7 @@ fn write_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint (uint.$max)) uint !I
 
     let ok = ext.WriteFile(fd, buf, amount.to(u32), null, ov.@cast(ptr))
     if ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING {
+        ov.base.in_use = false
         throw .write
     }
     coro.yield()
@@ -595,9 +641,14 @@ fn cancel_kqueue_wait_events(kq: i32, current: coro.Coro) {
         write_ov.base.event = ext.POLLOUT
 
         let read_ok = ext.ReadFile(fd, null, 0, null, read_ov.@cast(ptr))
-        if read_ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING : return ext.POLLERR
+        if read_ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING {
+            read_ov.base.in_use = false
+            write_ov.base.in_use = false
+            return ext.POLLERR
+        }
         let write_ok = ext.WriteFile(fd, null, 0, null, write_ov.@cast(ptr))
         if write_ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING {
+            write_ov.base.in_use = false
             cancel_overlap(fd, read_ov.@cast(ptr), coro)
             return ext.POLLERR
         }
@@ -613,7 +664,10 @@ fn cancel_kqueue_wait_events(kq: i32, current: coro.Coro) {
         ov.base.event = ext.POLLOUT
         ok = ext.WriteFile(fd, null, 0, null, ov.@cast(ptr))
     }
-    if ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING : return ext.POLLERR
+    if ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING {
+        ov.base.in_use = false
+        return ext.POLLERR
+    }
 
     #else
     #error "IO poll: Unsupported OS"
@@ -769,9 +823,14 @@ fn await_process_exit(pid: i32, timeout_ms: uint) bool {
         write_ov.base.event = ext.POLLOUT
 
         let read_res = ext.WSARecv(fd, @ref(read_ov.buflen), 1, null, @ref(read_ov.flags), read_ov.@cast(ptr), null)
-        if read_res == ext.SOCKET_ERROR && socket_io_failed() : return ext.POLLERR
+        if read_res == ext.SOCKET_ERROR && socket_io_failed() {
+            read_ov.base.in_use = false
+            write_ov.base.in_use = false
+            return ext.POLLERR
+        }
         let write_res = ext.WSASend(fd, @ref(write_ov.buflen), 1, null, 0, write_ov.@cast(ptr), null)
         if write_res == ext.SOCKET_ERROR && socket_io_failed() {
+            write_ov.base.in_use = false
             cancel_overlap(fd, read_ov.@cast(ptr), coro)
             return ext.POLLERR
         }
@@ -785,7 +844,10 @@ fn await_process_exit(pid: i32, timeout_ms: uint) bool {
         ov.base.fd = fd
         ov.base.event = ext.POLLIN
         let res = ext.WSARecv(fd, @ref(ov.buflen), 1, null, @ref(ov.flags), ov.@cast(ptr), null)
-        if res == ext.SOCKET_ERROR && socket_io_failed() : return ext.POLLERR
+        if res == ext.SOCKET_ERROR && socket_io_failed() {
+            ov.base.in_use = false
+            return ext.POLLERR
+        }
         if await_overlap(fd, ov.@cast(ptr), coro, timeout_ms) : return POLL_TIMEOUT
         return coro.poll_event
     } else {
@@ -793,7 +855,10 @@ fn await_process_exit(pid: i32, timeout_ms: uint) bool {
         ov.buf = null
         ov.base.event = ext.POLLOUT
         let res = ext.WSASend(fd, @ref(ov.buflen), 1, null, 0, ov.@cast(ptr), null)
-        if res == ext.SOCKET_ERROR && socket_io_failed() : return ext.POLLERR
+        if res == ext.SOCKET_ERROR && socket_io_failed() {
+            ov.base.in_use = false
+            return ext.POLLERR
+        }
         if await_overlap(fd, ov.@cast(ptr), coro, timeout_ms) : return POLL_TIMEOUT
         return coro.poll_event
     }
