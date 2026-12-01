@@ -5,6 +5,7 @@ use valk.fs
 
 extend Lsp {
     fn semantic_tokens() {
+        this.flush_pending_preserving_request()
         let uri = this.request_file() ?! {
             let empty = json.new_object()
             empty.set("data", json.new_array())
@@ -12,28 +13,51 @@ extend Lsp {
             return
         }
         this.file = uri
+        this.file_caches.get(uri) -> cache {
+            if this.is_file_cache_fresh(uri, cache) {
+                this.success(cache.semantic_tokens)
+                return
+            }
+        }
         this.line = 0
         this.col = 0
         this.build()
     }
 
-    fn send_semantic_tokens(b: build.Build) {
-        let content = this.file_content.get(this.file) !? (fs.read(this.file) !? "")
-        let main_pkg = b.main_pkg
-        let collected = Array[build.LspSemToken]{}
-        each b.lsp_sem_tokens as tok : collected.append(tok)
+    fn build_semantic_tokens_multi(b: build.Build, paths: Array[String]) Map[json.Value] {
+        let buckets = Map[Array[build.LspSemToken]]{}
+        let decl_seen = Map[Map[bool]]{}
+        each paths as p {
+            buckets.set(p, Array[build.LspSemToken]{})
+            decl_seen.set(p, Map[bool]{})
+        }
 
-        let decl_seen = Map[bool]{}
+        each b.lsp_sem_tokens as tok {
+            let bucket = buckets.get(tok.path) ! continue
+            bucket.append(tok)
+        }
+
+        let main_pkg = b.main_pkg
         each b.lists.namespaces as ns {
             if isset(main_pkg) && ns.pkg != main_pkg : continue
             each ns.scope.idfs() as idf, name {
-                this.collect_sem_decl(collected, decl_seen, idf, name)
+                this.collect_sem_decl_multi(buckets, decl_seen, idf, name)
             }
         }
         each b.scope.idfs() as idf, name {
-            this.collect_sem_decl(collected, decl_seen, idf, name)
+            this.collect_sem_decl_multi(buckets, decl_seen, idf, name)
         }
 
+        let result = Map[json.Value]{}
+        each buckets as collected, path {
+            let src = b.cache.loaded_files.get(path) !? null
+            let content = isset(src) ? src.content : (this.file_content.get(path) !? (fs.read(path) !? ""))
+            result.set(path, this.encode_semantic_tokens(content, collected))
+        }
+        return result
+    }
+
+    fn encode_semantic_tokens(content: String, collected: Array[build.LspSemToken]) json.Value {
         collected.sort(fn(a: build.LspSemToken, b: build.LspSemToken) bool {
             if a.offset != b.offset : return a.offset > b.offset
             if (a.modifiers & sem_mod_declaration) != (b.modifiers & sem_mod_declaration) {
@@ -103,15 +127,25 @@ extend Lsp {
 
         let resp = json.new_object()
         resp.set("data", data)
+        return resp
+    }
+
+    fn send_semantic_tokens(b: build.Build) {
+        let map = this.build_semantic_tokens_multi(b, Array[String]{ this.file })
+        let resp = map.get(this.file) !? <{
+            let empty = json.new_object()
+            empty.set("data", json.new_array())
+            return empty
+        }
         this.success(resp)
     }
 
-    fn collect_sem_decl(out: Array[build.LspSemToken], seen: Map[bool], idf: build.Idf, name: String) {
+    fn collect_sem_decl_multi(buckets: Map[Array[build.LspSemToken]], seen_map: Map[Map[bool]], idf: build.Idf, name: String) {
         if idf.type == build.IDF.func {
             let f = idf.func ?! return
             if f.name != name : return
-            this.add_sem_exp(out, seen, f.exp, name, sem_function, sem_mod_declaration)
-            this.add_sem_func_args(out, seen, f)
+            this.add_sem_exp_multi(buckets, seen_map, f.exp, name, sem_function, sem_mod_declaration)
+            this.add_sem_func_args_multi(buckets, seen_map, f)
             return
         }
         if idf.type == build.IDF.class {
@@ -119,59 +153,61 @@ extend Lsp {
             if c.name != name : return
             let kind = c.kind == build.CLASS_KIND.struct ? sem_struct
                 : (c.kind == build.CLASS_KIND.interface || c.kind == build.CLASS_KIND.union || c.kind == build.CLASS_KIND.mode ? sem_type : sem_class)
-            this.add_sem_exp(out, seen, c.exp, name, kind, sem_mod_declaration)
+            this.add_sem_exp_multi(buckets, seen_map, c.exp, name, kind, sem_mod_declaration)
             each c.props as prop, pname {
-                this.add_sem_exp(out, seen, prop.exp, pname, sem_property, sem_mod_declaration)
+                this.add_sem_exp_multi(buckets, seen_map, prop.exp, pname, sem_property, sem_mod_declaration)
             }
             each c.funcs as f, fname {
                 if f.is_setter || f.is_getter : continue
                 let mods = sem_mod_declaration | (f.is_static ? sem_mod_static : 0)
-                this.add_sem_exp(out, seen, f.exp, fname, sem_method, mods)
-                this.add_sem_func_args(out, seen, f)
+                this.add_sem_exp_multi(buckets, seen_map, f.exp, fname, sem_method, mods)
+                this.add_sem_func_args_multi(buckets, seen_map, f)
             }
             return
         }
         if idf.type == build.IDF.enum {
             let e = idf.enum ?! return
             if e.name != name : return
-            this.add_sem_exp(out, seen, e.exp, name, sem_enum, sem_mod_declaration)
+            this.add_sem_exp_multi(buckets, seen_map, e.exp, name, sem_enum, sem_mod_declaration)
             each e.items as item {
-                this.add_sem_exp(out, seen, e.exp, item.name, sem_enum_member, sem_mod_declaration | sem_mod_readonly)
+                this.add_sem_exp_multi(buckets, seen_map, e.exp, item.name, sem_enum_member, sem_mod_declaration | sem_mod_readonly)
             }
             return
         }
         if idf.type == build.IDF.trait {
             let t = idf.trait ?! return
             if t.name != name : return
-            this.add_sem_exp(out, seen, t.exp, name, sem_type, sem_mod_declaration)
+            this.add_sem_exp_multi(buckets, seen_map, t.exp, name, sem_type, sem_mod_declaration)
             return
         }
         if idf.type == build.IDF.global {
             let g = idf.global ?! return
             if g.name != name : return
-            this.add_sem_exp(out, seen, g.exp, name, sem_variable, sem_mod_declaration)
+            this.add_sem_exp_multi(buckets, seen_map, g.exp, name, sem_variable, sem_mod_declaration)
             return
         }
     }
 
-    fn add_sem_func_args(out: Array[build.LspSemToken], seen: Map[bool], f: build.Func) {
+    fn add_sem_func_args_multi(buckets: Map[Array[build.LspSemToken]], seen_map: Map[Map[bool]], f: build.Func) {
         let args_exp = f.args_exp ?! return
         each f.args as arg {
             if arg.implicit || arg.name.bytes == 0 : continue
-            this.add_sem_exp(out, seen, args_exp, arg.name, sem_parameter, sem_mod_declaration)
+            this.add_sem_exp_multi(buckets, seen_map, args_exp, arg.name, sem_parameter, sem_mod_declaration)
         }
     }
 
-    fn add_sem_exp(out: Array[build.LspSemToken], seen: Map[bool], exp: build.Exp, name: String, token_type: int, modifiers: int) {
+    fn add_sem_exp_multi(buckets: Map[Array[build.LspSemToken]], seen_map: Map[Map[bool]], exp: build.Exp, name: String, token_type: int, modifiers: int) {
         let at = build.message_resolve(exp.src, exp.i)
         let path = at.src.path ?! return
-        if path != this.file : return
+        let out = buckets.get(path) ! return
+        let seen = seen_map.get(path) ! return
         let found = build.lsp_find_word_range(at.src.content, name, at.i, at.i + exp.len, false)
         if found == u32.$max : return
         let key = "" + found
         if seen.has(key) : return
         seen.set(key, true)
         out.append(build.LspSemToken {
+            path: path
             offset: found
             len: name.bytes.to(u32)
             token_type: token_type.to(u32)
