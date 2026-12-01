@@ -153,9 +153,10 @@ fn ir_emit_slice_layout(parent: IRFunc, value: Value, class: Class) ?String !Err
     if ir_reuse_adapter(parent, name) : return name
 
     let props = Array[AllocatorProp]{}
-    allocator_collect_props(element, 0, props) !>
+    let repeats = Array[AllocatorRepeat]{}
+    allocator_collect_props(element, 0, props, .{}, repeats) !>
     let ir = ir_adapter_ir(parent, name)
-    let words = allocator_layout_words(props, 1, (class.slice_data_offset() !>).to(uint), (element.byte_size() !>).to(uint))
+    let words = allocator_layout_words(props, 1, (class.slice_data_offset() !>).to(uint), (element.byte_size() !>).to(uint), parent.func.ns.build.options.target.ptr_size.to(uint), repeats)
     ir_write_layout_constant(ir.code, name, words)
     return name
 }
@@ -179,7 +180,8 @@ fn ir_emit_slice_alloc(ir: IRFunc, value: Value, class: Class, fields: ?Array[Va
     let element_size = element.byte_size() !>
     let header = (class.slice_data_offset() !>).to(uint)
     if element_size > 0 {
-        let limit = (uint.$max - header) / element_size.to(uint)
+        // Reserve headroom for region/GC alignment and chunk metadata so `size + 15` never wraps
+        let limit = (uint.$max - header - 64) / element_size.to(uint)
         let invalid = ir_emit_binary_instruction(ir, "icmp ugt", "i64", length, limit)
         let failed = ir.block("slice.size.invalid")
         let valid = ir.block("slice.size.valid")
@@ -314,12 +316,17 @@ fn ir_emit_class_init(ir: IRFunc, value: Value) String !Error {
     let fields = value.values
     let field_mark = ir.field_values.length
     let starts = Array[uint]{}
+    let copied = Array[bool]{}
     let element_wise = class.kind != CLASS_KIND.slice
     if isset(fields) {
         each fields as field {
             starts.append(ir.field_values.length)
+            let fprop = field.get_init_prop()
+            let by_copy = element_wise && isset(fprop) && !fprop.type.is_nullable_type() && (ir_copies_by_memcpy(field) !>)
+            copied.append(by_copy)
             if element_wise && field.type == VAL.array_init && ir_field_inits_in_place(field) : ir_emit_array_elements(ir, field, ir.field_values) !>
             else if element_wise && ir_field_inits_in_place(field) : ir.field_values.append("")
+            else if by_copy : ir.field_values.append(ir_emit_address(ir, field) !>)
             else : ir.field_values.append(ir_emit_value(ir, field) !>)
             if ir.terminated {
                 ir.release_field_values(field_mark)
@@ -398,13 +405,18 @@ fn ir_emit_class_init(ir: IRFunc, value: Value) String !Error {
             }
             let field_value = ir.field_values.get(start) !? "undef"
             if field_value == "" : ir_emit_aggregate_into(ir, field, address) !>
+            else if copied.get(i) !? false {
+                ir_emit_memcpy(ir, address, field_value, (prop.type.byte_size() !>).to(uint))
+                if field.type != VAL.decl && prop.type.has_gc_refs() {
+                    ir_clean_type_gc_fields(ir, prop.type, address, prop.type.storage_alignment() !>) !>
+                }
+            } else if prop.class.packed : ir_emit_aligned_store(ir, ir_type(prop.type) !>, field_value, address, 1)
             else : ir_emit_store(ir, ir_type(prop.type) !>, field_value, address)
         }
         if isset(region_site) {
             each fields as field {
                 let prop = field.get_init_prop()
                 if !isset(prop) : continue
-                if field.type == VAL.array_init && ir_field_inits_in_place(field) : continue
                 let address = ir_prop_address(ir, slot, prop)
                 ir_emit_region_pins(ir, value, region_site_id, address, prop.type) !>
             }
@@ -824,7 +836,19 @@ fn ir_emit_region_pins(ir: IRFunc, value: Value, region_site_id: uint, address: 
     if !type.has_gc_refs() : return
     let runtime = ir.func.ns.build.region_runtime ?! value.bug("Region runtime is missing")
     let props = Array[AllocatorProp]{}
-    allocator_collect_props(type, 0, props) !>
+    let repeats = Array[AllocatorRepeat]{}
+    allocator_collect_props(type, 0, props, .{}, repeats) !>
+    ir_emit_region_pins_list(ir, runtime, region_site_id, address, props, repeats)
+}
+
+fn ir_emit_region_pins_list(
+    ir: IRFunc,
+    runtime: RegionRuntime,
+    region_site_id: uint,
+    address: String,
+    props: Array[AllocatorProp],
+    repeats: Array[AllocatorRepeat]
+) {
     each props as prop {
         // A reference of a union is there only while its tag says so
         let skip = ""
@@ -847,6 +871,43 @@ fn ir_emit_region_pins(ir: IRFunc, value: Value, region_site_id: uint, address: 
         ir.write(tagged)
         ir.write(")")
         ir.line_end()
+        if skip != "" {
+            ir.jump(skip)
+            ir.label(skip)
+        }
+    }
+    each repeats as rep {
+        let skip = ""
+        each rep.conditions as condition {
+            let tag = ir_emit_load(ir, "i8", ir_offset_address(ir, address, condition.offset.to(uint)))
+            let matches = ir_emit_binary_instruction(ir, "icmp eq", "i8", tag, condition.tag.to_string())
+            let next = ir.block("rg.pin.rtag")
+            if skip == "" : skip = ir.block("rg.pin.rskip")
+            ir.cond_jump(matches, next, skip)
+            ir.label(next)
+        }
+        let base = ir_offset_address(ir, address, rep.offset.to(uint))
+        let idx_slot = ir_emit_alloca(ir, "i64", 8)
+        ir_emit_store(ir, "i64", "0", idx_slot)
+        let cond = ir.block("rg.pin.loop")
+        let body = ir.block("rg.pin.body")
+        let done = ir.block("rg.pin.done")
+        ir.jump(cond)
+        ir.label(cond)
+        let idx = ir_emit_load(ir, "i64", idx_slot)
+        let more = ir_emit_binary_instruction(ir, "icmp ult", "i64", idx, rep.count.to_string())
+        ir.cond_jump(more, body, done)
+        ir.label(body)
+        let byte_off = ir_emit_binary_instruction(ir, "mul", "i64", idx, rep.stride.to_string())
+        let elem = ir.var()
+        ir.line_start()
+        ir.write(elem + " = getelementptr i8, ptr " + base + ", i64 " + byte_off)
+        ir.line_end()
+        ir_emit_region_pins_list(ir, runtime, region_site_id, elem, rep.props, rep.repeats)
+        let next_idx = ir_emit_binary_instruction(ir, "add", "i64", idx, "1")
+        ir_emit_store(ir, "i64", next_idx, idx_slot)
+        ir.jump(cond)
+        ir.label(done)
         if skip != "" {
             ir.jump(skip)
             ir.label(skip)
@@ -1005,7 +1066,16 @@ fn ir_emit_closure_adapter(parent: IRFunc, value: Value, func: Func) String !Err
         let class = func.capture_class
         if !isset(class) : value.bug("Bound closure data class is missing")
         let prop = class.get_prop_by_name("receiver") ! value.bug("Bound closure receiver property is missing")
-        receiver = ir_coro_load_prop(ir, "\%closure.data", prop) !>
+        if prop.type.has_gc_refs() && !prop.type.is_gc_type() && prop.type.get_non_nullable().kind != TYPE.closure {
+            let lowered = ir_type(prop.type) !>
+            let raw = ir_emit_load(ir, lowered, ir_prop_address(ir, "\%closure.data", prop))
+            let slot = ir_emit_alloca(ir, lowered, prop.type.storage_alignment() !>)
+            ir_emit_store(ir, lowered, raw, slot)
+            ir_clean_type_gc_fields(ir, prop.type, slot) !>
+            receiver = ir_emit_load(ir, lowered, slot)
+        } else {
+            receiver = ir_coro_load_prop(ir, "\%closure.data", prop) !>
+        }
     }
 
     let call_target = ir_func_address(func)

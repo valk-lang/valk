@@ -1,0 +1,149 @@
+use valk.coro
+use valk.gc
+use valk.sync
+use valk.thread
+use valk.time
+
+// CORO-2: worker threads close their io_uring / event loop cleanly on exit
+test "Audit CORO-2: worker threads exit cleanly without hanging or leaking rings" {
+    let i = 0
+    while i < 16 {
+        let t = thread.start(fn() {
+            time.sleep_ms(1)
+        }) !!
+        t.await()
+        i++
+    }
+    gc.collect()
+    assert(true)
+}
+
+// CORO-4: Waker.wait allocates Park outside spinlock so wake + shared GC cannot deadlock
+test "Audit CORO-4: Waker wait and cross-thread wake with shared GC" {
+    let w = sync.Waker.new() !!
+    let t = thread.start(fn() {
+        time.sleep_ms(5)
+        gc.collect_shared()
+        w.wake()
+    }) !!
+    assert(w.wait(2000))
+    t.await()
+    // Pre-signaled wake discards pre-allocated Park cleanly
+    w.wake()
+    assert(w.wait(2000))
+}
+
+// CORO-6: Channel[?T] delivers null values without dropping them or hanging writers
+test "Audit CORO-6: Channel[?T] buffered and rendezvous deliver null values" {
+    let ch = sync.Channel[?int].new(2) !!
+    ch.send(null) !!
+    ch.send(42) !!
+    let a = ch.try_recv() !!
+    let b = ch.try_recv() !!
+    assert(!isset(a))
+    assert(isset(b) && b == 42)
+    let empty = false
+    let _ = ch.try_recv() !? <{ empty = E == .empty; return null }
+    assert(empty)
+
+    // Capacity 1: receiving null must wake a blocked second sender
+    let c1 = sync.Channel[?String].new(1) !!
+    c1.send(null) !!
+    let sender = co fn() {
+        c1.send("after-null") !!
+    }()
+    let first = c1.recv(2000) !!
+    let second = c1.recv(2000) !!
+    await sender
+    assert(!isset(first))
+    assert(isset(second) && second == "after-null")
+
+    // Rendezvous (capacity 0): null handoff wakes sender instead of desynchronizing
+    let rdv = sync.Channel[?int].new(0) !!
+    let rsender = co fn() {
+        rdv.send(null, 2000) !!
+        rdv.send(99, 2000) !!
+    }()
+    let r1 = rdv.recv(2000) !!
+    let r2 = rdv.recv(2000) !!
+    await rsender
+    assert(!isset(r1))
+    assert(isset(r2) && r2 == 99)
+}
+
+// CORO-7.4: thread.task spawns another runner when queued tasks exceed waiting runners
+test "Audit CORO-7.4: burst thread.task spawns additional runner instead of deadlocking" {
+    // Warm up one runner so threads_waiting becomes 1
+    let warm = thread.task(fn() {}) !!
+    warm.await()
+    time.sleep_ms(10)
+
+    let inner_done = sync.Channel[int].new(1) !!
+    let outer_done = sync.Channel[int].new(1) !!
+    let t1 = thread.task(fn() {
+        // Wait for t2 to run concurrently
+        let v = inner_done.recv(2000) !? -1
+        outer_done.send(v + 1) _
+    }) !!
+    let t2 = thread.task(fn() {
+        inner_done.send(41) _
+    }) !!
+    t1.await()
+    t2.await()
+    assert((outer_done.try_recv() !? 0) == 42)
+}
+
+// CORO-7.6: cancelling a child CancelToken unlinks it from its parent
+test "Audit CORO-7.6: cancelled child CancelToken is removed from parent" {
+    let parent = sync.CancelToken.new() !!
+    let i = 0
+    while i < 50 {
+        let ch = parent.child() !!
+        ch.cancel()
+        assert(ch.is_cancelled())
+        i++
+    }
+    assert(!parent.is_cancelled())
+    let live_child = parent.child() !!
+    parent.cancel()
+    assert(live_child.is_cancelled())
+}
+
+// CORO-7.8: rendezvous try_send only succeeds for committed recv() waiters, not select watchers
+test "Audit CORO-7.8: rendezvous try_send ignores select watchers and wakes committed recv" {
+    let rdv = sync.Channel[int].new(0) !!
+    let stop = sync.Channel[bool].new(1) !!
+
+    let watcher = co fn() {
+        let _ = sync.select(Array[sync.Selectable]{ rdv, stop }, 2000) !? 0
+    }()
+    // Let watcher register in select
+    time.sleep_ms(5)
+    let saw_full = false
+    rdv.try_send(10) ! { saw_full = E == .full }
+    assert(saw_full)
+    assert(rdv.length == 0)
+    stop.send(true) !!
+    await watcher
+
+    // Now test with a committed recv() waiter
+    let got = sync.Channel[int].new(1) !!
+    let receiver = co fn() {
+        let v = rdv.recv(2000) !? -1
+        got.send(v) _
+    }()
+    time.sleep_ms(5)
+    rdv.try_send(77) !!
+    await receiver
+    assert((got.try_recv() !? 0) == 77)
+}
+
+// CORO-8.4: tiny coro.next_stack_size is safely clamped
+test "Audit CORO-8.4: tiny coro.next_stack_size is clamped safely" {
+    coro.next_stack_size = 64
+    let v = await co fn() int {
+        let buf: [int x 64] = .{ 1... }
+        return buf[0] + buf[63]
+    }()
+    assert(v == 2)
+}

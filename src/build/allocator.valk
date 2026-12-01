@@ -1,6 +1,8 @@
 
 use helper
 
+value FIXED_ARRAY_UNROLL_MAX (16)
+
 class AllocatorCondition {
     offset: u32
     tag: uint
@@ -11,16 +13,30 @@ class AllocatorProp {
     conditions: Array[AllocatorCondition] (.{})
 }
 
+class AllocatorRepeat {
+    offset: u32
+    count: u32
+    stride: u32
+    conditions: Array[AllocatorCondition] (.{})
+    props: Array[AllocatorProp] (.{})
+    repeats: Array[AllocatorRepeat] (.{})
+}
+
 class Allocator {
     build: Build
     global: Global
     size: u32
     class: Class
     props: Array[AllocatorProp] (.{})
+    repeats: Array[AllocatorRepeat] (.{})
     onfree: ?Func (null)
     // Closure environments: the clone helper registered on the pool
     env_clone: ?Func (null)
     pool_get: Func
+
+    fn has_layout() bool {
+        return this.props.length > 0 || this.repeats.length > 0
+    }
 }
 
 fn allocator_pool_size(b: Build, size: u32) u32 {
@@ -54,12 +70,13 @@ fn allocator_collect_props(
     type: Type,
     base_offset: u32,
     out: Array[AllocatorProp],
-    conditions: Array[AllocatorCondition] (.{})
+    conditions: Array[AllocatorCondition] (.{}),
+    repeats: ?Array[AllocatorRepeat] (null)
 ) !Error {
     if type.is_nullable_type() {
         let sub = type.get_sub_type()
         if isset(sub) && !sub.is_pointer() && sub.kind != TYPE.closure && !sub.is_fat_borrow() {
-            allocator_collect_props(sub, base_offset + (type.tagged_payload_offset() !>), out, conditions) !>
+            allocator_collect_props(sub, base_offset + (type.tagged_payload_offset() !>), out, conditions, repeats) !>
             return
         }
     }
@@ -108,7 +125,8 @@ fn allocator_collect_props(
                     member,
                     base_offset + layout.payload_offset,
                     out,
-                    active
+                    active,
+                    repeats
                 ) !>
             }
         }
@@ -120,27 +138,38 @@ fn allocator_collect_props(
         let offset: u32 = 0
         each subs as sub {
             offset = sub.ir_align_offset(offset) !>
-            allocator_collect_props(sub, base_offset + offset, out, conditions) !>
+            allocator_collect_props(sub, base_offset + offset, out, conditions, repeats) !>
             offset += sub.byte_size() !>
         }
         return
     }
     if t.is_fixed_array_type() {
         let sub = t.get_sub_type()
-        if !isset(sub) : return
+        if !isset(sub) || !sub.has_gc_refs() : return
         let stride = sub.byte_size() !>
+        if isset(repeats) && t.length > FIXED_ARRAY_UNROLL_MAX {
+            let rep = AllocatorRepeat {
+                offset: base_offset
+                count: t.length.to(u32)
+                stride: stride
+                conditions: allocator_copy_conditions(conditions)
+            }
+            allocator_collect_props(sub, 0, rep.props, .{}, rep.repeats) !>
+            if rep.props.length > 0 || rep.repeats.length > 0 : repeats.append(rep)
+            return
+        }
         let i: u32 = 0
         while i < t.length {
-            allocator_collect_props(sub, base_offset + stride * i, out, conditions) !>
+            allocator_collect_props(sub, base_offset + stride * i, out, conditions, repeats) !>
             i++
         }
         return
     }
-    let inline_class = t.class
+    let inline_class = t.storage_class()
     if t.is_inline && isset(inline_class) {
         inline_class.compute_body_size() !>
         each inline_class.props as prop {
-            allocator_collect_props(prop.type, base_offset + prop.offset, out, conditions) !>
+            allocator_collect_props(prop.type, base_offset + prop.offset, out, conditions, repeats) !>
         }
     }
 }
@@ -152,9 +181,11 @@ fn allocator_collect_props(
 // managed pointers only while every tag byte has the given value (a union
 // member that is active). Kind 0 is a single object, kind 1 a sequence of
 // `stride`-byte elements whose count is the first word of the allocation.
-fn allocator_layout_words(props: Array[AllocatorProp], kind: uint, data_offset: uint, stride: uint, ptr_size: uint (8)) Array[uint] {
+// Kinds 4 and 5 extend kinds 0 and 1 with trailing repeat blocks for large
+// fixed arrays: [R, R x (C, C x (tag_off, tag), off, count, stride, L, L sub_words)].
+fn allocator_layout_words(props: Array[AllocatorProp], kind: uint, data_offset: uint, stride: uint, ptr_size: uint (8), repeats: ?Array[AllocatorRepeat] (null)) Array[uint] {
     let plain = Array[uint]{}
-    let group_keys = Array[String]{}
+    let group_index = Map[uint]{}
     let groups = Array[Array[uint]]{}
     each props as prop {
         if prop.conditions.length == 0 {
@@ -163,9 +194,9 @@ fn allocator_layout_words(props: Array[AllocatorProp], kind: uint, data_offset: 
         }
         let key = ""
         each prop.conditions as condition : key += condition.offset + ":" + condition.tag + ","
-        let index = group_keys.index_of(key) !? group_keys.length
-        if index == group_keys.length {
-            group_keys.append(key)
+        let index = group_index.get(key) !? groups.length
+        if index == groups.length {
+            group_index.set(key, index)
             let group = Array[uint]{}
             group.append(prop.conditions.length)
             each prop.conditions as condition {
@@ -177,7 +208,8 @@ fn allocator_layout_words(props: Array[AllocatorProp], kind: uint, data_offset: 
         let group = groups.get(index) ! continue
         group.append(prop.offset.to(uint))
     }
-    if kind == 0 && groups.length == 0 && plain.length > 0 && ptr_size > 0 {
+    let has_repeats = isset(repeats) && repeats.length > 0
+    if !has_repeats && kind == 0 && groups.length == 0 && plain.length > 0 && ptr_size > 0 {
         let max_bits = ptr_size * 8
         let can_bitmap = true
         let bitmap: uint = 0
@@ -203,7 +235,8 @@ fn allocator_layout_words(props: Array[AllocatorProp], kind: uint, data_offset: 
         }
         if can_bitmap : return Array[uint]{ 2, bitmap }
     }
-    let words = Array[uint]{ kind, data_offset, stride, plain.length, groups.length }
+    let out_kind = has_repeats ? (kind == 1 ? 5 : 4) : kind
+    let words = Array[uint]{ out_kind, data_offset, stride, plain.length, groups.length }
     each plain as offset : words.append(offset)
     each groups as group {
         let conditions = group.get(0) !? 0
@@ -218,6 +251,22 @@ fn allocator_layout_words(props: Array[AllocatorProp], kind: uint, data_offset: 
         while i < group.length {
             words.append(group.get(i) !? 0)
             i++
+        }
+    }
+    if has_repeats && isset(repeats) {
+        words.append(repeats.length)
+        each repeats as rep {
+            words.append(rep.conditions.length)
+            each rep.conditions as condition {
+                words.append(condition.offset.to(uint))
+                words.append(condition.tag)
+            }
+            words.append(rep.offset.to(uint))
+            words.append(rep.count.to(uint))
+            words.append(rep.stride.to(uint))
+            let sub_words = allocator_layout_words(rep.props, 0, 0, 0, ptr_size, rep.repeats)
+            words.append(sub_words.length)
+            each sub_words as sw : words.append(sw)
         }
     }
     return words
@@ -272,7 +321,7 @@ fn allocator_for_class(ctx: Context, class: Class, at: Exp) Allocator !Error {
         pool_get: allocator_pool_get(g, get_name, at) !>
     }
     each class.props as prop {
-        allocator_collect_props(prop.type, prop.offset, alc.props) !>
+        allocator_collect_props(prop.type, prop.offset, alc.props, .{}, alc.repeats) !>
     }
     // An array's elements live in `Slice[T]` storage that traces itself; the
     // array only holds the block through its `storage` property.

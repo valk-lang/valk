@@ -92,6 +92,9 @@ fn ir_emit_stmt_code(ir: IRFunc, value: Value) !Error {
                 let from = ir_emit_address(ir, retv) !>
                 if ir.terminated : return
                 ir_emit_memcpy(ir, "\%sret.out", from, (retv.rett.byte_size() !>).to(uint))
+                if retv.type != VAL.decl && retv.rett.has_gc_refs() {
+                    ir_clean_type_gc_fields(ir, retv.rett, "\%sret.out", retv.rett.storage_alignment() !>) !>
+                }
             }
             if ir.terminated : return
             ir_emit_func_cleanup(ir) !>
@@ -308,10 +311,13 @@ fn ir_emit_assign(ir: IRFunc, value: Value) !Error {
         ir_emit_array_init_into(ir, right, address) !>
         return
     }
-    if value.op.@cast(ASSIGN_OP) == ASSIGN_OP.set && (ir_copies_by_memcpy(right) !>) {
+    if value.op.@cast(ASSIGN_OP) == ASSIGN_OP.set && !left.rett.is_nullable_type() && (ir_copies_by_memcpy(right) !>) {
         let from = ir_emit_address(ir, right) !>
         if ir.terminated : return
         ir_emit_memcpy(ir, address, from, (right.rett.byte_size() !>).to(uint))
+        if right.type != VAL.decl && right.rett.has_gc_refs() {
+            ir_clean_type_gc_fields(ir, right.rett, address, right.rett.storage_alignment() !>) !>
+        }
         return
     }
     // A by-pointer result is written into the destination by the callee
@@ -321,8 +327,18 @@ fn ir_emit_assign(ir: IRFunc, value: Value) !Error {
     }
     let result = ir_emit_value(ir, right) !>
     if ir.terminated : return
+    let left_prop = left.type == VAL.prop ? left.prop : null
+    let packed_prop = isset(left_prop) && left_prop.class.packed
+    if packed_prop && value.op.@cast(ASSIGN_OP) != ASSIGN_OP.set {
+        let irt = ir_type(left.rett) !>
+        let current = ir_emit_aligned_load(ir, irt, address, 1)
+        result = ir_emit_arith_update(ir, current, result, assign_value_op(value.op.@cast(ASSIGN_OP)), left.rett, value.exp ?? ir.func.exp) !>
+        ir_emit_aligned_store(ir, irt, result, address, 1)
+        return
+    }
     result = ir_emit_compound(ir, address, result, value.op.@cast(ASSIGN_OP), left.rett, value.exp ?? ir.func.exp) !>
-    ir_emit_store(ir, ir_type(left.rett) !>, result, address)
+    if packed_prop : ir_emit_aligned_store(ir, ir_type(left.rett) !>, result, address, 1)
+    else : ir_emit_store(ir, ir_type(left.rett) !>, result, address)
 }
 
 // A first-class load/store of an aggregate expands per element; storage
@@ -334,28 +350,26 @@ fn ir_copies_by_memcpy(value: Value) bool !Error {
     if t != VAL.decl && t != VAL.global && t != VAL.prop && t != VAL.ptrv : return false
     if isset(value.get_checked_read()) : return false
     let type = value.rett
-    if type.is_nullable_type() || type.has_gc_refs() || value_is_shared_storage(value) : return false
-    let class = type.get_class_or_null()
+    if type.is_nullable_type() || value_is_shared_storage(value) : return false
+    let class = type.storage_class()
     let struct = isset(class) && class.kind == CLASS_KIND.struct && type.is_inline
     if !struct && !type.is_fixed_array_type() : return false
     return (type.byte_size() !>).to(uint) >= MEMCPY_MIN_BYTES
 }
 
-// Reuse lowering-reserved aggregate scratch.
-fn ir_value_slot(ir: IRFunc, value: Value, lowered: String) String {
-    let storage = value.decl
-    if isset(storage) : return storage.ir_name
-    return ir_emit_alloca(ir, lowered)
-}
-
 // Clean a copy; heap ownership tags must remain intact.
 fn ir_emit_clean_embedded_load(ir: IRFunc, value: Value, type: Type, address: String) String !Error {
     let lowered = ir_type(type) !>
-    let raw = ir_emit_load(ir, lowered, address)
-
-    let slot = ir_value_slot(ir, value, lowered)
-    ir_emit_store(ir, lowered, raw, slot)
-    ir_clean_type_gc_fields(ir, type, slot) !>
+    let align = type.storage_alignment() !>
+    let slot = ir_emit_alloca(ir, lowered, align)
+    let size = (type.byte_size() !>).to(uint)
+    if size >= MEMCPY_MIN_BYTES {
+        ir_emit_memcpy(ir, slot, address, size)
+    } else {
+        let raw = ir_emit_load(ir, lowered, address)
+        ir_emit_store(ir, lowered, raw, slot)
+    }
+    ir_clean_type_gc_fields(ir, type, slot, align) !>
 
     return ir_emit_load(ir, lowered, slot)
 }
@@ -682,14 +696,14 @@ fn ir_name_alloca(ir: IRFunc, name: String, type: String, align: u32 (0)) {
         out.append_text(name)
         out.append_text(" = alloca ")
         out.append_text(type)
-        if align > 8 {
+        if align > 1 {
             out.append_text(", align ")
             out.write_uint_ascii(align.to(uint))
         }
         out.append_text("\n")
         return
     }
-    if align > 8 {
+    if align > 1 {
         ir.line_start()
         ir.write(name)
         ir.write(" = alloca ")
@@ -1009,7 +1023,7 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
         return ir_emit_interface_object(ir, value) !>
     }
     if t == VAL.decl || t == VAL.global || t == VAL.ptrv {
-        if value_shared_load_needs_atomic(value) && value.rett.is_integer_type() {
+        if value_shared_load_needs_atomic(value) && value.rett.is_shared_plain_word() {
             return ir_emit_atomic_load(ir, vgen_atomic_load(value, value.exp)) !>
         }
         // A reference other threads may replace: acquire, so its object is seen whole
@@ -1039,7 +1053,7 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
     if t == VAL.prop {
         let prop = value.prop
         if !isset(prop) : value.bug("IR property value is missing its property")
-        if value_shared_load_needs_atomic(value) && value.rett.is_integer_type() {
+        if value_shared_load_needs_atomic(value) && value.rett.is_shared_plain_word() {
             return ir_emit_atomic_load(ir, vgen_atomic_load(value, value.exp)) !>
         }
         // A reference other threads may replace: acquire, so its object is seen whole
@@ -1054,7 +1068,9 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
             && value.rett.get_non_nullable().kind != TYPE.closure {
                 return ir_emit_clean_embedded_load(ir, value, value.rett, address) !>
             }
-        let out = ir_emit_load(ir, ir_type(value.rett) !>, address)
+        let out = prop.class.packed
+            ? ir_emit_aligned_load(ir, ir_type(value.rett) !>, address, 1)
+            : ir_emit_load(ir, ir_type(value.rett) !>, address)
         return ir_clean_property_value(ir, prop.type, out)
     }
     if t == VAL.ptr_of {
@@ -1089,9 +1105,12 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
             let address = ir_emit_address(ir, left) !>
             if ir.terminated : return "undef"
             let type = ir_type(left.rett) !>
-            let old = ir_emit_load(ir, type, address)
+            let left_prop = left.type == VAL.prop ? left.prop : null
+            let packed_prop = isset(left_prop) && left_prop.class.packed
+            let old = packed_prop ? ir_emit_aligned_load(ir, type, address, 1) : ir_emit_load(ir, type, address)
             let next = ir_emit_arith_update(ir, old, "1", value.op.@cast(VALUE_OP), left.rett, value.exp ?? ir.func.exp) !>
-            ir_emit_store(ir, type, next, address)
+            if packed_prop : ir_emit_aligned_store(ir, type, next, address, 1)
+            else : ir_emit_store(ir, type, next, address)
             return value.bool_val ? next : old
         }
         let op = value.op.@cast(VALUE_OP)
@@ -2098,68 +2117,14 @@ fn ir_emit_binary_op(ir: IRFunc, value: Value, rendered_left: String) String !Er
     return ir_emit_binary(ir, rendered_left, rendered_right, op, left.rett, value.exp ?? ir.func.exp) !>
 }
 
-fn ir_emit_union_equal(ir: IRFunc, left: String, right: String, type: Type) String !Error {
-    let lowered = ir_type(type) !>
-    let layout = type.union_layout() !>
-    let left_tag = ir_emit_extract(ir, lowered, left, 0)
-    let right_tag = ir_emit_extract(ir, lowered, right, 0)
-    let equal = ir_emit_binary_instruction(ir, "icmp eq", "i8", left_tag, right_tag)
-
-    let size = layout.payload_size
-    let left_slot = ir_emit_alloca(ir, lowered)
-    let right_slot = ir_emit_alloca(ir, lowered)
-    ir_emit_store(ir, lowered, left, left_slot)
-    ir_emit_store(ir, lowered, right, right_slot)
-    let payload_equal = "true"
-    let i : u32 = 0
-    while i < size {
-        let offset = layout.payload_offset.to(uint) + i.to(uint)
-        let left_byte = ir_emit_load(ir, "i8", ir_offset_address(ir, left_slot, offset))
-        let right_byte = ir_emit_load(ir, "i8", ir_offset_address(ir, right_slot, offset))
-        let byte_equal = ir_emit_binary_instruction(ir, "icmp eq", "i8", left_byte, right_byte)
-        payload_equal = ir_emit_binary_instruction(ir, "and", "i1", payload_equal, byte_equal)
-        i++
-    }
-
-    let direct = ""
-    let members = type.get_members()
-    if isset(members) {
-        each members as member, index {
-            if !member.is_gc_type() : continue
-            let active = ir_emit_binary_index(ir, "icmp eq", "i8", left_tag, index)
-            direct = direct == "" ? active : ir_emit_binary_instruction(ir, "or", "i1", direct, active)
-        }
-    }
-    if direct != "" {
-        let left_gc = ir_emit_load(ir, "ptr", ir_offset_address(ir, left_slot, layout.payload_offset.to(uint)))
-        let right_gc = ir_emit_load(ir, "ptr", ir_offset_address(ir, right_slot, layout.payload_offset.to(uint)))
-        left_gc = ir_union_clean_gc_pointer(ir, left_gc)
-        right_gc = ir_union_clean_gc_pointer(ir, right_gc)
-        let pointer_equal = ir_emit_binary_instruction(ir, "icmp eq", "ptr", left_gc, right_gc)
-        let direct_block = ir.block("union.equal.direct")
-        let payload_block = ir.block("union.equal.payload")
-        let after = ir.block("union.equal.after")
-        ir.cond_jump(direct, direct_block, payload_block)
-        ir.label(direct_block)
-        let direct_from = ir.current_block
-        ir.jump(after)
-        ir.label(payload_block)
-        let payload_from = ir.current_block
-        ir.jump(after)
-        ir.label(after)
-        payload_equal = ir_emit_phi2(ir, "i1", pointer_equal, direct_from, payload_equal, payload_from)
-    }
-    return ir_emit_binary_instruction(ir, "and", "i1", equal, payload_equal)
-}
-
 // Integer division by zero, and the signed minimum divided by -1, would trap
 // the process: both panic with a message instead
 fn ir_emit_division_guard(ir: IRFunc, irt: String, left: String, right: String, type: Type, at: Exp) !Error {
     // A literal divisor was checked at compile time, except -1 which still overflows at the minimum
     let first = right.bytes > 0 ? right.get(0) : 0
     let literal = first.is_number() || first == '-'
-    if literal && !(right == "-1" && type.is_signed_type()) : return
-    let bad = literal ? "false" : ir_emit_binary_instruction(ir, "icmp eq", irt, right, "0")
+    if literal && right != "0" && !(right == "-1" && type.is_signed_type()) : return
+    let bad = literal ? (right == "0" ? "true" : "false") : ir_emit_binary_instruction(ir, "icmp eq", irt, right, "0")
     if type.is_signed_type() {
         let bits = type.number_byte_size() * 8
         let min = bits >= 64 ? "-9223372036854775808" : ("-" + (1.to(u64) << (bits - 1).to(u64)).to_string())
@@ -2204,24 +2169,10 @@ fn ir_emit_binary(ir: IRFunc, left: String, right: String, op: VALUE_OP, type: T
                 let expected = op == VALUE_OP.eq ? "0" : "1"
                 return ir_emit_binary_instruction(ir, "icmp eq", "i1", present, expected)
             }
-
-            let lowered = ir_type(type) !>
-            let left_present = ir_emit_extract(ir, lowered, left, 0)
-            let right_present = ir_emit_extract(ir, lowered, right, 0)
-            let left_inner = ir_emit_extract(ir, lowered, left, 2)
-            let right_inner = ir_emit_extract(ir, lowered, right, 2)
-            let inner_equal = ir_emit_union_equal(ir, left_inner, right_inner, type.get_non_nullable()) !>
-            let presence_equal = ir_emit_binary_instruction(ir, "icmp eq", "i1", left_present, right_present)
-            let left_missing = ir_emit_binary_instruction(ir, "xor", "i1", left_present, "true")
-            let value_equal = ir_emit_binary_instruction(ir, "or", "i1", left_missing, inner_equal)
-            let equal = ir_emit_binary_instruction(ir, "and", "i1", presence_equal, value_equal)
-            if op == VALUE_OP.eq : return equal
-            return ir_emit_binary_instruction(ir, "xor", "i1", equal, "true")
+            type.build.bug("Tagged union equality reached native IR without lowering")
         }
     if type.get_non_nullable().kind == TYPE.union && (op == VALUE_OP.eq || op == VALUE_OP.ne) {
-        let equal = ir_emit_union_equal(ir, left, right, type.get_non_nullable()) !>
-        if op == VALUE_OP.eq : return equal
-        return ir_emit_binary_instruction(ir, "xor", "i1", equal, "true")
+        type.build.bug("Tagged union equality reached native IR without lowering")
     }
     if type.get_non_nullable().kind == TYPE.closure && (op == VALUE_OP.eq || op == VALUE_OP.ne) {
         let closure_type = ir_type(type) !>
@@ -2352,9 +2303,12 @@ fn ir_emit_cast(ir: IRFunc, value: String, from: Type, to: Type) String !Error {
         // LLVM `bitcast` rejects aggregates and pointer/float pairs, so a
         // same-size store/load round-trip is the defined way to reinterpret.
         // `ir_cast_is_representable` rejects the pairs whose sizes differ.
-        let slot = ir_emit_alloca(ir, tt)
-        ir_emit_store(ir, ft, value, slot)
-        return ir_emit_load(ir, tt, slot)
+        let fa = from.storage_alignment() !>
+        let ta = to.storage_alignment() !>
+        let align = fa > ta ? fa : ta
+        let slot = ir_emit_alloca(ir, tt, align)
+        ir_emit_aligned_store(ir, ft, value, slot, align)
+        return ir_emit_aligned_load(ir, tt, slot, align)
     }
 
     return ir_emit_convert(ir, inst, ft, value, tt)

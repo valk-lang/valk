@@ -55,6 +55,21 @@ fn vgen_wrap(on: Value, rett: Type) Value {
 
 fn value_stores_non_null(v: Value, scope: Scope) bool {
     if !v.rett.is_nullable_type() && v.type != VAL.null : return true
+    if v.type == VAL.wrap || v.type == VAL.shared_view || v.type == VAL.interface_wrap {
+        let inner = v.value1
+        if isset(inner) : return value_stores_non_null(inner, scope)
+    }
+    if v.type == VAL.cast && v.rett.get_non_nullable().is_fat_borrow() {
+        let inner = v.value1
+        if isset(inner) && inner.rett.get_non_nullable().is_fat_borrow() : return value_stores_non_null(inner, scope)
+    }
+    if v.type == VAL.multi && v.rett.is_tagged_nullable() {
+        let vals = v.values
+        if isset(vals) && vals.length >= 1 {
+            let flag = vals.get(0) !? null
+            if isset(flag) && flag.type == VAL.bool && flag.bool_val : return true
+        }
+    }
     if v.type != VAL.decl : return false
     let d = v.decl ?! return false
     return scope.not_null_check_relied(d)
@@ -444,8 +459,9 @@ fn value_lock_root(value: Value, func: Func) ?Decl {
 // Locked data moves within its own lock; data from another lock is copied in
 fn value_lock_store(owner: Value, right: Value, target: Type, ctx: Context, scope: Scope) Value !Error {
     if !right.rett.has_locked_refs() : return right
-    // Converted into the view just now: copied already when it needed to be
-    if right.type == VAL.shared_view : return right
+    // Converted into the view just now: copied already when it needed to be.
+    // A literal built from locked parts still carries those parts' lock roots.
+    if right.type == VAL.shared_view && !right.bool_val : return right
     if !owner.rett.get_non_nullable().is_locked && !owner.rett.has_locked_refs() : return right
     let func = ctx.get_func() !>
     let from = value_lock_root(right, func)
@@ -547,7 +563,8 @@ fn value_init_sets_fields(value: Value) bool {
 fn value_publish_needs_no_copy(value: Value) bool {
     let nn = value.rett.get_non_nullable()
     if nn.is_shared : return true
-    if !value.rett.has_gc_refs() && nn.kind != TYPE.closure : return true
+    if !value.rett.has_gc_refs() && nn.kind != TYPE.closure
+        && !(nn.kind == TYPE.struct && type_has_raw_or_borrow_pointer(value.rett)) : return true
     let t = value.type
     if t == VAL.null || t == VAL.string : return true
     let string_class = type_string(nn.build).get_class_or_null()
@@ -558,7 +575,8 @@ fn value_publish_needs_no_copy(value: Value) bool {
     if t == VAL.call {
         let callee = value.value1 ?! return false
         let func = callee.resolve_call_func() ?! return false
-        return func.is_clone_hook || func.name.starts_with("<clone.") || func.name.starts_with("<clone_top.") || func.name.starts_with("<clone_direct.")
+        if func.name.starts_with("<clone.") || func.name.starts_with("<clone_top.") || func.name.starts_with("<clone_direct.") : return true
+        return func.is_clone_hook && (func.is_shared_receiver || func.is_locked_receiver || func.threadsafe)
     }
     // An object made from a raw pointer is unsafe code's own claim
     if t == VAL.cast {
@@ -582,7 +600,7 @@ fn type_has_raw_or_borrow_pointer(type: Type) bool {
         let sub = t.get_sub_type() ?! return false
         return type_has_raw_or_borrow_pointer(sub)
     }
-    let class = t.get_class_or_null()
+    let class = t.storage_class()
     let members = t.get_members()
     if isset(members) && !isset(class) {
         each members as member {
@@ -617,7 +635,8 @@ fn type_has_user_clone_hook(type: Type, seen: Array[Class]) bool {
             return true
         }
         if nn.is_structural_type() {
-            each class.props as prop {
+            let rep = class.representation_class()
+            each rep.props as prop {
                 if type_has_user_clone_hook(prop.type, seen) : return true
             }
         }
@@ -637,6 +656,65 @@ fn type_has_user_clone_hook(type: Type, seen: Array[Class]) bool {
     return false
 }
 
+fn func_has_callback_param(func: Func) bool {
+    let start: uint = !func.is_static && isset(func.class) ? 1 : 0
+    let i = start
+    while i < func.args.length {
+        let arg = func.args.get(i++) ! break
+        let t = arg.type.get_non_nullable()
+        if t.kind == TYPE.closure || t.kind == TYPE.fnptr || t.kind == TYPE.interface : return true
+    }
+    return false
+}
+
+fn type_is_hook_free_for_isolation(type: Type, seen: Array[Class]) bool {
+    let nn = type.get_non_nullable()
+    if nn.is_number_type() || nn.is_bool_type() || nn.is_void_type() : return true
+    if nn.kind == TYPE.closure || nn.kind == TYPE.fnptr || nn.kind == TYPE.interface : return false
+    if nn.is_raw_pointer() || nn.kind == TYPE.ptr_of || nn.kind == TYPE.adr_of : return false
+    let string_class = type_string(nn.build).get_class_or_null()
+    let class = value_member_class(nn)
+    if isset(string_class) && class == string_class : return true
+    if nn.kind == TYPE.ref_slice || nn.is_fixed_array_type() {
+        let sub = nn.get_sub_type() ?! return true
+        return type_is_hook_free_for_isolation(sub, seen)
+    }
+    if nn.kind == TYPE.union || (nn.kind == TYPE.struct && nn.is_inline && !isset(nn.class)) {
+        if isset(class) {
+            if seen.contains(class) : return true
+            seen.append(class)
+        }
+        let members = nn.get_members() ?! return true
+        each members as member {
+            if member.is_payloadless_alt() : continue
+            if !type_is_hook_free_for_isolation(member, seen) : return false
+        }
+        return true
+    }
+    if isset(class) {
+        let rep = class.representation_class()
+        if seen.contains(rep) : return true
+        seen.append(rep)
+        if class.eq_hooks.length > 0 || class.lt_hooks.length > 0 || class.gt_hooks.length > 0
+            || class.lte_hooks.length > 0 || class.gte_hooks.length > 0 || class.to_hooks.length > 0
+            || isset(class.get_hash_hook()) || isset(class.get_clone_hook()) || isset(class.get_copy_hook()) {
+            return false
+        }
+        if rep != class && (rep.eq_hooks.length > 0 || rep.lt_hooks.length > 0 || rep.gt_hooks.length > 0
+            || rep.lte_hooks.length > 0 || rep.gte_hooks.length > 0 || rep.to_hooks.length > 0
+            || isset(rep.get_hash_hook()) || isset(rep.get_clone_hook()) || isset(rep.get_copy_hook())) {
+            return false
+        }
+        if nn.is_structural_type() {
+            each rep.props as prop {
+                if !type_is_hook_free_for_isolation(prop.type, seen) : return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
 fn func_is_known_isolated_stdlib(func: Func) bool {
     if func.ns.pkg.name != "valk" : return false
     let ns = func.ns.name
@@ -650,8 +728,21 @@ fn func_is_known_isolated_stdlib(func: Func) bool {
     }
     if ns == "core" {
         let class = func.class ?! return false
+        if func_has_callback_param(func) : return false
         let base_name = (class.generic_from ?? class).name
-        return base_name == "Array" || base_name == "HashMap" || base_name == "HashSet" || base_name == "Deque" || base_name == "FlatMap" || base_name == "Map" || base_name == "ByteBuffer" || base_name == "String" || class.kind == CLASS_KIND.slice || class.kind == CLASS_KIND.integer || class.kind == CLASS_KIND.float || class.kind == CLASS_KIND.boolean
+        if base_name == "ByteBuffer" || base_name == "String" || class.kind == CLASS_KIND.integer || class.kind == CLASS_KIND.float || class.kind == CLASS_KIND.boolean {
+            return true
+        }
+        if base_name == "Array" || base_name == "HashMap" || base_name == "HashSet" || base_name == "Deque" || base_name == "FlatMap" || base_name == "Map" || class.kind == CLASS_KIND.slice {
+            if func.name == "items" : return false
+            let gtypes = class.generic_types
+            if isset(gtypes) {
+                each gtypes as gt {
+                    if !type_is_hook_free_for_isolation(gt, Array[Class]{}) : return false
+                }
+            }
+            return true
+        }
     }
     return false
 }
@@ -929,7 +1020,7 @@ class PublishElideWalk {
                 let recv = callee.value1
                 let fn_ref = callee.func
                 if isset(recv) && recv.type == VAL.decl && recv.decl == this.decl && isset(fn_ref)
-                    && !this.clone_seen && (!v.rett.has_gc_refs() || v.rett.is_void_type())
+                    && !this.clone_seen && ((!v.rett.has_gc_refs() && !type_has_raw_or_borrow_pointer(v.rett)) || v.rett.is_void_type())
                     && func_is_known_isolated_stdlib(fn_ref) {
                         let args = v.values
                         let args_ok = true
@@ -977,16 +1068,13 @@ fn func_arg_index(func: Func, decl: Decl) ?uint {
     return null
 }
 
-// Whether every input of this graph is the method's receiver or local data
-// built inside the method: a view of the receiver, not a new publication
+// Whether every input of this graph is the method's receiver: a view of the
+// receiver, not a new publication
 fn value_built_from_receiver(value: Value, func: Func) bool {
     // A static method has no receiver to be built from
     if func.args.length == 0 : return false
-    let root = value_root_decl(value)
     let origins = value_escape_origins(value)
-    // Nothing flowed in from anywhere the method can name: a local that was
-    // built here counts, a global or a fresh temporary does not
-    if origins.length == 0 : return isset(root) && !isset(func_arg_index(func, root))
+    if origins.length == 0 : return false
     each origins as origin {
         let index = func_arg_index(func, origin)
         if isset(index) && index != 0 : return false
@@ -1209,6 +1297,20 @@ fn value_try_convert(
             let target_view = target.get_non_nullable()
             let source_view = result.rett.get_non_nullable()
             if (target_view.is_shared || target_view.is_locked) && !source_view.is_shared && !source_view.is_locked {
+                if !allow_shared_unsafe && !allow_shared_borrow {
+                    if type_has_coroutine_handle(source_view, Array[Class]{}) {
+                        result.error("Cannot publish '" + target.compat_display_name() + "' as atomic: it reaches a coroutine handle, which is bound to the thread that created it")
+                    }
+                    if type_has_unpublishable_closure(source_view, Array[Class]{}) {
+                        let closure_prop = type_find_unpublishable_closure(source_view, Array[Class]{})
+                        let where = isset(closure_prop)
+                            ? "property '" + closure_prop.class.name + "." + (closure_prop.name ?? "?") + "' reaches"
+                            : "it reaches"
+                        result.error("Cannot publish '" + target.compat_display_name() + "': " + where
+                            + " a closure whose captured values were never checked for atomic use."
+                            + " Declare it as an 'atomic fn(...)()' so its captures are checked where the closure is created")
+                    }
+                }
                 let wrapped = vgen_interface_wrap(obj, target.plain_type(), adapter, ctx)
                 return value_try_convert(wrapped, scope, ctx, target, is_auto, allow_inline_borrow, allow_shared_unsafe, allow_shared_borrow) !>
             }
@@ -1259,6 +1361,20 @@ fn value_try_convert(
     // publish below sees the value the plain conversion made
     if to_view && (target_nn.kind == TYPE.interface || target_nn.kind == TYPE.union)
         && target_nn.get_class_or_null() != source_nn.get_class_or_null() {
+        if !allow_shared_unsafe && !allow_shared_borrow {
+            if type_has_coroutine_handle(source_nn, Array[Class]{}) {
+                result.error("Cannot publish '" + target.compat_display_name() + "' as atomic: it reaches a coroutine handle, which is bound to the thread that created it")
+            }
+            if type_has_unpublishable_closure(source_nn, Array[Class]{}) {
+                let closure_prop = type_find_unpublishable_closure(source_nn, Array[Class]{})
+                let where = isset(closure_prop)
+                    ? "property '" + closure_prop.class.name + "." + (closure_prop.name ?? "?") + "' reaches"
+                    : "it reaches"
+                result.error("Cannot publish '" + target.compat_display_name() + "': " + where
+                    + " a closure whose captured values were never checked for atomic use."
+                    + " Declare it as an 'atomic fn(...)()' so its captures are checked where the closure is created")
+            }
+        }
         let plain = target.plain_type()
         if plain != target {
             let converted = value_try_convert(result, scope, ctx, plain, is_auto, allow_inline_borrow, false, false) !>

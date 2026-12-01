@@ -134,7 +134,8 @@ fn value_from_copy_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
 // A property marked `-` or `~` can hold an invariant of its class, so only the class's own
 // hook may duplicate it
 fn class_guarded_prop(class: Class) ?Prop {
-    each class.props as prop {
+    let rep = class.representation_class()
+    each rep.props as prop {
         if prop.act != ACT.public && prop.act != ACT.undefined : return prop
     }
     return null
@@ -166,11 +167,15 @@ fn value_copy(value: Value, ctx: Context, scope: Scope, at: Exp) Value !Error {
         let slice_class = bare_slice_class(ctx.build, element, at) !>
         let hook = slice_class.get_copy_hook() ?! at.bug("Bare slice class has no '$copy' hook")
         let slice_type = slice_class.get_type() !>
+        if nn.is_locked : slice_type = slice_type.locked_type()
+        else if nn.is_shared : slice_type = slice_type.shared_type()
         let as_slice = vgen_cast(value, type.is_nullable_type() ? slice_type.nullable() : slice_type)
         as_slice.exp = value.exp
         let copied = value_copy_method(as_slice, hook, ctx, scope, at) !>
-        // The copy has storage of its own, also when the original was only lent
-        return value_retype_bare_slice(copied, type.plain_type().owned_type().get_non_nullable().mut_type(), at)
+        // The copy has storage of its own, also when the original was only lent.
+        // Elements keep the view they were copied out of (`mut &[atomic T]` / `mut &[locked T]`).
+        let elem_out = nn.storage_view_of(element)
+        return value_retype_bare_slice(copied, elem_out.ref_slice().mut_type(), at)
     }
     let string_class = type_string(ctx.build).get_class_or_null()
     if nn.kind == TYPE.closure || (isset(class) && class == string_class) : return value
@@ -184,8 +189,9 @@ fn value_copy(value: Value, ctx: Context, scope: Scope, at: Exp) Value !Error {
         return view ? vgen_cast(value, type.plain_type()) : value
     }
     if !isset(class) || !nn.is_structural_type() : at.error("Cannot copy a value of type '" + nn.compat_display_name() + "'")
-    class_check_generated_copy(class, "copy", at) !>
-    if isset(class.get_func("gc_free")) {
+    let rep = class.representation_class()
+    class_check_generated_copy(rep, "copy", at) !>
+    if isset(rep.get_func("gc_free")) {
         at.error("Cannot copy '" + class.pretty_name() + "': both copies would release the resource its 'gc_free' releases")
     }
     let body = Array[Value]{}
@@ -254,13 +260,14 @@ fn value_copy_func(type: Type, class: Class, ctx: Context, at: Exp) Func !Error 
     copy_func.defer_scope = body_scope.sub_scope()
     let inner_ctx = Context.for_func(copy_func)
     let value_arg = copy_func.args.get(0) ! at.bug("Copy helper is missing its value")
+    let rep = class.representation_class()
     let fields = HashMap[Prop, Value]{}
-    each class.props as prop {
+    each rep.props as prop {
         let field = vgen_prop(prop, vgen_decl(value_arg.decl), inner_ctx)
         fields.set(prop, vgen_cast(field, prop.type))
     }
     let b = ctx.build
-    body_scope.append_value(vgen_return(vgen_class_init(inner_ctx, class, fields, plain, at) !>, b, at))
+    body_scope.append_value(vgen_return(vgen_class_init(inner_ctx, rep, fields, plain, at) !>, b, at))
     body_scope.did_return = true
     owner.unit.functions.append(copy_func)
     func_finish_ast(copy_func) !>
@@ -378,7 +385,7 @@ fn value_structural_hash(value: Value, ctx: Context, scope: Scope, at: Exp) Valu
             offset += member.byte_size() !>
         }
     } else {
-        let class = type.class ?! at.bug("Struct hash has no class")
+        let class = type.storage_class() ?! at.bug("Struct hash has no class")
         each class.props as prop {
             result = value_hash_combine(result, value_hash_part(address, prop.offset, prop.type, ctx, scope, at) !>, uint_t)
         }
@@ -468,6 +475,8 @@ fn value_clone(value: Value, ctx: Context, scope: Scope, at: Exp, check_access: 
         let slice_class = bare_slice_class(ctx.build, element, at) !>
         let method = slice_class.get_clone_hook() ?! at.bug("Bare slice class has no 'clone' method")
         let slice_type = slice_class.get_type() !>
+        if nn.is_locked : slice_type = slice_type.locked_type()
+        else if nn.is_shared : slice_type = slice_type.shared_type()
         let as_slice = vgen_cast(value, type.is_nullable_type() ? slice_type.nullable() : slice_type)
         as_slice.exp = value.exp
         let cloned = value_clone_method(as_slice, method, ctx, scope, at, false, view_hooks) !>
@@ -518,7 +527,8 @@ fn type_clones_by_copy(type: Type) bool {
         each members as member : if !type_clones_by_copy(member) : return false
     }
     if isset(class) && nn.is_structural_type() {
-        each class.props as prop : if !type_clones_by_copy(prop.type) : return false
+        let rep = class.representation_class()
+        each rep.props as prop : if !type_clones_by_copy(prop.type) : return false
     }
     return true
 }
@@ -563,10 +573,11 @@ fn type_can_clone(type: Type, allow_pointer_alias: bool, seen: Array[Class]) boo
         return true
     }
     if isset(class) && nn.is_structural_type() {
+        let rep = class.representation_class()
         // A copy would share the resource its finalizer releases
-        if isset(class.get_func("gc_free")) || isset(class_guarded_prop(class)) : return false
+        if isset(rep.get_func("gc_free")) || isset(class_guarded_prop(rep)) : return false
         seen.append(class)
-        each class.props as prop {
+        each rep.props as prop {
             if !type_can_clone(prop.type, allow_pointer_alias, seen) : return false
         }
     }
@@ -673,15 +684,16 @@ fn value_clone_func(type: Type, class: Class, ctx: Context, at: Exp, check_acces
     let body_scope = clone_func.body_scope ?! at.bug("Clone helper has no body")
     let inner_ctx = Context.for_func(clone_func)
     let value_arg = clone_func.args.get(0) ! at.bug("Clone helper is missing its value")
+    let rep = class.representation_class()
     let fields = HashMap[Prop, Value]{}
-    each class.props as prop {
+    each rep.props as prop {
         let field = vgen_prop(prop, vgen_decl(value_arg.decl), inner_ctx)
         field.rett = type.storage_view_of(prop.type)
         let cloned = value_clone(field, inner_ctx, body_scope, at, check_access, allow_pointer_alias, clone_copies_shared(copy_shared, prop.type), view_hooks) !>
         prop.type.compat_check(cloned.rett, at) !>
         fields.set(prop, cloned)
     }
-    let result = vgen_class_init(inner_ctx, class, fields, plain, at) !>
+    let result = vgen_class_init(inner_ctx, rep, fields, plain, at) !>
     body_scope.append_value(vgen_return(result, ctx.build, at))
     value_clone_helper_finish(owner, clone_func) !>
     return clone_func
@@ -752,8 +764,9 @@ fn value_clone_make_func(key: String, type: Type, class: Class, owner: Func, at:
     let again = Array[Value]{ vgen_return(vgen_cast(value_force_remove_nullable(vgen_decl(found)), plain), b, at) }
     body_scope.append_value(vgen_if(vgen_isset_val(vgen_decl(found), type_bool(b)), again, null, b, at))
 
+    let rep = class.representation_class()
     let shallow = HashMap[Prop, Value]{}
-    each class.props as prop {
+    each rep.props as prop {
         let field = vgen_prop(prop, vgen_decl(value_arg.decl), inner_ctx)
         shallow.set(prop, vgen_cast(field, prop.type))
     }
@@ -761,7 +774,7 @@ fn value_clone_make_func(key: String, type: Type, class: Class, owner: Func, at:
     result.is_mut = true
     result.exp = at
     body_scope.add_decl(result)
-    body_scope.append_value(vgen_assign(vgen_decl(result), vgen_class_init(inner_ctx, class, shallow, plain, at) !>, ASSIGN_OP.set, b, at))
+    body_scope.append_value(vgen_assign(vgen_decl(result), vgen_class_init(inner_ctx, rep, shallow, plain, at) !>, ASSIGN_OP.set, b, at))
     let source_ptr = vgen_cast(vgen_decl(value_arg.decl), ptr_t)
     let copy_ptr = vgen_cast(vgen_decl(result), ptr_t)
     body_scope.append_value(vgen_call(inner_ctx, vgen_func(note_f), Array[Value]{ source_ptr, copy_ptr }, note_f.get_rett(), body_scope))
@@ -786,7 +799,8 @@ fn value_clone_fill_func(key: String, type: Type, class: Class, owner: Func, at:
     let source_arg = fill.args.get(0) ! at.bug("Clone helper is missing its source")
     let copy_arg = fill.args.get(1) ! at.bug("Clone helper is missing its copy")
     let plain = type.plain_type()
-    each class.props as prop {
+    let rep = class.representation_class()
+    each rep.props as prop {
         let field = vgen_prop(prop, vgen_cast(vgen_decl(source_arg.decl), type), inner_ctx)
         field.rett = type.storage_view_of(prop.type)
         let cloned = value_clone(field, inner_ctx, body_scope, at, check_access, allow_pointer_alias, clone_copies_shared(copy_shared, prop.type), view_hooks) !>
@@ -867,7 +881,8 @@ fn type_clone_is_unique_tree(type: Type, copy_shared: bool, seen: Array[Class], 
             path.append(class)
         }
         let ok = true
-        each class.props as prop {
+        let rep = class.representation_class()
+        each rep.props as prop {
             if !type_clone_is_unique_tree(prop.type, clone_copies_shared(copy_shared, prop.type), seen, allow_structural, path) {
                 ok = false
                 break
@@ -892,15 +907,16 @@ fn value_clone_direct_func(key: String, type: Type, class: Class, owner: Func, a
     let body_scope = direct.body_scope ?! at.bug("Clone helper has no body")
     let inner_ctx = Context.for_func(direct)
     let value_arg = direct.args.get(0) ! at.bug("Clone helper is missing its value")
+    let rep = class.representation_class()
     let fields = HashMap[Prop, Value]{}
-    each class.props as prop {
+    each rep.props as prop {
         let field = vgen_prop(prop, vgen_decl(value_arg.decl), inner_ctx)
         field.rett = type.storage_view_of(prop.type)
         let cloned = value_clone(field, inner_ctx, body_scope, at, check_access, allow_pointer_alias, clone_copies_shared(copy_shared, prop.type), view_hooks) !>
         prop.type.compat_check(cloned.rett, at) !>
         fields.set(prop, cloned)
     }
-    let result = vgen_class_init(inner_ctx, class, fields, plain, at) !>
+    let result = vgen_class_init(inner_ctx, rep, fields, plain, at) !>
     body_scope.append_value(vgen_return(result, b, at))
     value_clone_helper_finish(owner, direct) !>
     return direct
@@ -1007,16 +1023,20 @@ fn value_clone_tuple(value: Value, ctx: Context, scope: Scope, at: Exp, check_ac
     each members as member, i {
         let part = vgen_multi_part(clone_source, i, value.rett.storage_view_of(member), at)
         let member_nn = member.get_non_nullable()
-        // A borrow owns nothing: the copy shares it, keeping how it was viewed
-        if member_nn.kind == TYPE.ref_of || member_nn.kind == TYPE.ref_slice {
+        // A single-item borrow owns nothing: the copy shares it, keeping how it was viewed
+        if member_nn.kind == TYPE.ref_of {
             parts.append(part)
             part_types.append(part.rett)
             if part.rett != member : retyped = true
             continue
         }
         let cloned = value_clone(part, ctx, scope, at, check_access, allow_pointer_alias, clone_copies_shared(copy_shared, member), view_hooks) !>
-        // A copy of locked data is not locked
-        let expected = member.plain_type()
+        // A copy of locked data is not locked, while mut slices keep mut
+        let expected = member_nn.is_locked ? member.plain_type() : member
+        if member_nn.is_mut && !expected.get_non_nullable().is_mut {
+            let e_nn = expected.get_non_nullable().mut_type()
+            expected = expected.is_nullable_type() ? e_nn.nullable() : e_nn
+        }
         expected.compat_check(cloned.rett, at) !>
         parts.append(cloned)
         part_types.append(expected)
@@ -1741,7 +1761,7 @@ fn value_from_offset_on(on: Value, exp: Exp, scope: Scope, ctx: Context) Value !
         let f = gen_func.specialize(gtypes, exp) !>
         let receiver = on.value1
         if isset(receiver) : f = func_for_receiver(f, receiver, exp, ctx.func) !>
-        return value_bind_method(f, receiver, ctx, exp)
+        return value_bind_method(f, receiver, ctx, exp) !>
     }
 
     let access = parse_offset_access(body) !>
@@ -1767,7 +1787,10 @@ fn value_from_offset_on(on: Value, exp: Exp, scope: Scope, ctx: Context) Value !
             let setup = Array[Value]{}
             let rooted = value_bind_once(checked, ctx, exp, setup, true)
             let uint_t = type_from_core(b, "uint") !>
-            let receiver = vgen_cast(rooted, bare.get_type() !>)
+            let bare_t = bare.get_type() !>
+            if slice_t.is_locked : bare_t = bare_t.locked_type()
+            else if slice_t.is_shared : bare_t = bare_t.shared_type()
+            let receiver = vgen_cast(rooted, bare_t)
             receiver.exp = on.exp
             let length = value_owned_borrow_length(rooted, ctx) !>
             let copy = value_call_range_hook(receiver, part, vgen_int(0, uint_t), length, scope, ctx, exp) !>

@@ -1,0 +1,347 @@
+use valk.gc
+use valk.thread
+use valk.time
+
+// CORO-3: aggregates with 2+ GC refs stay rooted while coro populates gc_args
+class Coro3Box {
+    tag: String
+    num: int
+}
+
+struct Coro3Pair {
+    a: Coro3Box
+    b: Coro3Box
+}
+
+union Coro3Err {
+    failed(Coro3Pair)
+}
+
+fn coro3_return_pair(i: int) Coro3Pair $noinline {
+    return Coro3Pair {
+        a: Coro3Box { tag: "a-" + i, num: i },
+        b: Coro3Box { tag: "b-" + i, num: i * 10 },
+    }
+}
+
+fn coro3_throw_pair(i: int) int !Coro3Err $noinline {
+    throw .failed(Coro3Pair {
+        a: Coro3Box { tag: "ea-" + i, num: i + 1 },
+        b: Coro3Box { tag: "eb-" + i, num: i + 2 },
+    })
+}
+
+fn coro3_take_pair(p: Coro3Pair) String $noinline {
+    gc.collect()
+    return p.a.tag + ":" + p.b.tag
+}
+
+test "Audit CORO-3: struct result, arg, and error payload with multiple GC refs survive GC" {
+    let i = 0
+    while i < 40 {
+        let p = await co coro3_return_pair(i)
+        gc.collect()
+        assert(p.a.tag == "a-" + i && p.a.num == i)
+        assert(p.b.tag == "b-" + i && p.b.num == i * 10)
+
+        let combined = await co coro3_take_pair(Coro3Pair {
+            a: Coro3Box { tag: "x-" + i, num: i },
+            b: Coro3Box { tag: "y-" + i, num: i },
+        })
+        assert(combined == "x-" + i + ":y-" + i)
+
+        let caught = false
+        let c = co coro3_throw_pair(i)
+        let _ = await c !? <{
+            match E {
+                .failed(ep) => {
+                    gc.collect()
+                    assert(ep.a.tag == "ea-" + i && ep.a.num == i + 1)
+                    assert(ep.b.tag == "eb-" + i && ep.b.num == i + 2)
+                    caught = true
+                }
+            }
+            return 0
+        }
+        assert(caught)
+        i++
+    }
+}
+
+// CORO-7.2: over-aligned struct ($align(32)) passed to and returned from `co`
+struct CoroAligned32 $align(32) {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+}
+
+fn coro_aligned32_echo(v: CoroAligned32) CoroAligned32 $noinline {
+    return CoroAligned32 { a: v.a + 1, b: v.b + 2, c: v.c + 3, d: v.d + 4 }
+}
+
+test "Audit CORO-7.2: over-aligned struct round-trips through coroutine" {
+    let input = CoroAligned32 { a: 10, b: 20, c: 30, d: 40 }
+    let out = await co coro_aligned32_echo(input)
+    assert(out.a == 11 && out.b == 22 && out.c == 33 && out.d == 44)
+    let addr = @ref(out).@cast(uint)
+    assert((addr & 31) == 0)
+}
+
+// IR-3.2: tuple inside optimizable counted slice loop compiles cleanly under --opt
+fn ir3_sum_pairs(xs: local &[int]) int $noinline {
+    let total = 0
+    let i: uint = 0
+    while i < xs.length {
+        let a, b = (xs[i], xs[i] * 2)
+        total += a + b
+        i++
+    }
+    return total
+}
+
+test "Audit IR-3.2: tuple inside versioned counted slice loop" {
+    let data = [int]{ 1, 2, 3, 4, 5 }
+    assert(ir3_sum_pairs(data) == 45)
+}
+
+// IR-4: bound method closure on String cleans GC tags on captured receiver
+extend String {
+    fn audit_ir4_self() String {
+        return this
+    }
+    fn audit_ir4_append(tail: String) String {
+        return this + tail
+    }
+}
+
+test "Audit IR-4: bound String method returns clean receiver after GC" {
+    let s = "hello-" + 42
+    let f = s.audit_ir4_self
+    gc.collect()
+    let got = f()
+    gc.collect()
+    assert(got == "hello-42")
+    let g = ("world-" + 7).audit_ir4_append
+    gc.collect()
+    assert(g("!") == "world-7!")
+}
+
+// IR-5: packed struct reads/writes/updates and bit-pun cast alignment
+struct Ir5Packed packed {
+    tag: u8
+    big: i64
+    mid: i32
+}
+
+test "Audit IR-5: packed struct fields and bit-pun cast" {
+    let p = Ir5Packed { tag: 7, big: 1000000000000, mid: 10 }
+    assert(p.tag == 7)
+    assert(p.big == 1000000000000)
+    assert(p.mid == 10)
+    p.big += 500
+    p.mid++
+    p.tag--
+    assert(p.tag == 6)
+    assert(p.big == 1000000000500)
+    assert(p.mid == 11)
+
+    let raw: u64 = 0x0102030405060708
+    let bytes = raw.@cast([u8 x 8])
+    let back = bytes.@cast(u64)
+    assert(back == raw)
+}
+
+// IR-7.3: shared bool and float use atomic load/store (spin does not hoist under --opt)
+class Ir7SharedFlags {
+    + stop: bool (false)
+    + score: f64 (0.0)
+    + ratio: f32 (0.0)
+}
+
+test "Audit IR-7.3: shared bool and float spin/read atomically across threads" {
+    let flags: atomic Ir7SharedFlags = Ir7SharedFlags {}
+    let arr_b: atomic Array[bool] = Array[bool]{ false }
+    let arr_f: atomic Array[f64] = Array[f64]{ 0.0 }
+
+    let t = thread.start(fn() {
+        time.sleep_ms(10)
+        flags.score = 3.5
+        flags.ratio = 1.25
+        arr_f[0] = 9.5
+        arr_b[0] = true
+        flags.stop = true
+    }) !!
+
+    while !flags.stop {}
+    while !arr_b[0] {}
+    t.await()
+
+    assert(flags.score == 3.5)
+    assert(flags.ratio == 1.25)
+    assert(arr_f[0] == 9.5)
+}
+
+// IR-7.4: one-word struct holding GC ref stored into shared global publishes before storing
+class Ir7Node {
+    + name: String
+}
+
+struct Ir7RefWrap {
+    node: atomic Ir7Node
+}
+
+shared ir7_wrap: Ir7RefWrap (Ir7RefWrap { node: Ir7Node { name: "init" } })
+
+fn ir7_publish_wrap() $noinline {
+    let local_node = Ir7Node { name: "published-" + 99 }
+    ir7_wrap = Ir7RefWrap { node: local_node }
+}
+
+class Ir7Result {
+    + ok: bool (false)
+}
+
+test "Audit IR-7.4: shared global one-word struct publishes GC ref before storing" {
+    ir7_publish_wrap()
+    gc.collect()
+    let out: atomic Ir7Result = Ir7Result {}
+    let t = thread.start(fn() {
+        let w = ir7_wrap
+        out.ok = w.node.name == "published-99"
+    }) !!
+    t.await()
+    assert(out.ok)
+}
+
+// IR-7.5: nullable 1-variant named union match and int.$max range match
+class Ir7Payload {
+    v: int
+}
+
+union Ir7One {
+    only(Ir7Payload)
+}
+
+class Ir7Holder {
+    u: ?Ir7One
+}
+
+fn ir7_match_holder(h: Ir7Holder) int $noinline {
+    match h {
+        { u: .only(p) } => return p.v
+        default => return -1
+    }
+}
+
+fn ir7_match_top_range(x: int) bool $noinline {
+    match x {
+        int.$max - 1 .. 10 => return true
+        default => return false
+    }
+}
+
+test "Audit IR-7.5: nullable 1-variant named union match and near-max range match" {
+    let empty = Ir7Holder { u: null }
+    let full = Ir7Holder { u: Ir7One.only(Ir7Payload { v: 77 }) }
+    assert(ir7_match_holder(empty) == -1)
+    assert(ir7_match_holder(full) == 77)
+
+    assert(ir7_match_top_range(int.$max))
+    assert(ir7_match_top_range(int.$max - 1))
+    assert(!ir7_match_top_range(int.$max - 2))
+    assert(!ir7_match_top_range(int.$min))
+    assert(!ir7_match_top_range(0))
+}
+
+// IR-8.1: large fixed arrays use repeat GC layouts, global root ranges, and loops
+class Ir8BigStrings {
+    items: [String x 512] ({ ""... })
+}
+
+class Ir8BigUnions {
+    items: [int | String x 512] ({ 0... })
+}
+
+class Ir8Nested {
+    grid: [[String x 32] x 32] ({ { ""... }... })
+}
+
+global ir8_global_strings: [String x 512] ({ ""... })
+global ir8_global_unions: [int | String x 512] ({ 0... })
+
+fn ir8_region_local(tag: String) String $noinline {
+    let local_big = Ir8BigStrings {}
+    local_big.items[0] = "reg-" + tag
+    local_big.items[511] = "end-" + tag
+    return local_big.items[0] + ":" + local_big.items[511]
+}
+
+fn ir8_coro_big(arr: [String x 32]) String $noinline {
+    gc.collect()
+    return arr[0] + ":" + arr[31]
+}
+
+test "Audit IR-8.1: large fixed arrays in classes, unions, nested arrays, slices, globals, and coros" {
+    let a = Ir8BigStrings {}
+    a.items[0] = "s0-" + 1
+    a.items[511] = "s511-" + 2
+
+    let b = Ir8BigUnions {}
+    b.items[0] = "u0-" + 3
+    b.items[250] = 999
+    b.items[511] = "u511-" + 4
+
+    let c = Ir8Nested {}
+    c.grid[0][0] = "n00-" + 5
+    c.grid[31][31] = "n3131-" + 6
+
+    let seq = Array[[String x 32]]{}
+    let row: [String x 32] = .{ ""... }
+    row[0] = "row0-" + 7
+    row[31] = "row31-" + 8
+    seq.append(row)
+
+    ir8_global_strings[0] = "gs0-" + 9
+    ir8_global_strings[511] = "gs511-" + 10
+    ir8_global_unions[0] = "gu0-" + 11
+    ir8_global_unions[511] = "gu511-" + 12
+
+    let reg_res = ir8_region_local("ok")
+    let coro_res = await co ir8_coro_big(row)
+
+    gc.collect()
+    gc.collect()
+
+    assert(a.items[0] == "s0-1" && a.items[511] == "s511-2")
+    match b.items[0] {
+        String as s => assert(s == "u0-3")
+        default => assert(false)
+    }
+    match b.items[250] {
+        int as n => assert(n == 999)
+        default => assert(false)
+    }
+    match b.items[511] {
+        String as s => assert(s == "u511-4")
+        default => assert(false)
+    }
+    assert(c.grid[0][0] == "n00-5" && c.grid[31][31] == "n3131-6")
+    assert(seq[0][0] == "row0-7" && seq[0][31] == "row31-8")
+    assert(ir8_global_strings[0] == "gs0-9" && ir8_global_strings[511] == "gs511-10")
+    match ir8_global_unions[0] {
+        String as s => assert(s == "gu0-11")
+        default => assert(false)
+    }
+    match ir8_global_unions[511] {
+        String as s => assert(s == "gu511-12")
+        default => assert(false)
+    }
+    assert(reg_res == "reg-ok:end-ok")
+    assert(coro_res == "row0-7:row31-8")
+
+    ir8_global_strings[0] = ""
+    ir8_global_strings[511] = ""
+    ir8_global_unions[0] = 0
+    ir8_global_unions[511] = 0
+}

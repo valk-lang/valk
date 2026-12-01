@@ -249,6 +249,7 @@ class Type {
             kind: this.kind
             is_shared: !locked
             is_locked: locked
+            is_local: this.is_local
             is_mut: this.is_mut
             class: this.class
             enum_info: this.enum_info
@@ -256,6 +257,7 @@ class Type {
             length: this.length
             unsigned: this.unsigned
             is_inline: this.is_inline
+            custom_name: this.custom_name
         }
         if locked : this.get_cache().locked = result
         else : this.get_cache().shared = result
@@ -570,9 +572,20 @@ class Type {
 
         if t.is_pointer() || t.kind == TYPE.closure || t.is_fat_borrow() : return psz
         if t.kind == TYPE.void || t.kind == TYPE.bool : return 1
-        // A named inline aggregate is emitted as an aligned byte blob, so it
-        // keeps its natural alignment inside tuples and other aggregates.
-        if t.is_inline && isset(t.class) && !t.is_fixed_array_type() : return t.storage_alignment() !>
+        // A named inline aggregate is emitted as an aligned byte blob whose LLVM
+        // element chunk is capped at 8 bytes (see ir_type_uncached). Match that
+        // exact IR alignment so `?T` and tuples agree with LLVM's layout.
+        if t.is_inline && isset(t.class) && !t.is_fixed_array_type() {
+            if t.is_null_zero() {
+                let size = t.byte_size() !>
+                return size > psz ? psz : (size == 0 ? 1 : size)
+            }
+            let size = t.byte_size() !>
+            let alignment = t.storage_alignment() !>
+            let chunk = alignment > 8 ? 8 : alignment
+            if chunk <= 1 || size == 0 || size % chunk != 0 : return 1
+            return chunk
+        }
 
         if t.kind == TYPE.union {
             return psz < 8 ? psz : 8
@@ -628,7 +641,7 @@ class Type {
         }
         if t.is_vector_type() : return t.vector_element().storage_alignment() !>
         if t.is_inline && isset(t.class) {
-            let class = t.get_class_or_null()
+            let class = t.storage_class()
             if !isset(class) : return 1
             let largest: u32 = class.align > 1 ? class.align : 1
             each class.props as prop {
@@ -787,6 +800,12 @@ class Type {
         return this.get_non_nullable().class
     }
 
+    // Storage representation class — unwraps `mode X for Y` to Y.
+    fn storage_class() ?Class {
+        let c = this.get_direct_class_or_null()
+        return isset(c) ? c.representation_class() : null
+    }
+
     // True if this type is nullable (`?T`). Used by `T.$is_nullable`.
     fn is_nullable_type() bool {
         return this.kind == TYPE.nullable
@@ -883,7 +902,7 @@ class Type {
         return this.is_shared_plain_word() || this.is_shared_ref_word()
     }
 
-    // Integers get atomic access; floats and bools are stored as they are
+    // Numbers and booleans get atomic access through shared views
     fn is_shared_plain_word() bool {
         if this.is_nullable_type() : return false
         return this.is_integer_type() || this.is_float_type() || this.is_bool_type()
@@ -1000,7 +1019,7 @@ class Type {
         let class = t.get_class_or_null()
         if !isset(class) : return false
         let rep = class.representation_class()
-        if rep.props_pending || rep.props_parsing : this.build.gc_refs_unsettled++
+        if !this.build.extends_stage_done || rep.props_pending || rep.props_parsing : this.build.gc_refs_unsettled++
         each rep.props as prop {
             if prop.type.has_gc_refs() : return true
         }
@@ -1051,7 +1070,7 @@ class Type {
             return count
         }
         if !t.is_inline : return 0
-        let class = t.get_class_or_null()
+        let class = t.storage_class()
         if !isset(class) : return 0
         let count: uint = 0
         each class.props as prop : count += prop.type.gc_root_count() !>
@@ -1084,6 +1103,8 @@ class Type {
         if this.is_locked != other.is_locked : return false
         if this.is_mut != other.is_mut : return false
         if this.is_local != other.is_local : return false
+        if this.is_inline != other.is_inline : return false
+        if this.is_pointer() != other.is_pointer() : return false
         // An enum shares its storage class with its base integer, but it is
         // its own type: `Slice[u8]` helpers must not land on `Slice[E]`.
         if this.get_enum() != other.get_enum() : return false
@@ -1601,7 +1622,10 @@ class Type {
     fn has_raw_pointer_props() bool {
         let cache = this.get_cache()
         if cache.has_raw_pointer_props_known : return cache.cached_has_raw_pointer_props
+        let b = this.build
+        let unsettled = b.gc_refs_unsettled
         let result = this.compute_has_raw_pointer_props()
+        if b.gc_refs_unsettled != unsettled : return result
         cache.cached_has_raw_pointer_props = result
         cache.has_raw_pointer_props_known = true
         return result
@@ -1610,9 +1634,12 @@ class Type {
     fn compute_has_raw_pointer_props() bool {
         let t = this.get_non_nullable()
         if type_value_has_embedded_pointer(t, true) : return true
-        let class = t.get_direct_class_or_null()
+        let class = t.storage_class()
         if !isset(class) : return false
         if class.kind != CLASS_KIND.struct && class.kind != CLASS_KIND.class : return false
+        if !this.build.extends_stage_done || class.props_pending || class.props_parsing {
+            this.build.gc_refs_unsettled++
+        }
         each class.props as prop {
             if type_value_has_embedded_pointer(prop.type, true) : return true
         }
@@ -1637,9 +1664,13 @@ class Type {
                 if member.has_locked_refs_inner(seen) : return true
             }
         }
-        if nn.is_fixed_array_type() {
+        if nn.is_fixed_array_type() || nn.kind == TYPE.ref_of || nn.kind == TYPE.ref_slice
+            || nn.kind == TYPE.ptr_of || nn.kind == TYPE.adr_of || nn.kind == TYPE.array || nn.kind == TYPE.co {
             let sub = nn.get_sub_type()
             if isset(sub) : return sub.has_locked_refs_inner(seen)
+        }
+        if nn.kind == TYPE.closure || nn.kind == TYPE.fnptr {
+            return nn.get_return_type().has_locked_refs_inner(seen)
         }
         return false
     }
@@ -1647,7 +1678,10 @@ class Type {
     fn has_borrowed_refs() bool {
         let cache = this.get_cache()
         if cache.has_borrowed_refs_known : return cache.cached_has_borrowed_refs
+        let b = this.build
+        let unsettled = b.gc_refs_unsettled
         let result = type_value_has_embedded_pointer(this, false)
+        if b.gc_refs_unsettled != unsettled : return result
         cache.cached_has_borrowed_refs = result
         cache.has_borrowed_refs_known = true
         return result
@@ -1658,7 +1692,10 @@ class Type {
         let a = this.get_non_nullable()
         let b = other.get_non_nullable()
         if a.kind == TYPE.union {
-            return b.kind == TYPE.union && a.union_accepts_union(b)
+            if b.kind == TYPE.union && a.union_accepts_union(b) : return true
+            let uclass = a.get_class_or_null()
+            if !isset(uclass) : return false
+            return isset(class_get_to_hook(uclass, b, false))
         }
         let source_class = a.get_class_or_null()
         let target_class = b.get_class_or_null()
@@ -1952,9 +1989,12 @@ fn type_value_has_embedded_pointer_inner(type: Type, include_raw: bool, seen: Ar
         return false
     }
     if !t.is_inline : return false
-    let class = t.get_direct_class_or_null()
+    let class = t.storage_class()
     if !isset(class) : return false
     if class.is_local : return true
+    if !t.build.extends_stage_done || class.props_pending || class.props_parsing {
+        t.build.gc_refs_unsettled++
+    }
     if seen.contains(class) : return false
     seen.append(class)
     each class.props as prop {

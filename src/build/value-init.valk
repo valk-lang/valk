@@ -288,6 +288,7 @@ fn value_from_class_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error 
         let fvals = HashMap[Prop, Value]{}
         // An object built from shared or locked parts is a view of those parts: 1 shared, 2 locked
         let literal_view: u8 = 0
+        let plain_props = Array[Prop]{}
         each field_exps as fexp, field_i {
             let field_scope = expanded.field_scopes.get(field_i) ! exp.bug("Missing class-init field scope")
             let fname = fexp.str1
@@ -322,11 +323,13 @@ fn value_from_class_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error 
             let given_view: u8 = given.is_locked || fv.rett.has_locked_refs() ? 2 : (given.is_shared ? 1 : 0)
             // A struct holding references is a view of its parts the same way
             let struct_view = rett.get_non_nullable().kind == TYPE.struct && rett.get_non_nullable().is_inline && rett.has_gc_refs()
+            let from_view = false
             if given_view > 0 && (rett.is_gc_type() || struct_view) && !field_type.get_non_nullable().is_shared && !field_type.get_non_nullable().is_locked
                 && field_type.storage_view_type(given_view == 2).compat(fv.rett) {
                 if given_view > literal_view : literal_view = given_view
                 fv = vgen_cast(fv, field_type)
                 fv.exp = vexp
+                from_view = true
             }
             if fv.type != VAL.undefined {
                 let allows_local = init_class.is_local && field_type.has_borrowed_refs()
@@ -338,9 +341,21 @@ fn value_from_class_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error 
                 // A `$atomic` object is atomic data from the start: what it is given is published
                 if init_class.atomic {
                     fv = value_publish_part(fv, ctx, field_scope, field_type.shared_type()) !>
+                } else if !from_view {
+                    plain_props.append(prop)
                 }
             }
             fvals.set(prop, fv)
+        }
+
+        if literal_view > 0 && !init_class.atomic {
+            each plain_props as prop {
+                let fv = fvals.get(prop) ! continue
+                if fv.type == VAL.undefined : continue
+                let part_target = literal_view == 2 ? prop.type.locked_type() : prop.type.shared_type()
+                fv = value_publish_part(fv, ctx, scope, part_target) !>
+                fvals.set(prop, fv)
+            }
         }
 
         let unzeroed_slice = false
@@ -358,7 +373,9 @@ fn value_from_class_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error 
         let built = class_init_construct(init_class, rett, fvals, scope, ctx, exp) !>
         if unzeroed_slice : built.bool_val = true
         if literal_view == 0 : return built
-        return value_shared_view(built, rett.view_type(literal_view == 2))
+        let view = value_shared_view(built, rett.view_type(literal_view == 2))
+        if literal_view == 2 : view.bool_val = true
+        return view
     }
 
     // `Type{ v x n }`: the class's static `fill(count, value)`
@@ -582,7 +599,7 @@ fn value_from_class_init_hooks(class: Class, rett: Type, elem_exps: Array[Exp], 
             if isset(atype) && !ev.rett.is_void_type() {
                 ev = value_try_convert(ev, scope, ctx, atype) !>
             }
-            let callee = isset(local) ? value_bind_method(append_f, class_init_local_receiver(local, eexp), ctx, eexp) : vgen_func(append_f, class_init_hook_receiver(chain))
+            let callee = isset(local) ? value_bind_method(append_f, class_init_local_receiver(local, eexp), ctx, eexp) !> : vgen_func(append_f, class_init_hook_receiver(chain))
             let args = Array[Value]{ ev }
             value_fill_trailing_defaults(append_f, call_receiver_skip(callee, append_f), args, scope, ctx, eexp) !>
             value_check_call_args(append_f, callee, args, scope, ctx, eexp) !>
@@ -614,7 +631,7 @@ fn value_from_class_init_hooks(class: Class, rett: Type, elem_exps: Array[Exp], 
             let vv = value_from_exp(vexp, scope, vctx) !>
             if isset(kt) && !kv.rett.is_void_type() : kv = value_try_convert(kv, scope, ctx, kt) !>
             if isset(vt) && !vv.rett.is_void_type() : vv = value_try_convert(vv, scope, ctx, vt) !>
-            let callee = isset(local) ? value_bind_method(set_f, class_init_local_receiver(local, pexp), ctx, pexp) : vgen_func(set_f, class_init_hook_receiver(chain))
+            let callee = isset(local) ? value_bind_method(set_f, class_init_local_receiver(local, pexp), ctx, pexp) !> : vgen_func(set_f, class_init_hook_receiver(chain))
             let args = Array[Value]{ kv, vv }
             value_fill_trailing_defaults(set_f, call_receiver_skip(callee, set_f), args, scope, ctx, pexp) !>
             value_check_call_args(set_f, callee, args, scope, ctx, pexp) !>
@@ -744,6 +761,9 @@ fn value_from_array_init_body(exp: Exp, body: Exp, suggested_type: Type, scope: 
             let at = ev.exp
             if isset(at) : sub.compat_check(ev.rett, at) !>
             else : sub.compat_check(ev.rett, eexp) !>
+            if ev.is_implicit_borrow() && !sub.has_borrowed_refs() {
+                eexp.error("An implicit pointer borrow cannot be stored in persistent storage: the address would outlive the value")
+            }
             values.append(ev)
         }
         i++
@@ -1086,17 +1106,24 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
                         item_exp.error("A range case needs numbers known while compiling: 'start .. count'")
                     }
                     if count.int_val <= 0 : count_at.error("A range case needs a count of at least 1")
-                    let last_val = item.int_val + (count.int_val - 1)
+                    let span = count.int_val - 1
                     let from = value_compare_values(subject, item, VALUE_OP.gte, scope, ctx, item_exp) !>
                     pattern_cond = from
                     // A range past the type's largest value covers everything from its start
-                    if type_fits_int_literal(subject.rett.get_non_nullable(), last_val, false) {
-                        let last = vgen_int(last_val, subject.rett)
-                        last.exp = count_at
-                        last = value_try_convert(last, scope, ctx, subject.rett) !>
-                        subject.rett.compat_check(last.rett, count_at) !>
-                        let to = value_compare_values(subject, last, VALUE_OP.lte, scope, ctx, item_exp) !>
-                        pattern_cond = vgen_op(from, to, VALUE_OP.and, bool_t)
+                    let signed = subject.rett.get_non_nullable().is_signed_type()
+                    let no_overflow = signed
+                        ? (span <= int.$max - item.int_val)
+                        : (span.@cast(uint) <= uint.$max - item.int_val.@cast(uint))
+                    if no_overflow {
+                        let last_val = item.int_val + span
+                        if type_fits_int_literal(subject.rett.get_non_nullable(), last_val, !signed) {
+                            let last = vgen_int(last_val, subject.rett)
+                            last.exp = count_at
+                            last = value_try_convert(last, scope, ctx, subject.rett) !>
+                            subject.rett.compat_check(last.rett, count_at) !>
+                            let to = value_compare_values(subject, last, VALUE_OP.lte, scope, ctx, item_exp) !>
+                            pattern_cond = vgen_op(from, to, VALUE_OP.and, bool_t)
+                        }
                     }
                 } else {
                     if subject.rett.is_bool_type() && item.type == VAL.bool {
@@ -1170,7 +1197,6 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
         }
 
         p.expect("=>", true, true) !>
-        if covered_null_case && isset(narrow_decl) : case_scope.mark_not_null(narrow_decl)
         let case_prefix = Array[Value]{}
         if isset(bound_name) && bound_name != "_" {
             let member = bound_type ?! exp.bug("Union match binding is missing its type")
@@ -1188,9 +1214,13 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
         }
         let guard_at = guard_exp
         if isset(guard_at) {
-            let guard = value_from_exp(guard_at, case_scope, ctx.with_suggested_type(bool_t)) !>
-            guard = value_try_convert(guard, case_scope, ctx, bool_t) !>
+            let guard_scope = case_scope.sub_scope()
+            let guard = value_from_exp(guard_at, guard_scope, ctx.with_suggested_type(bool_t)) !>
+            guard = value_try_convert(guard, guard_scope, ctx, bool_t) !>
             bool_t.compat_check(guard.rett, guard_at) !>
+            // Guard runs before the arm (and before any later arms if false), so always drop facts it invalidates
+            case_scope.absorb_removed(guard_scope)
+            scope.absorb_removed(guard_scope)
             // Names are bound before the guard reads them
             if bind_assigns.length > 0 : guard = vgen_scoped_value(bind_assigns, guard, guard_at)
             let base = cond ?! exp.bug("Guarded match case is missing its condition")
@@ -1313,13 +1343,21 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
     }
     if all_cases_return : scope.did_return = true
 
-    return Value {
+    let result = Value {
         type: VAL.match
         value1: on
         values: cases
         rett: result_type ?? type_void(ctx.build)
         exp: exp
     }
+    each cases as c {
+        let arm_val = c.value2
+        if isset(arm_val) && arm_val.is_implicit_borrow() {
+            result.mark_implicit_borrow()
+            break
+        }
+    }
+    return result
 }
 
 // Class/struct usable for bare `{ fields }` from the suggested type.

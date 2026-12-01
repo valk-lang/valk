@@ -45,6 +45,17 @@ class CLeaves {
     float_size: uint (0)
     mixed_floats: bool (false)
     unaligned: bool (false)
+    sse_vec16: bool (false)
+}
+
+fn func_has_c_struct_abi(func: Func) bool !Error {
+    if !func.is_extern && (!func.is_export || func.can_error) : return false
+    if !func.parsed_types : parse_func_types(func) !>
+    if ir_c_is_struct(func.get_rett()) : return true
+    each func.args as arg {
+        if ir_c_is_struct(arg.type) : return true
+    }
+    return false
 }
 
 // Externs and exports follow the C convention; null when it changes nothing
@@ -71,8 +82,11 @@ fn ir_c_abi_compute(func: Func) CAbi !Error {
     let sse_regs : uint = 8
 
     let result = ir_c_pass(func.get_rett(), true, target) !>
+    if result.kind == C_PASS.direct {
+        result.ext = ir_c_ext(func.get_rett(), target) !>
+    }
     let abi = CAbi { result: result }
-    if result.kind != C_PASS.direct : abi.plain = false
+    if result.kind != C_PASS.direct || result.ext.bytes > 0 : abi.plain = false
     if result.kind == C_PASS.sret : int_regs--
 
     each func.args as arg {
@@ -81,9 +95,9 @@ fn ir_c_abi_compute(func: Func) CAbi !Error {
             pass.ext = ir_c_ext(arg.type, target) !>
             if sysv {
                 let t = arg.type.get_non_nullable()
-                if t.kind == TYPE.float {
+                if t.kind == TYPE.float || t.is_vector_type() {
                     if sse_regs > 0 : sse_regs--
-                } else if int_regs > 0 {
+                } else if (t.byte_size() !>) > 0 && int_regs > 0 {
                     int_regs--
                 }
             }
@@ -120,7 +134,7 @@ fn ir_c_ext(type: Type, target: Target) String !Error {
 
 fn ir_c_is_struct(type: Type) bool {
     let t = type.get_non_nullable()
-    let class = t.class
+    let class = t.storage_class()
     return t.is_inline && isset(class) && class.kind == CLASS_KIND.struct && !t.is_fixed_array_type()
 }
 
@@ -150,12 +164,18 @@ fn ir_c_pass(type: Type, result: bool, target: Target) CPass !Error {
             return pass
         }
         pass.kind = C_PASS.split
+        if size == 16 && leaves.sse_vec16 {
+            pass.pieces.append("<2 x i64>")
+            return pass
+        }
         let words = (size + 7) / 8
         let w : uint = 0
         while w < words {
             let kind = w == 0 ? leaves.word0 : leaves.word1
             let used = w == 0 ? leaves.used0 : leaves.used1
             let last = w == words - 1
+            // Trailing all-padding eightbyte (NO_CLASS) takes no register
+            if w > 0 && kind == 0 : break
             if kind == 0 || (kind & C_WORD_INT) != 0 {
                 // A partial last word is passed as an integer of its own size
                 let bytes = last ? size - w * 8 : 8
@@ -172,8 +192,9 @@ fn ir_c_pass(type: Type, result: bool, target: Target) CPass !Error {
         return pass
     }
 
-    // AArch64: up to 4 floats of one size go in vector registers
-    if leaves.count > 0 && leaves.floats == leaves.count && !leaves.mixed_floats && leaves.count <= 4 {
+    // AArch64: up to 4 contiguous floats of one size go in vector registers (HFA)
+    if leaves.count > 0 && leaves.floats == leaves.count && !leaves.mixed_floats
+        && !leaves.unaligned && leaves.count <= 4 && size == leaves.count * leaves.float_size {
         let float = leaves.float_size == 4 ? "float" : "double"
         pass.kind = C_PASS.split
         let piece = ByteBuffer.new(40)
@@ -218,7 +239,7 @@ fn ir_c_leaves(type: Type, offset: uint, out: CLeaves) !Error {
         }
         return
     }
-    let class = t.class
+    let class = t.storage_class()
     if ir_c_is_struct(t) && isset(class) {
         each class.props as prop {
             if prop.is_slice_data : continue
@@ -237,15 +258,20 @@ fn ir_c_leaves(type: Type, offset: uint, out: CLeaves) !Error {
         out.floats++
         if out.float_size == 0 : out.float_size = size
         else if out.float_size != size : out.mixed_floats = true
+    } else if t.is_vector_type() {
+        kind = C_WORD_F64
+        out.mixed_floats = true
+        if size == 16 && offset == 0 : out.sse_vec16 = true
     }
     let end = offset + size
     if offset < 8 {
         out.word0 = out.word0 | kind.to(u8)
         let used = end < 8 ? end : 8
         if used > out.used0 : out.used0 = used
-    } else if offset < 16 {
+    }
+    if end > 8 && offset < 16 {
         out.word1 = out.word1 | kind.to(u8)
-        let used = end - 8
+        let used = end > 16 ? 8 : end - 8
         if used > out.used1 : out.used1 = used
     }
 }
@@ -254,7 +280,11 @@ fn ir_c_leaves(type: Type, offset: uint, out: CLeaves) !Error {
 fn ir_c_result_type(func: Func, abi: CAbi) String !Error {
     let result = abi.result
     if result.kind == C_PASS.sret : return "void"
-    if result.kind == C_PASS.direct : return ir_type(func.get_rett()) !>
+    if result.kind == C_PASS.direct {
+        let irt = ir_type(func.get_rett()) !>
+        if result.ext.bytes > 0 : return result.ext + " " + irt
+        return irt
+    }
     return ir_c_pieces_type(result)
 }
 
@@ -342,10 +372,12 @@ fn ir_write_c_signature(out: ByteBuffer, func: Func, abi: CAbi) !Error {
 fn ir_c_temp(ir: IRFunc, pass: CPass) String {
     let words = (pass.size + 7) / 8
     if words == 0 : words = 1
+    let align = pass.align > 16 ? pass.align : 16
     let type = ByteBuffer.new(32)
     type.append_text("[")
     type.write_uint_ascii(words)
-    type.append_text(" x i64], align 16")
+    type.append_text(" x i64], align ")
+    type.write_uint_ascii(align)
     return ir_emit_alloca(ir, type.to_string())
 }
 

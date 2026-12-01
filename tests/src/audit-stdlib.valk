@@ -1,0 +1,663 @@
+use valk.gc
+use valk.mem
+use valk.thread
+use valk.core
+
+// Helpers for STD-2..STD-6 regression tests
+
+class StdGcTag {
+    label: String
+    num: int
+}
+
+class StdEqKey {
+    id: int
+    + fn hash() uint {
+        return this.id.to(uint) * 2654435761
+    }
+    + fn equals(other: StdEqKey) bool $eq {
+        return this.id == other.id
+    }
+}
+
+// Key whose hash() clears the owning HashMap mid-operation (STD-5.6)
+class StdClearKey {
+    id: int
+    clear_target: ?HashMap[StdClearKey, int] (null)
+
+    + fn hash() uint {
+        let target = this.clear_target
+        if isset(target) {
+            this.clear_target = null
+            target.clear()
+        }
+        return this.id.to(uint) * 11400714819323198485
+    }
+    + fn equals(other: StdClearKey) bool $eq {
+        return this.id == other.id
+    }
+}
+
+// Custom clone() that allocates and runs gc.collect() mid-clone (STD-4)
+class StdCloneNode {
+    name: String
+    next: ?StdCloneNode (null)
+    trigger_gc: bool (false)
+
+    + fn clone() StdCloneNode {
+        if this.trigger_gc {
+            let i = 0
+            while i < 64 {
+                let _ = StdGcTag { label: "garbage_" + i, num: i }
+                i++
+            }
+            gc.collect()
+        }
+        return StdCloneNode {
+            name: clone this.name
+            next: clone this.next
+            trigger_gc: false
+        }
+    }
+}
+
+class StdCycleNode {
+    id: int
+    peer: ?StdCycleNode (null)
+}
+
+// Element whose clone() shrinks the source Array mid-clone (STD-5.8)
+class StdShrinkElem {
+    id: int
+    source: ?Array[StdShrinkElem] (null)
+
+    + fn clone() StdShrinkElem {
+        let src = this.source
+        if isset(src) {
+            this.source = null
+            src.clear()
+        }
+        return StdShrinkElem { id: this.id }
+    }
+}
+
+// File-private class used inside Array[StdFilePriv] and generic helpers (Fable bonus)
+- class StdFilePriv {
+    v: int
+}
+
+- fn std_file_priv_id[T](x: T) T {
+    return x
+}
+
+- fn std_file_priv_sum(items: Array[StdFilePriv]) int {
+    let total = 0
+    each items as item : total += item.v
+    return total
+}
+
+test "Audit STD-2: Array.prepend_many with GC refs and self-aliasing" {
+    let a = Array[StdGcTag]{}
+    let i = 0
+    while i < 12 {
+        a.append(StdGcTag { label: "a" + i, num: i })
+        i++
+    }
+    let b = Array[StdGcTag]{}
+    i = 0
+    while i < 5 {
+        b.append(StdGcTag { label: "b" + i, num: 100 + i })
+        i++
+    }
+
+    // Prepend smaller array into larger array (vacated front slots held old GC refs)
+    a.prepend_many(b)
+    gc.collect()
+    assert(a.length == 17)
+    assert(a[0].label == "b0" && a[0].num == 100)
+    assert(a[4].label == "b4" && a[4].num == 104)
+    assert(a[5].label == "a0" && a[5].num == 0)
+    assert(a[16].label == "a11" && a[16].num == 11)
+
+    // Self-aliasing: arr.prepend_many(arr)
+    let self_arr = Array[StdGcTag]{}
+    self_arr.append(StdGcTag { label: "x0", num: 10 })
+    self_arr.append(StdGcTag { label: "x1", num: 20 })
+    self_arr.append(StdGcTag { label: "x2", num: 30 })
+    self_arr.prepend_many(self_arr)
+    gc.collect()
+    assert(self_arr.length == 6)
+    assert(self_arr[0].label == "x0" && self_arr[1].label == "x1" && self_arr[2].label == "x2")
+    assert(self_arr[3].label == "x0" && self_arr[4].label == "x1" && self_arr[5].label == "x2")
+}
+
+test "Audit STD-3: HashMap and HashSet filter_entries inside each clears buckets cleanly" {
+    // Integer keys (>16 entries so bucket table exists)
+    let m = HashMap[int, String]{}
+    let i = 0
+    while i < 40 {
+        m.set(i, "v" + i)
+        i++
+    }
+    let checked = false
+    each m as v, k {
+        if !checked {
+            checked = true
+            m.remove_where(fn(val: String, key: int) bool { return key % 2 == 0 })
+            assert(!m.has(0))
+            assert(!m.has(2))
+            assert(m.has(1))
+            assert((m.get(0) !? "gone") == "gone")
+            assert((m.get(39) !? "gone") == "v39")
+            assert(m.keys().length == 20)
+            assert(m.values().length == 20)
+            assert(m.has_value("v39"))
+            assert(!m.has_value("v0"))
+        }
+    }
+    assert(m.length == 20)
+    assert(!m.has(0))
+    assert(m.has(1))
+
+    // Class keys with custom $eq (would dereference null slot if bucket table stayed stale)
+    let cm = HashMap[StdEqKey, String]{}
+    i = 0
+    while i < 32 {
+        cm.set(StdEqKey { id: i }, "c" + i)
+        i++
+    }
+    let cm_checked = false
+    each cm as v, k {
+        if !cm_checked {
+            cm_checked = true
+            cm.retain(fn(val: String, key: StdEqKey) bool { return key.id >= 20 })
+            assert(!cm.has(StdEqKey { id: 0 }))
+            assert(!cm.has(StdEqKey { id: 19 }))
+            assert(cm.has(StdEqKey { id: 20 }))
+            assert((cm.get(StdEqKey { id: 0 }) !? "miss") == "miss")
+            assert((cm.get(StdEqKey { id: 31 }) !? "miss") == "c31")
+            assert(cm.keys().length == 12)
+        }
+    }
+    assert(cm.length == 12)
+    assert(cm.has(StdEqKey { id: 25 }))
+    assert(!cm.has(StdEqKey { id: 5 }))
+
+    // HashSet remove_where inside each
+    let s = HashSet[int]{}
+    i = 0
+    while i < 32 {
+        s.add(i)
+        i++
+    }
+    let s_checked = false
+    each s as v {
+        if !s_checked {
+            s_checked = true
+            s.remove_where(fn(item: int) bool { return item < 16 })
+            assert(!s.has(0))
+            assert(!s.has(15))
+            assert(s.has(16))
+        }
+    }
+    assert(s.length == 16)
+    assert(!s.has(0))
+    assert(s.has(31))
+}
+
+test "Audit STD-4: clone tracks GC-traced pairs across GC and releases large tables" {
+    // Nested clone triggering GC mid-clone
+    let leaf = StdCloneNode { name: "leaf" }
+    let root = StdCloneNode { name: "root", next: leaf, trigger_gc: true }
+    let copy = clone root
+    gc.collect()
+    assert(copy.name == "root")
+    let cn = copy.next
+    assert(isset(cn) && cn.name == "leaf")
+
+    // Cyclic graph with >300 distinct nodes (exercises HashMap path + release on outer exit)
+    let first = StdCycleNode { id: 0 }
+    let prev = first
+    let i = 1
+    while i < 320 {
+        let cur = StdCycleNode { id: i }
+        prev.peer = cur
+        prev = cur
+        i++
+    }
+    prev.peer = first
+    let cloned = clone first
+    gc.collect()
+    let walk: ?StdCycleNode = cloned
+    let count = 0
+    while count < 320 {
+        let node = walk ?! break
+        assert(node.id == count)
+        walk = node.peer
+        count++
+    }
+    assert(count == 320)
+    assert(isset(walk) && walk == cloned)
+}
+
+test "Audit STD-5.1: BTreeMap, BTreeSet, and Heap total order on nullable and NaN" {
+    // BTreeMap[?int, String]
+    let bm = BTreeMap[?int, String]{}
+    bm.set(2, "two")
+    bm.set(null, "nil")
+    bm.set(1, "one")
+    bm.set(null, "nil2")
+    assert(bm.length == 3)
+    assert(bm.has(null))
+    assert((bm.get(null) !? "") == "nil2")
+    assert((bm.get(1) !? "") == "one")
+    assert((bm.get(2) !? "") == "two")
+    let bm_keys = bm.keys()
+    assert(!isset(bm_keys[0]))
+    assert(isset(bm_keys[1]) && bm_keys[1] == 1)
+    assert(isset(bm_keys[2]) && bm_keys[2] == 2)
+    bm.remove(null)
+    assert(!bm.has(null) && bm.length == 2)
+
+    // BTreeMap[f64, String] with NaN (NaN sorts last, equals NaN)
+    let nan = 0.0 / 0.0
+    let fm = BTreeMap[f64, String]{}
+    fm.set(2.5, "b")
+    fm.set(nan, "nan1")
+    fm.set(-1.0, "a")
+    fm.set(nan, "nan2")
+    assert(fm.length == 3)
+    assert(fm.has(nan))
+    assert((fm.get(nan) !? "") == "nan2")
+    let fvals = fm.values()
+    assert(fvals == .{ "a", "b", "nan2" })
+    fm.remove(nan)
+    assert(!fm.has(nan) && fm.length == 2)
+
+    // BTreeSet[?int]
+    let bs = BTreeSet[?int]{}
+    bs.add(3)
+    bs.add(null)
+    bs.add(1)
+    bs.add(null)
+    assert(bs.length == 3)
+    assert(bs.has(null))
+    let bsa = bs.items()
+    assert(!isset(bsa[0]))
+    assert(isset(bsa[1]) && bsa[1] == 1)
+    assert(isset(bsa[2]) && bsa[2] == 3)
+
+    // Heap[?int]: null comes out first
+    let nh = Heap[?int]{}
+    nh.push(5)
+    nh.push(null)
+    nh.push(1)
+    nh.push(null)
+    nh.push(3)
+    let d1 = nh.drain()
+    assert(d1.length == 5)
+    assert(!isset(d1[0]) && !isset(d1[1]))
+    assert(isset(d1[2]) && d1[2] == 1)
+    assert(isset(d1[3]) && d1[3] == 3)
+    assert(isset(d1[4]) && d1[4] == 5)
+
+    // Heap[f64]: NaN comes out last
+    let fh = Heap[f64]{}
+    fh.push(nan)
+    fh.push(3.0)
+    fh.push(1.0)
+    fh.push(nan)
+    fh.push(2.0)
+    let d2 = fh.drain()
+    assert(d2.length == 5)
+    assert(d2[0] == 1.0 && d2[1] == 2.0 && d2[2] == 3.0)
+    assert(d2[3].is_nan() && d2[4].is_nan())
+
+    // Heap[?f64]: null first, numbers middle, NaN last
+    let nfh = Heap[?f64]{}
+    nfh.push(nan)
+    nfh.push(2.0)
+    nfh.push(null)
+    nfh.push(1.0)
+    let d3 = nfh.drain()
+    assert(!isset(d3[0]))
+    assert(isset(d3[1]) && d3[1] == 1.0)
+    assert(isset(d3[2]) && d3[2] == 2.0)
+    let d3_last = d3[3]
+    assert(isset(d3_last) && d3_last.is_nan())
+}
+
+test "Audit STD-5.2: round_up and round_down with signed min and modulo -1" {
+    assert(i8.$min.round_up(-1) == i8.$min)
+    assert(i8.$min.round_down(-1) == i8.$min)
+    assert(i16.$min.round_up(-1) == i16.$min)
+    assert(i16.$min.round_down(-1) == i16.$min)
+    assert(i32.$min.round_up(-1) == i32.$min)
+    assert(i32.$min.round_down(-1) == i32.$min)
+    assert(int.$min.round_up(-1) == int.$min)
+    assert(int.$min.round_down(-1) == int.$min)
+}
+
+test "Audit STD-5.3: ByteReader endian reads reject bytes > size_of(uint)" {
+    let data = "0123456789abcdef"
+    let r = ByteReader.new(data)
+    assert(r.read_little_endian(9) == 0)
+    assert(r.pos == 0)
+    assert(r.read_little_endian(16) == 0)
+    assert(r.pos == 0)
+    assert(r.read_big_endian(9) == 0)
+    assert(r.pos == 0)
+    assert(r.read_big_endian(16) == 0)
+    assert(r.pos == 0)
+    assert(r.read_little_endian(2) == 0x3130)
+    assert(r.pos == 2)
+}
+
+test "Audit STD-5.4: ByteBuffer.into_string resets data and overlapping write/read are safe" {
+    let b = ByteBuffer.new(64)
+    b.write("hello world")
+    let s = b.into_string()
+    assert(s == "hello world")
+    assert(b.length == 0 && b.size == 0)
+    assert(b.data != s.data)
+
+    let b2 = ByteBuffer.new(64)
+    let old_b2_data = b2.data
+    let empty_s = b2.into_string()
+    assert(empty_s == "")
+    assert(b2.data != old_b2_data)
+    assert(b.data == b2.data)
+
+    // Overlapping write from buf.view_spare
+    let b3 = ByteBuffer.new(64)
+    b3.write("abc")
+    let spare = b3.view_spare(4)
+    spare[0] = 'D'
+    spare[1] = 'E'
+    spare[2] = 'F'
+    spare[3] = 'G'
+    b3.write(spare)
+    assert(b3.to_string() == "abcDEFG")
+
+    // Overlapping ByteReader.read into same ByteBuffer backing storage
+    let b4 = ByteBuffer.new(64)
+    b4.write("0123456789")
+    let r = ByteReader.new(b4.view(2, 6))
+    let dst = b4.view(0, 6)
+    let n = r.read(dst) !? 0
+    assert(n == 6)
+    assert(b4.to_string() == "2345676789")
+}
+
+test "Audit STD-5.5: String.data_cstring frees thread buffers on exit and shrinks oversized slots" {
+    // Exercise oversized cstring slot shrinking back to 256
+    @unsafe {
+        let big = "x".pad_right(8192, 'x')
+        let c1 = big.data_cstring
+        assert(c1.length() == 8192)
+        // Cycle through all 8 slots with small strings so the big slot shrinks
+        let i = 0
+        while i < 16 {
+            let small = "ok" + i
+            let cs = small.data_cstring
+            assert(cs.to_string() == small)
+            i++
+        }
+    }
+
+    // Spawn worker threads that use data_cstring and exit cleanly
+    let i = 0
+    while i < 4 {
+        let t = thread.start(fn()() {
+            @unsafe {
+                let s = "worker-cstring-test"
+                let c = s.data_cstring
+                assert(c.to_string() == s)
+            }
+        }) !!
+        t.await()
+        i++
+    }
+}
+
+test "Audit STD-5.6: HashMap key hash clearing map mid-insert does not panic" {
+    let m = HashMap[StdClearKey, int]{}
+    let i = 0
+    while i < 24 {
+        m.set(StdClearKey { id: i }, i)
+        i++
+    }
+    // Triggers m.clear() inside hash() before table lookup / insert
+    m.set(StdClearKey { id: 99, clear_target: m }, 99)
+    assert(m.length == 1)
+    assert((m.get(StdClearKey { id: 99 }) !? -1) == 99)
+
+    // Repeat for set_unique
+    i = 0
+    while i < 24 {
+        m.set(StdClearKey { id: i }, i)
+        i++
+    }
+    m.set_unique(StdClearKey { id: 100, clear_target: m }, 100) ! assert(false)
+    assert(m.length == 1)
+    assert((m.get(StdClearKey { id: 100 }) !? -1) == 100)
+
+    // Repeat for get_or_replace
+    i = 0
+    while i < 24 {
+        m.set(StdClearKey { id: i }, i)
+        i++
+    }
+    let _, _ = m.get_or_replace(StdClearKey { id: 101, clear_target: m }, StdClearKey { id: 0 }, 101) ! {
+        assert(m.length == 0)
+        return
+    }
+    assert(false)
+}
+
+test "Audit STD-5.7: FlatMap clears hole GC refs and skips holes before ==" {
+    let fm = FlatMap[StdEqKey, StdGcTag]{}
+    let victim = StdGcTag { label: "victim", num: 1 }
+    let weak_victim = Weak[StdGcTag].new(victim)
+    fm.set(StdEqKey { id: 1 }, victim)
+    fm.set(StdEqKey { id: 2 }, StdGcTag { label: "keep", num: 2 })
+    fm.set(StdEqKey { id: 3 }, StdGcTag { label: "keep3", num: 3 })
+    victim = StdGcTag { label: "other", num: 99 }
+
+    let checked = false
+    each fm as v, k {
+        if !checked {
+            checked = true
+            fm.remove(StdEqKey { id: 1 })
+            // Lookup, has_value, keys, values must all skip the cleared hole safely
+            assert(!fm.has(StdEqKey { id: 1 }))
+            assert(fm.has(StdEqKey { id: 2 }))
+            assert(!fm.has_value(victim))
+            assert(fm.keys().length == 2)
+            assert(fm.values().length == 2)
+            // Hole slot cleared its GC ref even before the loop ended
+            gc.collect()
+            assert(!isset(weak_victim.get()))
+        }
+    }
+    assert(fm.length == 2)
+    assert(fm.has(StdEqKey { id: 2 }) && fm.has(StdEqKey { id: 3 }))
+}
+
+test "Audit STD-5.8: Array.clone handles source shrinking mid-clone" {
+    let arr = Array[StdShrinkElem]{}
+    arr.append(StdShrinkElem { id: 1 })
+    arr.append(StdShrinkElem { id: 2, source: arr })
+    arr.append(StdShrinkElem { id: 3 })
+    arr.append(StdShrinkElem { id: 4 })
+
+    let copy = arr.clone()
+    assert(arr.length == 0)
+    assert(copy.length == 2)
+    assert(copy[0].id == 1 && copy[1].id == 2)
+}
+
+test "Audit STD-5.11: env rejects embedded NUL bytes" {
+    let nul = 0.to(u8).to_ascii_string()
+    let bad_key = "VALK_AUDIT_ENV" + nul + "TAIL"
+    let bad_val = "abc" + nul + "def"
+
+    let set_k_ok = true
+    core.setenv(bad_key, "1") ! { set_k_ok = false }
+    assert(!set_k_ok)
+
+    let set_v_ok = true
+    core.setenv("VALK_AUDIT_ENV", bad_val) ! { set_v_ok = false }
+    assert(!set_v_ok)
+
+    let unset_ok = true
+    core.unsetenv(bad_key) ! { unset_ok = false }
+    assert(!unset_ok)
+
+    core.setenv("VALK_AUDIT_ENV", "good") ! assert(false)
+    assert((core.getenv("VALK_AUDIT_ENV") !? "") == "good")
+    assert((core.getenv(bad_key) !? "missing") == "missing")
+    core.unsetenv("VALK_AUDIT_ENV") ! assert(false)
+}
+
+test "Audit STD-6: BTreeMap/BTreeSet non-mutating iteration and O(N) helpers" {
+    let bm = BTreeMap[int, int]{}
+    let i = 0
+    while i < 100 {
+        bm.set(i, i * 10)
+        i++
+    }
+    // Nested iteration over the same BTreeMap
+    let pairs = 0
+    each bm as v1, k1 {
+        if k1 < 5 {
+            each bm as v2, k2 {
+                if k2 < 5 : pairs++
+            }
+        }
+    }
+    assert(pairs == 25)
+    assert(bm.keys().length == 100 && bm.values().length == 100)
+    let bm_copy = bm.copy()
+    let bm_clone = bm.clone()
+    assert(bm_copy.length == 100 && (bm_copy.get(99) !? -1) == 990)
+    assert(bm_clone.length == 100 && (bm_clone.get(42) !? -1) == 420)
+
+    // Atomic BTreeMap iteration (would fail to compile if _next mutated cursor fields)
+    let abm: atomic BTreeMap[int, int] = bm
+    let sum = 0
+    each abm as v, k : sum += v
+    assert(sum == 49500)
+    assert(abm.keys().length == 100)
+    assert(abm.values().length == 100)
+
+    // Atomic BTreeSet iteration
+    let bs = BTreeSet[int]{ 5, 1, 3, 2, 4 }
+    let abs: atomic BTreeSet[int] = bs
+    let bsum = 0
+    each abs as v : bsum += v
+    assert(bsum == 15)
+}
+
+test "Audit STD-6: Array O(N) remove_where/extract, unique prepend_many, min/max NaN, empty items" {
+    // O(N) remove_where and extract including predicate appending/shrinking
+    let a = Array[int]{}
+    let i = 0
+    while i < 500 {
+        a.append(i)
+        i++
+    }
+    a.remove_where(fn(x: int) bool { return x % 2 == 0 })
+    assert(a.length == 250 && a[0] == 1 && a[249] == 499)
+
+    let ext_arr = Array[int]{ 1, 2, 3, 4, 5, 6 }
+    let removed = ext_arr.extract(fn(x: int) bool { return x % 2 == 0 })
+    assert(ext_arr == .{ 1, 3, 5 })
+    assert(removed == .{ 2, 4, 6 })
+
+    // Predicate appends to array while filtering
+    let dyn = Array[int]{ 1, 2, 3 }
+    dyn.remove_where(fn(x: int) bool {
+        if x == 2 : dyn.append(99)
+        return x == 2
+    })
+    assert(dyn == .{ 1, 3, 99 })
+
+    // HashSet fast path in prepend_many(unique: true)
+    let base = Array[int]{}
+    let extra = Array[int]{}
+    i = 0
+    while i < 100 {
+        base.append(i)
+        extra.append(i + 50)
+        extra.append(i + 50)
+        i++
+    }
+    base.prepend_many(extra, true)
+    assert(base.length == 150)
+    assert(base[0] == 100 && base[49] == 149 && base[50] == 0 && base[149] == 99)
+
+    // Array[f64].min() / max() with leading NaN
+    let nan = 0.0 / 0.0
+    let fs = Array[f64]{ nan, 3.0, nan, 1.5, 4.5, nan }
+    assert((fs.min() !? 0.0) == 1.5)
+    assert((fs.max() !? 0.0) == 4.5)
+    let all_nan = Array[f64]{ nan, nan }
+    assert((all_nan.min() !? 0.0).is_nan())
+    assert((all_nan.max() !? 0.0).is_nan())
+
+    // Empty Array.items() returns null pointer
+    let empty = Array[int]{}
+    assert(empty.items().@cast(uint) == 0)
+}
+
+test "Audit STD-6: String.replace, ByteReader nan/inf, format invalid UTF-8, ptr.index_of_byte, mem.resize(0)" {
+    // String.replace: 0-match fast path returns original storage, multi-match works
+    let orig = "hello world, nothing to replace here!"
+    let same = orig.replace("zzz", "YYY")
+    assert(same == orig && same.data == orig.data)
+    assert("aaa".replace("a", "bb") == "bbbbbb")
+    assert("foo bar foo baz foo".replace("foo", "X") == "X bar X baz X")
+    assert("abc".replace("b", "") == "ac")
+
+    // ByteReader.read_float / parse_float with nan / inf / infinity
+    let r = ByteReader.new("nan -inf +Infinity INF 2.5")
+    assert(r.read_float().is_nan() && r.pos == 3)
+    assert(r.read_byte() == ' ')
+    assert(r.read_float() == -1.0 / 0.0 && r.pos == 8)
+    assert(r.read_byte() == ' ')
+    assert((r.parse_float() !? 0.0) == 1.0 / 0.0 && r.pos == 18)
+    assert(r.read_byte() == ' ')
+    assert((r.parse_float() !? 0.0) == 1.0 / 0.0 && r.pos == 22)
+    assert(r.read_byte() == ' ')
+    assert((r.parse_float() !? 0.0) == 2.5)
+
+    // format.valk invalid UTF-8 lead bytes (0xc0, 0xf5, truncated lead) count 1 byte each
+    let bad = 0xc0.to(u8).to_ascii_string() + "ab" + 0xf5.to(u8).to_ascii_string() + "c"
+    assert("%{bad:.2}".bytes == 2)
+    assert("%{bad:.4}".bytes == 4)
+    assert("%{bad:>7}".bytes == 7) // 5 invalid/ascii bytes + 2 spaces
+
+    // ptr.index_of_byte (SIMD + tail + missing)
+    @unsafe {
+        let hay = "0123456789abcdef0123456789ABCDEF!tail"
+        let p: ptr = hay.data
+        assert((p.index_of_byte('!', hay.bytes) !? 999) == 32)
+        assert((p.index_of_byte('0', hay.bytes) !? 999) == 0)
+        assert((p.index_of_byte('l', hay.bytes) !? 999) == 36)
+        assert((p.index_of_byte('Z', hay.bytes) !? 999) == 999)
+        assert((p.index_of_byte('a', 0) !? 999) == 999)
+
+        // mem.resize(p, size, 0) returns null and grows back cleanly
+        let m = mem.alloc(32)
+        let z = mem.resize(m, 32, 0)
+        assert(z.@cast(uint) == 0)
+        let m2 = mem.resize(z, 0, 32)
+        assert(m2.@cast(uint) != 0)
+        mem.free(m2)
+    }
+
+    // Fable bonus: file-private class works inside Array[Priv] and generic helpers
+    let privs = Array[StdFilePriv]{ StdFilePriv { v: 10 }, std_file_priv_id(StdFilePriv { v: 32 }) }
+    assert(std_file_priv_sum(privs) == 42)
+}

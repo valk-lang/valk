@@ -1,15 +1,52 @@
 use core
 use time
 
+struct ReaderWaiter {
+    waker: Waker
+    // True for a committed `recv()` waiter; false for a `select` watcher
+    committed: bool
+}
+
 class ChannelState[T] {
     items: Deque[T] (.{})
     closed: bool (false)
     // Slots handed to senders that have not stored their value yet
     reserved: uint (0)
-    readers: Array[Waker] (.{})
+    readers: Array[ReaderWaiter] (.{})
     writers: Array[Waker] (.{})
     // Rendezvous only: per queued value, the waker of the sender waiting until it is taken
     handoff: Deque[?Waker] (.{})
+
+    fn pop_reader() ?Waker {
+        let r = this.readers.pop_first() ! return null
+        return r.waker
+    }
+
+    fn pop_committed_reader() ?Waker {
+        let i: uint = 0
+        while i < this.readers.length {
+            let r = this.readers.get(i) ! break
+            if r.committed {
+                this.readers.remove(i)
+                return r.waker
+            }
+            i++
+        }
+        return null
+    }
+
+    fn remove_reader(waker: Waker) bool {
+        let i: uint = 0
+        while i < this.readers.length {
+            let r = this.readers.get(i) ! break
+            if r.waker == waker {
+                this.readers.remove(i)
+                return true
+            }
+            i++
+        }
+        return false
+    }
 }
 
 /// A first-in first-out queue of values between coroutines, on one thread or across threads.
@@ -21,7 +58,7 @@ class ChannelState[T] {
 /// `each channel as value` receives until a receive fails, normally because the channel
 /// was closed.
 + class Channel[T] $atomic {
-    #if T.$is_gc && !T.$is_shared && !T.$is_type_of(String)
+    #if T.$has_gc_refs && !T.$nonnull.$is_shared && !T.$nonnull.$is_type_of(String)
     #error "A Channel moves its values between threads, so class objects must travel as 'atomic', like 'Channel[atomic Message]'"
     #end
     - state: core.Lock[ChannelState[T]]
@@ -67,7 +104,7 @@ class ChannelState[T] {
             if s.closed : throw .closed
             if s.items.length + s.reserved < this.capacity {
                 s.items.push_back(value)
-                reader = s.readers.pop_first() !? null
+                reader = s.pop_reader()
                 sent = true
             }
         }
@@ -84,18 +121,25 @@ class ChannelState[T] {
     /// Throws `full` when the channel is full (on a rendezvous channel: when no receiver is
     /// waiting) and `closed` when it is closed.
     + fn try_send(value: T) !SyncError @threadsafe {
-        let reserved = false
+        let reader: ?Waker = null
+        let sent = false
         lock this.state as s {
             if s.closed : throw .closed
-            // Waiting receivers not handed a value yet
-            let room = this.capacity == 0 ? s.readers.length > s.reserved : s.items.length + s.reserved < this.capacity
-            if room {
-                s.reserved++
-                reserved = true
+            if this.capacity == 0 {
+                reader = s.pop_committed_reader()
+                if isset(reader) {
+                    s.items.push_back(value)
+                    s.handoff.push_back(null)
+                    sent = true
+                }
+            } else if s.items.length + s.reserved < this.capacity {
+                s.items.push_back(value)
+                reader = s.pop_reader()
+                sent = true
             }
         }
-        if !reserved : throw .full
-        this.push_reserved(value) !>
+        if !sent : throw .full
+        if isset(reader) : reader.wake()
     }
 
     // Rendezvous: queues the value and waits until a receiver took it
@@ -110,7 +154,7 @@ class ChannelState[T] {
             } else {
                 s.items.push_back(value)
                 s.handoff.push_back(waker)
-                reader = s.readers.pop_first() !? null
+                reader = s.pop_reader()
             }
         }
         if closed {
@@ -241,7 +285,7 @@ class ChannelState[T] {
             s.items.push_back(value)
             // A value from `try_send` has no sender waiting for it
             if this.capacity == 0 : s.handoff.push_back(null)
-            reader = s.readers.pop_first() !? null
+            reader = s.pop_reader()
         }
         if isset(reader) : reader.wake()
     }
@@ -308,23 +352,30 @@ class ChannelState[T] {
     fn try_recv_locked(waker: ?Waker) T !SyncError @threadsafe {
         let writer: ?Waker = null
         let closed = false
+        let received = false
         let result: ?T = null
         lock this.state as s {
-            let item = s.items.pop_front() !? null
-            if isset(item) {
+            if s.items.length > 0 {
+                let item = s.items.pop_front() ! panic("Channel queue became empty under lock")
                 result = item
+                received = true
                 if this.capacity == 0 : writer = s.handoff.pop_front() !? null
                 else : writer = s.writers.pop_first() !? null
             } else if s.closed {
                 closed = true
             } else if isset(waker) {
-                s.readers.append(waker)
+                s.readers.append(ReaderWaiter { waker: waker, committed: true })
             }
         }
         if isset(writer) : writer.wake()
         if closed : throw .closed
+        if !received : throw .empty
+        #if T.$is_nullable
+        return result
+        #else
         let value = result ?! throw .empty
         return value
+        #end
     }
 
     /// Closes the channel and wakes every waiting sender and receiver; a second call does nothing.
@@ -336,7 +387,9 @@ class ChannelState[T] {
         lock this.state as s {
             if s.closed : return
             s.closed = true
-            readers = s.readers.clone()
+            let all_readers = Array[Waker]{}
+            each s.readers as r : all_readers.append(r.waker)
+            readers = all_readers
             let wake = s.writers.clone()
             // Rendezvous senders take their values back
             each s.handoff.to_array() as sender {
@@ -367,7 +420,7 @@ class ChannelState[T] {
     fn watch_reader(waker: Waker) bool @threadsafe {
         lock this.state as s {
             if s.items.length > 0 || s.closed : return true
-            s.readers.append(waker)
+            s.readers.append(ReaderWaiter { waker: waker, committed: false })
         }
         return false
     }
@@ -377,9 +430,8 @@ class ChannelState[T] {
     fn forget_watch(waker: Waker) @threadsafe {
         let next: ?Waker = null
         lock this.state as s {
-            let before = s.readers.length
-            s.readers.remove_value(waker)
-            if s.readers.length == before && s.items.length > 0 : next = s.readers.pop_first() !? null
+            let removed = s.remove_reader(waker)
+            if !removed && s.items.length > 0 : next = s.pop_reader()
         }
         if isset(next) : next.wake()
     }
@@ -389,7 +441,7 @@ class ChannelState[T] {
     fn pass_on(reader: bool) @threadsafe {
         let next: ?Waker = null
         lock this.state as s {
-            if reader && s.items.length > 0 : next = s.readers.pop_first() !? null
+            if reader && s.items.length > 0 : next = s.pop_reader()
             if !reader && s.items.length + s.reserved < this.capacity : next = s.writers.pop_first() !? null
         }
         if isset(next) : next.wake()
@@ -397,7 +449,7 @@ class ChannelState[T] {
 
     fn forget(waker: Waker, reader: bool) @threadsafe {
         lock this.state as s {
-            if reader : s.readers.remove_value(waker)
+            if reader : s.remove_reader(waker)
             else : s.writers.remove_value(waker)
         }
     }

@@ -27,6 +27,8 @@ class Global {
     ir_address: String ("")
     gc_root_offsets: Array[u32] (.{})
     conditional_gc_roots: Array[GlobalConditionalRoot] (.{})
+    gc_root_ranges: Array[GlobalRootRange] (.{})
+    conditional_gc_root_ranges: Array[GlobalConditionalRange] (.{})
     gc_roots_resolved: bool (false)
     is_used: bool (false)
     // Transient TLS slot for union error transport; never initialized or GC-rooted as a global
@@ -46,7 +48,7 @@ class Global {
     fn resolve_gc_root_offsets(at: Exp) !Error {
         if this.gc_roots_resolved : return
         let type = this.get_type() !>
-        if !(global_collect_gc_root_offsets(type, 0, this.gc_root_offsets, this.conditional_gc_roots) !>) {
+        if !(global_collect_gc_root_offsets(type, 0, this.gc_root_offsets, this.conditional_gc_roots, this.gc_root_ranges, this.conditional_gc_root_ranges) !>) {
             at.error("Tagged unions with managed references inside inline alternatives cannot be stored in globals")
         }
         this.gc_roots_resolved = true
@@ -61,6 +63,16 @@ class Global {
         this.resolve_gc_root_offsets(this.exp) !>
         return this.conditional_gc_roots
     }
+
+    fn get_gc_root_ranges() Array[GlobalRootRange] !Error {
+        this.resolve_gc_root_offsets(this.exp) !>
+        return this.gc_root_ranges
+    }
+
+    fn get_conditional_gc_root_ranges() Array[GlobalConditionalRange] !Error {
+        this.resolve_gc_root_offsets(this.exp) !>
+        return this.conditional_gc_root_ranges
+    }
 }
 
 class GlobalConditionalRoot {
@@ -69,36 +81,52 @@ class GlobalConditionalRoot {
     tag: uint
 }
 
+class GlobalRootRange {
+    offset: u32
+    count: u32
+    stride: u32
+}
+
+class GlobalConditionalRange {
+    offset: u32
+    tag_offset: u32
+    tag: uint
+    count: u32
+    stride: u32
+}
+
 fn global_collect_gc_root_offsets(
     type: Type,
     base_offset: u32,
     out: Array[u32],
-    conditional: Array[GlobalConditionalRoot]
+    conditional: Array[GlobalConditionalRoot],
+    ranges: Array[GlobalRootRange],
+    cond_ranges: Array[GlobalConditionalRange]
 ) bool !Error {
     if type.is_gc_type() {
-        out.append(base_offset, true)
+        out.append(base_offset)
         return true
     }
 
     if type.is_nullable_type() {
         let sub = type.get_sub_type()
         if isset(sub) && !sub.is_pointer() && sub.kind != TYPE.closure && !sub.is_fat_borrow() {
-            return global_collect_gc_root_offsets(sub, base_offset + (type.tagged_payload_offset() !>), out, conditional) !>
+            return global_collect_gc_root_offsets(sub, base_offset + (type.tagged_payload_offset() !>), out, conditional, ranges, cond_ranges) !>
         }
     }
 
     let t = type.get_non_nullable()
     if t.is_fat_borrow() {
-        out.append(base_offset, true)
+        out.append(base_offset)
         return true
     }
     // An interface value keeps its object in its first word
     if t.kind == TYPE.interface {
-        out.append(base_offset, true)
+        out.append(base_offset)
         return true
     }
     if t.kind == TYPE.closure {
-        out.append(base_offset + t.ptr_size(), true)
+        out.append(base_offset + t.ptr_size())
         return true
     }
 
@@ -121,11 +149,55 @@ fn global_collect_gc_root_offsets(
 
     if t.is_fixed_array_type() {
         let sub = t.get_sub_type()
-        if !isset(sub) : return true
+        if !isset(sub) || !sub.has_gc_refs() : return true
         let stride = sub.byte_size() !>
+        if t.length > FIXED_ARRAY_UNROLL_MAX {
+            let sub_out = Array[u32]{}
+            let sub_cond = Array[GlobalConditionalRoot]{}
+            let sub_ranges = Array[GlobalRootRange]{}
+            let sub_cond_ranges = Array[GlobalConditionalRange]{}
+            if !(global_collect_gc_root_offsets(sub, 0, sub_out, sub_cond, sub_ranges, sub_cond_ranges) !>) {
+                return false
+            }
+            if sub_ranges.length == 0 && sub_cond_ranges.length == 0 {
+                each sub_out as off {
+                    ranges.append(GlobalRootRange { offset: base_offset + off, count: t.length.to(u32), stride: stride })
+                }
+                each sub_cond as c {
+                    cond_ranges.append(GlobalConditionalRange {
+                        offset: base_offset + c.offset
+                        tag_offset: base_offset + c.tag_offset
+                        tag: c.tag
+                        count: t.length.to(u32)
+                        stride: stride
+                    })
+                }
+                return true
+            }
+            if sub_out.length == 0 && sub_cond.length == 0 {
+                let contiguous = true
+                each sub_ranges as r : if r.count * r.stride != stride : contiguous = false
+                each sub_cond_ranges as r : if r.count * r.stride != stride : contiguous = false
+                if contiguous {
+                    each sub_ranges as r {
+                        ranges.append(GlobalRootRange { offset: base_offset + r.offset, count: r.count * t.length.to(u32), stride: r.stride })
+                    }
+                    each sub_cond_ranges as r {
+                        cond_ranges.append(GlobalConditionalRange {
+                            offset: base_offset + r.offset
+                            tag_offset: base_offset + r.tag_offset
+                            tag: r.tag
+                            count: r.count * t.length.to(u32)
+                            stride: r.stride
+                        })
+                    }
+                    return true
+                }
+            }
+        }
         let i: u32 = 0
         while i < t.length {
-            if !(global_collect_gc_root_offsets(sub, base_offset + stride * i, out, conditional) !>) {
+            if !(global_collect_gc_root_offsets(sub, base_offset + stride * i, out, conditional, ranges, cond_ranges) !>) {
                 return false
             }
             i++
@@ -133,11 +205,11 @@ fn global_collect_gc_root_offsets(
         return true
     }
 
-    let inline_class = t.class
+    let inline_class = t.storage_class()
     if t.is_inline && isset(inline_class) {
         inline_class.compute_body_size() !>
         each inline_class.props as prop {
-            if !(global_collect_gc_root_offsets(prop.type, base_offset + prop.offset, out, conditional) !>) {
+            if !(global_collect_gc_root_offsets(prop.type, base_offset + prop.offset, out, conditional, ranges, cond_ranges) !>) {
                 return false
             }
         }
@@ -150,7 +222,7 @@ fn global_collect_gc_root_offsets(
         let offset: u32 = 0
         each members as member {
             offset = member.ir_align_offset(offset) !>
-            if !(global_collect_gc_root_offsets(member, base_offset + offset, out, conditional) !>) {
+            if !(global_collect_gc_root_offsets(member, base_offset + offset, out, conditional, ranges, cond_ranges) !>) {
                 return false
             }
             offset += member.byte_size() !>
@@ -243,8 +315,8 @@ fn global_zero_is_valid(type: Type, ctx: Context, at: Exp) bool !Error {
         let element = type.get_sub_type() ?! return false
         return global_zero_is_valid(element, ctx, at) !>
     }
-    let class = type.get_direct_class_or_null()
-    if !type.is_inline || !isset(class) || class.representation_class().kind != CLASS_KIND.struct : return false
+    let class = type.storage_class()
+    if !type.is_inline || !isset(class) || class.kind != CLASS_KIND.struct : return false
     each class.props as prop {
         if !(global_zero_is_valid(prop.type, ctx, at) !>) : return false
     }
