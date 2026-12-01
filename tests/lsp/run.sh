@@ -616,8 +616,10 @@ count=$((count + 1))
 echo "> diagnostics of an unchanged package survive a save elsewhere"
 stream="$(frame "$init")$(frame "$(notify_open diag.valk)")$(frame "$(notify_open_path "$workdir/loose-one.valk")")"
 later="$(frame "$(printf '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"file://%s"}}}' "$workdir/loose-one.valk")")"
-# The pause makes the save its own diagnostics pass instead of joining the opens
-out=$({ printf '%s' "$stream"; sleep 1; printf '%s' "$later"; } | $TIMEOUT "$VALK" lsp run 2>&1)
+# Flush pending diagnostics with a codeAction request instead of a sleep so the save
+# is guaranteed to run as its own diagnostics pass even on slow runners
+flush_loose=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file://%s"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"context":{"diagnostics":[]}}}' "$workdir/loose-one.valk")
+out=$(printf '%s%s%s' "$stream" "$(frame "$flush_loose")" "$later" | $TIMEOUT "$VALK" lsp run 2>&1)
 hits=$(printf '%s' "$out" | grep -o 'Unknown identifier: nope_xyz' | wc -l | tr -d ' ')
 if [ "$hits" != "2" ]; then
     echo "# Expected the cached diagnostics of diag.valk in both passes, got $hits"
@@ -1166,13 +1168,15 @@ open_sib=$(notify_open_path "$workdir/inc-pkg/src/libns/sib.valk")
 open_app=$(notify_open_path "$workdir/inc-pkg/src/app/app.valk")
 body_edit=$(printf '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://%s"},"contentChanges":[{"text":"fn compute(x: int) int {\\n    return x + bad_body_xyz\\n}\\n"}]}}' "$workdir/inc-pkg/src/libns/math.valk")
 sig_edit=$(printf '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://%s"},"contentChanges":[{"text":"fn compute(x: bool) int {\\n    return 1\\n}\\n"}]}}' "$workdir/inc-pkg/src/libns/math.valk")
-out=$({
-    printf '%s' "$(frame "$init_live")$(frame "$open_math")$(frame "$open_sib")$(frame "$open_app")"
-    sleep 0.4
-    printf '%s' "$(frame "$body_edit")"
-    sleep 0.4
-    printf '%s' "$(frame "$sig_edit")"
-} | $TIMEOUT "$VALK" lsp run 2>&1)
+# Flush pending diagnostics synchronously via codeAction between edits instead of
+# fixed sleeps so slow runners never coalesce body_edit into sig_edit
+flush_inc=$(code_action_path "$workdir/inc-pkg/src/libns/math.valk" 0 0)
+out=$(printf '%s%s%s%s%s' \
+    "$(frame "$init_live")$(frame "$open_math")$(frame "$open_sib")$(frame "$open_app")" \
+    "$(frame "$flush_inc")" \
+    "$(frame "$body_edit")" \
+    "$(frame "$flush_inc")" \
+    "$(frame "$sig_edit")" | $TIMEOUT "$VALK" lsp run 2>&1)
 case "$out" in
     *'bad_body_xyz'*'missing_sibling_ident'*'Expected '\''bool'\'', got '\''int'\'''*) ;;
     *)
