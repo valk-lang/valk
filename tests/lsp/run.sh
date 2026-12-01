@@ -1186,6 +1186,62 @@ case "$out" in
         ;;
 esac
 
+# Whole-file inlayHint & semanticTokens caching: viewport slicing + invalidation on sibling signature change
+mkdir -p "$workdir/cache-pkg/src/app"
+printf '{}\n' > "$workdir/cache-pkg/valk.json"
+printf 'fn make_val() int {\n    return 42\n}\n' > "$workdir/cache-pkg/src/app/provider.valk"
+printf 'fn use_val() {\n    let v = make_val()\n    println(v)\n}\nfn use_val2() {\n    let w = make_val()\n    println(w)\n}\n' > "$workdir/cache-pkg/src/app/consumer.valk"
+
+count=$((count + 1))
+echo "> cached inlayHint slices ranges and invalidates when sibling signature changes"
+open_prov=$(notify_open_path "$workdir/cache-pkg/src/app/provider.valk")
+open_cons=$(notify_open_path "$workdir/cache-pkg/src/app/consumer.valk")
+inlay_r1=$(printf '{"jsonrpc":"2.0","id":10,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file://%s"},"range":{"start":{"line":0,"character":0},"end":{"line":3,"character":0}}}}' "$workdir/cache-pkg/src/app/consumer.valk")
+inlay_r2=$(printf '{"jsonrpc":"2.0","id":11,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file://%s"},"range":{"start":{"line":4,"character":0},"end":{"line":7,"character":0}}}}' "$workdir/cache-pkg/src/app/consumer.valk")
+sem_cons=$(printf '{"jsonrpc":"2.0","id":12,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file://%s"}}}' "$workdir/cache-pkg/src/app/consumer.valk")
+edit_prov=$(printf '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://%s"},"contentChanges":[{"text":"fn make_val() String {\\n    return \\"hi\\"\\n}\\n"}]}}' "$workdir/cache-pkg/src/app/provider.valk")
+inlay_after=$(printf '{"jsonrpc":"2.0","id":13,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file://%s"},"range":{"start":{"line":0,"character":0},"end":{"line":7,"character":0}}}}' "$workdir/cache-pkg/src/app/consumer.valk")
+out=$(printf '%s%s%s%s%s%s' \
+    "$(frame "$init")$(frame "$open_prov")$(frame "$open_cons")" \
+    "$(frame "$inlay_r1")" \
+    "$(frame "$inlay_r2")" \
+    "$(frame "$sem_cons")" \
+    "$(frame "$edit_prov")" \
+    "$(frame "$inlay_after")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":10'*'"label":": int"'*'"id":11'*'"label":": int"'*'"id":12'*'"data":['*'"id":13'*'"label":": String"'*) ;;
+    *)
+        echo "# Cached inlayHint/semanticTokens failed range slicing or sibling signature invalidation"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+# Cursor-targeted body filtering keeps hover working inside instantiated generic functions and clone hooks
+mkdir -p "$workdir/cursor-pkg/src/app"
+printf '{}\n' > "$workdir/cursor-pkg/valk.json"
+printf 'class Item {\n    val: int\n    + fn clone() Item {\n        let copy_v = this.val\n        return Item { val: copy_v }\n    }\n}\nfn id[T](x: T) T {\n    let local_x = x\n    return local_x\n}\nfn caller() {\n    let a = id[int](7)\n    let b = clone Item { val: a }\n    println(b.val)\n}\n' > "$workdir/cursor-pkg/src/app/cursor.valk"
+
+count=$((count + 1))
+echo "> cursor-targeted body filtering preserves hover inside generic functions and clone hooks"
+open_cur=$(notify_open_path "$workdir/cursor-pkg/src/app/cursor.valk")
+hover_gen=$(printf '{"jsonrpc":"2.0","id":20,"method":"textDocument/hover","params":{"textDocument":{"uri":"file://%s"},"position":{"line":9,"character":12}}}' "$workdir/cursor-pkg/src/app/cursor.valk")
+hover_clone=$(printf '{"jsonrpc":"2.0","id":21,"method":"textDocument/hover","params":{"textDocument":{"uri":"file://%s"},"position":{"line":4,"character":28}}}' "$workdir/cursor-pkg/src/app/cursor.valk")
+hover_norm=$(printf '{"jsonrpc":"2.0","id":22,"method":"textDocument/hover","params":{"textDocument":{"uri":"file://%s"},"position":{"line":13,"character":30}}}' "$workdir/cursor-pkg/src/app/cursor.valk")
+out=$(printf '%s%s%s%s' \
+    "$(frame "$init")$(frame "$open_cur")" \
+    "$(frame "$hover_gen")" \
+    "$(frame "$hover_clone")" \
+    "$(frame "$hover_norm")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":20'*'```valk\nint\n```'*'"id":21'*'```valk\nint\n```'*'"id":22'*'```valk\nint\n```'*) ;;
+    *)
+        echo "# Cursor-targeted body filtering broke hover inside generic, clone hook, or normal function"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
 # A message with broken headers is skipped; the messages after it are still answered
 for broken in 'X-Junk-Without-Colon\r\n\r\n' 'X-No-Length: 1\r\n\r\n{"x":1}' 'Content-Length: abc\r\n\r\n{"x":1}' '{ "body without headers": 1 }\r\n\r\n'; do
     count=$((count + 1))

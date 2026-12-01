@@ -1,88 +1,406 @@
-// Minimum degree T = 16: non-root nodes hold 15..31 keys (up to 32 children).
-value BTREE_T (16)
-value BTREE_MIN_KEYS (15)
-value BTREE_MAX_KEYS (31)
+use mem
 
-class BTreeNode[K, T] {
-    keys: Array[K] (Array[K].new())
-    values: Array[T] (Array[T].new())
-    children: Array[BTreeNode[K, T]] (Array[BTreeNode[K, T]].new())
+// Inline B-tree node storage, tiered by entry size to fit GC size classes cleanly and avoid
+// large allocations for big inline structs:
+//   <= 16 B: T = 7 (6..13 keys, 14 inline slots, 15 child slots; 256 B class for (int, int))
+//   <= 64 B: T = 6 (5..11 keys, 12 inline slots, 13 child slots)
+//   >  64 B: T = 3 (2..5  keys,  6 inline slots,  7 child slots)
+class BTreeChildren[K, T] {
+    #if size_of(K) + size_of(T) <= 16
+    items: [?BTreeNode[K, T] x 15]
+    #elif size_of(K) + size_of(T) <= 64
+    items: [?BTreeNode[K, T] x 13]
+    #else
+    items: [?BTreeNode[K, T] x 7]
+    #end
+
+    static fn make() SELF {
+        @unsafe
+        let c = SELF { items: @undefined }
+        mem.clear_bytes(c.@cast(ptr), size_of(?BTreeNode[K, T]) * BTreeNode[K, T].child_cap())
+        return c
+    }
+
+    fn get_at(i: uint) ?BTreeNode[K, T] $inline {
+        return @property_get(@ptrv(this.@cast(ptr), ?BTreeNode[K, T], i))
+    }
+
+    fn set_at(i: uint, child: ?BTreeNode[K, T]) $inline {
+        @property_update(this, @ptrv(this.@cast(ptr), ?BTreeNode[K, T], i), child)
+    }
+}
+
+struct BTreeNodeBody[K, T] {
+    // Null on leaf nodes so leaves allocate a single GC object (8 B pointer, not 24 B slice)
+    children: ?BTreeChildren[K, T] (null)
     size: uint (0)
+    len: u16 (0)
+    #if size_of(K) + size_of(T) <= 16
+    keys: [K x 14]
+    values: [T x 14]
+    #elif size_of(K) + size_of(T) <= 64
+    keys: [K x 12]
+    values: [T x 12]
+    #else
+    keys: [K x 6]
+    values: [T x 6]
+    #end
+}
+
+// Single-field wrapper keeps `body` at offset 0 (avoiding class field reordering) so inline
+// key/value pointers can be addressed directly on plain, atomic, and locked nodes.
+class BTreeNode[K, T] {
+    body: BTreeNodeBody[K, T]
+
+    static fn degree() uint $inline {
+        #if size_of(K) + size_of(T) <= 16
+        return 7
+        #elif size_of(K) + size_of(T) <= 64
+        return 6
+        #else
+        return 3
+        #end
+    }
+
+    static fn min_keys() uint $inline {
+        return SELF.degree() - 1
+    }
+
+    static fn max_keys() uint $inline {
+        return SELF.degree() * 2 - 1
+    }
+
+    static fn key_cap() uint $inline {
+        return SELF.degree() * 2
+    }
+
+    static fn child_cap() uint $inline {
+        return SELF.degree() * 2 + 1
+    }
+
+    static fn keys_offset() uint $inline {
+        let probe: BTreeNodeBody[K, T] = @undefined
+        return @ref(probe.keys).@cast(uint) - @ref(probe).@cast(uint)
+    }
+
+    static fn values_offset() uint $inline {
+        let probe: BTreeNodeBody[K, T] = @undefined
+        return @ref(probe.values).@cast(uint) - @ref(probe).@cast(uint)
+    }
+
+    fn keys_ptr() ptr $inline {
+        return this.@cast(ptr).@offset(SELF.keys_offset())
+    }
+
+    fn values_ptr() ptr $inline {
+        return this.@cast(ptr).@offset(SELF.values_offset())
+    }
+
+    static fn make() SELF {
+        @unsafe
+        let n = SELF { body: @undefined }
+        #if K.$has_gc_refs && T.$has_gc_refs
+        mem.clear_bytes(n.@cast(ptr), size_of(BTreeNodeBody[K, T]))
+        #else
+        mem.clear_bytes(n.@cast(ptr), SELF.keys_offset())
+        #if K.$has_gc_refs
+        mem.clear_bytes(n.keys_ptr(), size_of(K) * SELF.key_cap())
+        #end
+        #if T.$has_gc_refs
+        mem.clear_bytes(n.values_ptr(), size_of(T) * SELF.key_cap())
+        #end
+        #end
+        return n
+    }
+
+    fn length() uint $inline {
+        return this.body.len.to(uint)
+    }
 
     fn is_leaf() bool $inline {
-        return this.children.length == 0
+        return !isset(this.body.children)
+    }
+
+    fn alloc_children() {
+        this.body.children = BTreeChildren[K, T].make()
+    }
+
+    fn key_at(i: uint) K $inline {
+        return @property_get(@ptrv(this.keys_ptr(), K, i))
+    }
+
+    fn val_at(i: uint) T $inline {
+        return @property_get(@ptrv(this.values_ptr(), T, i))
+    }
+
+    fn set_key(i: uint, k: K) $inline {
+        @property_update(this, @ptrv(this.keys_ptr(), K, i), k)
+    }
+
+    fn set_val(i: uint, v: T) $inline {
+        @property_update(this, @ptrv(this.values_ptr(), T, i), v)
+    }
+
+    fn init_entry(i: uint, k: K, v: T) $inline {
+        @property_init(this, @ptrv(this.keys_ptr(), K, i), k)
+        @property_init(this, @ptrv(this.values_ptr(), T, i), v)
+    }
+
+    fn clear_entry(i: uint) $inline {
+        #if K.$has_gc_refs
+        @unsafe
+        let kslot = this.keys_ptr().@offset(i * size_of(K))
+        @property_clear(this, @ptrv(kslot, K))
+        mem.clear_bytes(kslot, size_of(K))
+        #end
+        #if T.$has_gc_refs
+        @unsafe
+        let vslot = this.values_ptr().@offset(i * size_of(T))
+        @property_clear(this, @ptrv(vslot, T))
+        mem.clear_bytes(vslot, size_of(T))
+        #end
+    }
+
+    fn append_entry(k: K, v: T) $inline {
+        let n = this.body.len.to(uint)
+        this.init_entry(n, k, v)
+        this.body.len = (n + 1).to(u16)
+    }
+
+    fn insert_entry_at(idx: uint, k: K, v: T) {
+        @unsafe
+        let n = this.body.len.to(uint)
+        let tail = n - idx
+        if tail > 0 {
+            let kp = this.keys_ptr()
+            mem.move_bytes(kp.@offset(idx * size_of(K)), kp.@offset((idx + 1) * size_of(K)), tail * size_of(K))
+            #if K.$has_gc_refs
+            mem.clear_bytes(kp.@offset(idx * size_of(K)), size_of(K))
+            #end
+            let vp = this.values_ptr()
+            mem.move_bytes(vp.@offset(idx * size_of(T)), vp.@offset((idx + 1) * size_of(T)), tail * size_of(T))
+            #if T.$has_gc_refs
+            mem.clear_bytes(vp.@offset(idx * size_of(T)), size_of(T))
+            #end
+        }
+        this.init_entry(idx, k, v)
+        this.body.len = (n + 1).to(u16)
+    }
+
+    fn remove_entry_at(idx: uint) (K, T) {
+        @unsafe
+        let k = this.key_at(idx)
+        let v = this.val_at(idx)
+        this.clear_entry(idx)
+        let n = this.body.len.to(uint)
+        let tail = n - idx - 1
+        if tail > 0 {
+            let kp = this.keys_ptr()
+            mem.move_bytes(kp.@offset((idx + 1) * size_of(K)), kp.@offset(idx * size_of(K)), tail * size_of(K))
+            #if K.$has_gc_refs
+            mem.clear_bytes(kp.@offset((n - 1) * size_of(K)), size_of(K))
+            #end
+            let vp = this.values_ptr()
+            mem.move_bytes(vp.@offset((idx + 1) * size_of(T)), vp.@offset(idx * size_of(T)), tail * size_of(T))
+            #if T.$has_gc_refs
+            mem.clear_bytes(vp.@offset((n - 1) * size_of(T)), size_of(T))
+            #end
+        }
+        this.body.len = (n - 1).to(u16)
+        return (k, v)
+    }
+
+    fn child_at(i: uint) BTreeNode[K, T] $inline {
+        let ch = this.body.children ?! panic("btree child missing")
+        return ch.get_at(i) ?! panic("btree child missing")
+    }
+
+    fn set_child(i: uint, child: ?BTreeNode[K, T]) $inline {
+        let ch = this.body.children ?! panic("btree children missing")
+        ch.set_at(i, child)
+    }
+
+    fn insert_child_at(idx: uint, child: BTreeNode[K, T], cur_count: uint) {
+        let ch = this.body.children ?! panic("btree children missing")
+        let j = cur_count
+        while j > idx {
+            ch.set_at(j, ch.get_at(j - 1))
+            j--
+        }
+        ch.set_at(idx, child)
+    }
+
+    fn remove_child_at(idx: uint, cur_count: uint) BTreeNode[K, T] {
+        let ch = this.body.children ?! panic("btree children missing")
+        let removed = ch.get_at(idx) ?! panic("btree child missing")
+        let last = cur_count - 1
+        let j = idx
+        while j < last {
+            ch.set_at(j, ch.get_at(j + 1))
+            j++
+        }
+        ch.set_at(last, null)
+        return removed
     }
 
     fn recount() {
-        let total = this.keys.length
-        each this.children into child {
-            total += child.size
+        let n = this.body.len.to(uint)
+        let total = n
+        let ch = this.body.children
+        if isset(ch) {
+            let i: uint = 0
+            while i <= n {
+                let c = ch.get_at(i) ?! break
+                total += c.body.size
+                i++
+            }
         }
-        this.size = total
+        this.body.size = total
+    }
+
+    static fn less_key(before: ?atomic fn(K, K)(bool), a: K, b: K) bool $inline {
+        #if K.$can_order
+        if !isset(before) {
+            #if K.$is_raw_pointer
+            @unsafe
+            #end
+            if !isset(a) : return isset(b)
+            if !isset(b) : return false
+            #if K.$is_float
+            // NaN goes after every number, matching Array.sort
+            if b != b : return a == a
+            if a != a : return false
+            #end
+            return a < b
+        }
+        return before(a, b)
+        #else
+        let cmp = before ?! panic("btree comparator missing")
+        return cmp(a, b)
+        #end
+    }
+
+    // First index `i` in `this` with `!(this.key_at(i) < key)`
+    fn lower_bound(before: ?atomic fn(K, K)(bool), key: K) uint $inline {
+        let lo: uint = 0
+        let hi = this.length()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if SELF.less_key(before, this.key_at(mid), key) : lo = mid + 1
+            else : hi = mid
+        }
+        return lo
+    }
+
+    fn collect_range(before: ?atomic fn(K, K)(bool), from: K, to: K, out: BTreeRange[K, T]) {
+        let start = this.lower_bound(before, from)
+        let n = this.length()
+        let leaf = this.is_leaf()
+        let i = start
+        while i < n {
+            if !leaf : this.child_at(i).collect_range(before, from, to, out)
+            let k = this.key_at(i)
+            if SELF.less_key(before, to, k) : return
+            out._keys.append(k)
+            out._values.append(this.val_at(i))
+            i++
+        }
+        if !leaf : this.child_at(i).collect_range(before, from, to, out)
     }
 
     fn collect_keys(out: Array[K]) {
-        let n = this.keys.length
+        let n = this.body.len.to(uint)
         let leaf = this.is_leaf()
         let i: uint = 0
         while i < n {
-            if !leaf {
-                let child = this.children.get(i) ! break
-                child.collect_keys(out)
-            }
-            let k = this.keys.get(i) ! break
-            out.append(k)
+            if !leaf : this.child_at(i).collect_keys(out)
+            out.append(this.key_at(i))
             i++
         }
-        if !leaf {
-            let last = this.children.get(n) ! return
-            last.collect_keys(out)
-        }
+        if !leaf : this.child_at(n).collect_keys(out)
     }
 
     fn collect_values(out: Array[T]) {
-        let n = this.values.length
+        let n = this.body.len.to(uint)
         let leaf = this.is_leaf()
         let i: uint = 0
         while i < n {
-            if !leaf {
-                let child = this.children.get(i) ! break
-                child.collect_values(out)
-            }
-            let v = this.values.get(i) ! break
-            out.append(v)
+            if !leaf : this.child_at(i).collect_values(out)
+            out.append(this.val_at(i))
             i++
         }
-        if !leaf {
-            let last = this.children.get(n) ! return
-            last.collect_values(out)
+        if !leaf : this.child_at(n).collect_values(out)
+    }
+
+    fn collect_matching(func: fn(T, K)(bool), remove: bool, out: Array[K]) {
+        let n = this.body.len.to(uint)
+        let leaf = this.is_leaf()
+        let i: uint = 0
+        while i < n {
+            if !leaf : this.child_at(i).collect_matching(func, remove, out)
+            let k = this.key_at(i)
+            let v = this.val_at(i)
+            if func(v, k) == remove : out.append(k)
+            i++
         }
+        if !leaf : this.child_at(n).collect_matching(func, remove, out)
     }
 
     fn copy_tree() BTreeNode[K, T] {
-        let out = BTreeNode[K, T] {
-            keys: this.keys.copy()
-            values: this.values.copy()
-            size: this.size
+        let out = SELF.make()
+        let n = this.body.len.to(uint)
+        out.body.len = this.body.len
+        out.body.size = this.body.size
+        #if !K.$has_gc_refs
+        @unsafe
+        if n > 0 : mem.copy_bytes(this.keys_ptr(), out.keys_ptr(), n * size_of(K))
+        #else
+        let ki: uint = 0
+        while ki < n {
+            @property_init(out, @ptrv(out.keys_ptr(), K, ki), this.key_at(ki))
+            ki++
         }
+        #end
+        #if !T.$has_gc_refs
+        @unsafe
+        if n > 0 : mem.copy_bytes(this.values_ptr(), out.values_ptr(), n * size_of(T))
+        #else
+        let vi: uint = 0
+        while vi < n {
+            @property_init(out, @ptrv(out.values_ptr(), T, vi), this.val_at(vi))
+            vi++
+        }
+        #end
         if !this.is_leaf() {
-            let children = Array[BTreeNode[K, T]].new(this.children.length)
-            each this.children into child : children.append(child.copy_tree())
-            out.children = children
+            out.alloc_children()
+            let i: uint = 0
+            while i <= n {
+                out.set_child(i, this.child_at(i).copy_tree())
+                i++
+            }
         }
         return out
     }
 
-    fn clone() BTreeNode[K, T] {
-        let out = BTreeNode[K, T] {
-            keys: this.keys.clone()
-            values: this.values.clone()
-            size: this.size
+    fn clone() SELF {
+        let out = SELF.make()
+        let n = this.body.len.to(uint)
+        out.body.len = this.body.len
+        out.body.size = this.body.size
+        let i: uint = 0
+        while i < n {
+            out.init_entry(i, clone this.key_at(i), clone this.val_at(i))
+            i++
         }
-        if !this.is_leaf() {
-            let children = Array[BTreeNode[K, T]].new(this.children.length)
-            each this.children into child : children.append(child.clone())
-            out.children = children
+        let ch = this.body.children
+        if isset(ch) {
+            out.alloc_children()
+            let ci: uint = 0
+            while ci <= n {
+                let c = ch.items[ci]
+                if isset(c) : out.set_child(ci, c.clone())
+                ci++
+            }
         }
         return out
     }
@@ -155,48 +473,27 @@ class BTreeNode[K, T] {
     #end
 
     // Returns true when `a` sorts strictly before `b`
-    - fn less(a: K, b: K) bool $inline {
-        let before = this.before
+    fn less(a: K, b: K) bool $inline {
+        return BTreeNode[K, T].less_key(this.before, a, b)
+    }
+
+    fn uses_default_order() bool $inline {
         #if K.$can_order
-        if !isset(before) {
-            #if K.$is_raw_pointer
-            @unsafe
-            #end
-            if !isset(a) : return isset(b)
-            if !isset(b) : return false
-            #if K.$is_float
-            // NaN goes after every number, matching Array.sort
-            if b != b : return a == a
-            if a != a : return false
-            #end
-            return a < b
-        }
+        return !isset(this.before)
+        #else
+        return false
         #end
-        return before(a, b)
     }
 
     /// The number of entries.
     + get length: uint {
         let r = this.root ?! return 0
-        return r.size
+        return r.body.size
     }
 
     /// Returns true when the map holds no entries.
     + fn is_empty() bool {
         return this.length == 0
-    }
-
-    // First index `i` in `node.keys` with `!(node.keys[i] < key)`
-    - fn lower_bound_in(node: BTreeNode[K, T], key: K) uint {
-        let lo: uint = 0
-        let hi = node.keys.length
-        while lo < hi {
-            let mid = lo + ((hi - lo) >> 1)
-            let mk = node.keys.get(mid) ! break
-            if this.less(mk, key) : lo = mid + 1
-            else : hi = mid
-        }
-        return lo
     }
 
     /// Returns the value stored under `key`; backs `map[key]` (`$offset`).
@@ -205,15 +502,13 @@ class BTreeNode[K, T] {
     + fn get(key: K) T !LookupError $offset {
         let cur = this.root
         while isset(cur) {
-            let idx = this.lower_bound_in(cur, key)
-            if idx < cur.keys.length {
-                let k = cur.keys.get(idx) ! break
-                if !this.less(key, k) {
-                    return cur.values.get(idx) ! throw .missing
-                }
+            let idx = cur.lower_bound(this.before, key)
+            if idx < cur.length() {
+                let k = cur.key_at(idx)
+                if !this.less(key, k) : return cur.val_at(idx)
             }
             if cur.is_leaf() : break
-            cur = cur.children.get(idx) ! break
+            cur = cur.child_at(idx)
         }
         throw .missing
     }
@@ -222,13 +517,13 @@ class BTreeNode[K, T] {
     + fn has(key: K) bool {
         let cur = this.root
         while isset(cur) {
-            let idx = this.lower_bound_in(cur, key)
-            if idx < cur.keys.length {
-                let k = cur.keys.get(idx) ! break
+            let idx = cur.lower_bound(this.before, key)
+            if idx < cur.length() {
+                let k = cur.key_at(idx)
                 if !this.less(key, k) : return true
             }
             if cur.is_leaf() : break
-            cur = cur.children.get(idx) ! break
+            cur = cur.child_at(idx)
         }
         return false
     }
@@ -261,81 +556,85 @@ class BTreeNode[K, T] {
     - fn insert_entry(key: K, value: T, unique_only: bool) !LookupError {
         let root = this.root
         if !isset(root) {
-            let leaf = BTreeNode[K, T] { size: 1 }
-            leaf.keys.append(key)
-            leaf.values.append(value)
-            this.root = leaf
+            this.root = BTreeNode[K, T].make()
+            let leaf = this.root ?! return
+            leaf.append_entry(key, value)
+            leaf.body.size = 1
             return
         }
         let inserted = this.insert_rec(root, key, value, unique_only) !>
         if inserted {
-            if root.keys.length > BTREE_MAX_KEYS {
-                let new_root = BTreeNode[K, T] { size: root.size }
-                new_root.children.append(root)
+            if root.length() > BTreeNode[K, T].max_keys() {
+                this.root = BTreeNode[K, T].make()
+                let new_root = this.root ?! return
+                new_root.body.size = root.body.size
+                new_root.alloc_children()
+                new_root.set_child(0, root)
                 this.split_child(new_root, 0)
-                this.root = new_root
             }
         }
     }
 
     - fn insert_rec(node: BTreeNode[K, T], key: K, value: T, unique_only: bool) bool !LookupError {
-        let idx = this.lower_bound_in(node, key)
-        if idx < node.keys.length {
-            let existing = node.keys.get(idx) ! panic("btree index out of bounds")
+        let idx = node.lower_bound(this.before, key)
+        if idx < node.length() {
+            let existing = node.key_at(idx)
             if !this.less(key, existing) {
                 if unique_only : throw .exists
-                node.values.set(idx, value) _
+                node.set_val(idx, value)
                 return false
             }
         }
         if node.is_leaf() {
-            node.keys.insert(idx, key) _
-            node.values.insert(idx, value) _
-            node.size++
+            node.insert_entry_at(idx, key, value)
+            node.body.size++
             return true
         }
-        let child = node.children.get(idx) ! panic("btree child missing")
+        let child = node.child_at(idx)
         let inserted = this.insert_rec(child, key, value, unique_only) !>
         if inserted {
-            node.size++
-            if child.keys.length > BTREE_MAX_KEYS : this.split_child(node, idx)
+            node.body.size++
+            if child.length() > BTreeNode[K, T].max_keys() : this.split_child(node, idx)
         }
         return inserted
     }
 
     - fn split_child(parent: BTreeNode[K, T], idx: uint) {
-        let child = parent.children.get(idx) ! panic("btree split child missing")
-        let mid: uint = BTREE_T
-        let right = BTreeNode[K, T] {}
+        let child = parent.child_at(idx)
+        let mid = BTreeNode[K, T].degree()
+        let child_len = child.length()
+
+        let parent_children = parent.length() + 1
+        let mid_key = child.key_at(mid)
+        let mid_val = child.val_at(mid)
+        child.clear_entry(mid)
+
+        parent.insert_entry_at(idx, mid_key, mid_val)
+        parent.insert_child_at(idx + 1, BTreeNode[K, T].make(), parent_children)
+        let right = parent.child_at(idx + 1)
 
         let i = mid + 1
-        while i < child.keys.length {
-            right.keys.append(child.keys.get(i) ! break)
-            right.values.append(child.values.get(i) ! break)
+        while i < child_len {
+            right.init_entry(i - mid - 1, child.key_at(i), child.val_at(i))
+            child.clear_entry(i)
             i++
         }
+        right.body.len = (child_len - mid - 1).to(u16)
+
         if !child.is_leaf() {
+            right.alloc_children()
             let ci = mid + 1
-            while ci < child.children.length {
-                right.children.append(child.children.get(ci) ! break)
+            while ci <= child_len {
+                right.set_child(ci - mid - 1, child.child_at(ci))
+                child.set_child(ci, null)
                 ci++
             }
-            while child.children.length > mid + 1 : child.children.pop_last() _
         }
 
-        let mid_key = child.keys.get(mid) ! panic("btree split median missing")
-        let mid_val = child.values.get(mid) ! panic("btree split median missing")
-        while child.keys.length > mid {
-            child.keys.pop_last() _
-            child.values.pop_last() _
-        }
+        child.body.len = mid.to(u16)
 
         child.recount()
         right.recount()
-
-        parent.keys.insert(idx, mid_key) _
-        parent.values.insert(idx, mid_val) _
-        parent.children.insert(idx + 1, right) _
         parent.recount()
     }
 
@@ -349,92 +648,86 @@ class BTreeNode[K, T] {
         let root = this.root ?! return false
         let removed = this.delete_rec(root, key)
         if !removed : return false
-        if root.keys.length == 0 {
+        if root.length() == 0 {
             if root.is_leaf() : this.root = null
-            else : this.root = root.children.get(0) !? null
+            else : this.root = root.child_at(0)
         }
         return true
     }
 
     - fn delete_rec(node: BTreeNode[K, T], key: K) bool {
-        let idx = this.lower_bound_in(node, key)
-        let found = false
-        if idx < node.keys.length {
-            let k = node.keys.get(idx) ! return false
-            found = !this.less(key, k)
-        }
+        let idx = node.lower_bound(this.before, key)
+        let found = idx < node.length() && !this.less(key, node.key_at(idx))
         if node.is_leaf() {
             if !found : return false
-            node.keys.remove(idx)
-            node.values.remove(idx)
-            node.size--
+            node.remove_entry_at(idx)
+            node.body.size--
             return true
         }
         if found {
-            let left = node.children.get(idx) ! panic("btree child missing")
+            let left = node.child_at(idx)
             let pk, pv = this.pop_max_rec(left)
-            node.keys.set(idx, pk) _
-            node.values.set(idx, pv) _
-            node.size--
+            node.set_key(idx, pk)
+            node.set_val(idx, pv)
+            node.body.size--
             this.fix_underflow(node, idx)
             return true
         }
-        let child = node.children.get(idx) ! panic("btree child missing")
+        let child = node.child_at(idx)
         let removed = this.delete_rec(child, key)
         if !removed : return false
-        node.size--
+        node.body.size--
         this.fix_underflow(node, idx)
         return true
     }
 
     - fn pop_min_rec(node: BTreeNode[K, T]) (K, T) {
         if node.is_leaf() {
-            let k = node.keys.pop_first() ! panic("btree pop_min empty leaf")
-            let v = node.values.pop_first() ! panic("btree pop_min empty leaf")
-            node.size--
+            let k, v = node.remove_entry_at(0)
+            node.body.size--
             return (k, v)
         }
-        let child = node.children.get(0) ! panic("btree child missing")
+        let child = node.child_at(0)
         let k, v = this.pop_min_rec(child)
-        node.size--
+        node.body.size--
         this.fix_underflow(node, 0)
         return (k, v)
     }
 
     - fn pop_max_rec(node: BTreeNode[K, T]) (K, T) {
         if node.is_leaf() {
-            let k = node.keys.pop_last() ! panic("btree pop_max empty leaf")
-            let v = node.values.pop_last() ! panic("btree pop_max empty leaf")
-            node.size--
+            let k, v = node.remove_entry_at(node.length() - 1)
+            node.body.size--
             return (k, v)
         }
-        let last = node.children.length - 1
-        let child = node.children.get(last) ! panic("btree child missing")
+        let last = node.length()
+        let child = node.child_at(last)
         let k, v = this.pop_max_rec(child)
-        node.size--
+        node.body.size--
         this.fix_underflow(node, last)
         return (k, v)
     }
 
     - fn fix_underflow(parent: BTreeNode[K, T], idx: uint) {
-        let child = parent.children.get(idx) ! return
-        if child.keys.length >= BTREE_MIN_KEYS : return
+        let min_keys = BTreeNode[K, T].min_keys()
+        let child = parent.child_at(idx)
+        if child.length() >= min_keys : return
 
         // Borrow from left sibling
         if idx > 0 {
-            let left = parent.children.get(idx - 1) ! panic("btree left sibling missing")
-            if left.keys.length > BTREE_MIN_KEYS {
-                let sep_k = parent.keys.get(idx - 1) ! panic("btree separator missing")
-                let sep_v = parent.values.get(idx - 1) ! panic("btree separator missing")
-                child.keys.prepend(sep_k)
-                child.values.prepend(sep_v)
-                let lk = left.keys.pop_last() ! panic("btree left key missing")
-                let lv = left.values.pop_last() ! panic("btree left val missing")
-                parent.keys.set(idx - 1, lk) _
-                parent.values.set(idx - 1, lv) _
+            let left = parent.child_at(idx - 1)
+            if left.length() > min_keys {
+                let sep_k = parent.key_at(idx - 1)
+                let sep_v = parent.val_at(idx - 1)
+                let child_children = child.length() + 1
+                child.insert_entry_at(0, sep_k, sep_v)
+                let left_len = left.length()
+                let lk, lv = left.remove_entry_at(left_len - 1)
+                parent.set_key(idx - 1, lk)
+                parent.set_val(idx - 1, lv)
                 if !left.is_leaf() {
-                    let lc = left.children.pop_last() ! panic("btree left child missing")
-                    child.children.prepend(lc)
+                    let lc = left.remove_child_at(left_len, left_len + 1)
+                    child.insert_child_at(0, lc, child_children)
                 }
                 left.recount()
                 child.recount()
@@ -443,20 +736,20 @@ class BTreeNode[K, T] {
         }
 
         // Borrow from right sibling
-        if idx + 1 < parent.children.length {
-            let right = parent.children.get(idx + 1) ! panic("btree right sibling missing")
-            if right.keys.length > BTREE_MIN_KEYS {
-                let sep_k = parent.keys.get(idx) ! panic("btree separator missing")
-                let sep_v = parent.values.get(idx) ! panic("btree separator missing")
-                child.keys.append(sep_k)
-                child.values.append(sep_v)
-                let rk = right.keys.pop_first() ! panic("btree right key missing")
-                let rv = right.values.pop_first() ! panic("btree right val missing")
-                parent.keys.set(idx, rk) _
-                parent.values.set(idx, rv) _
+        if idx < parent.length() {
+            let right = parent.child_at(idx + 1)
+            if right.length() > min_keys {
+                let sep_k = parent.key_at(idx)
+                let sep_v = parent.val_at(idx)
+                let child_children = child.length() + 1
+                child.append_entry(sep_k, sep_v)
+                let right_len = right.length()
+                let rk, rv = right.remove_entry_at(0)
+                parent.set_key(idx, rk)
+                parent.set_val(idx, rv)
                 if !right.is_leaf() {
-                    let rc = right.children.pop_first() ! panic("btree right child missing")
-                    child.children.append(rc)
+                    let rc = right.remove_child_at(0, right_len + 1)
+                    child.set_child(child_children, rc)
                 }
                 right.recount()
                 child.recount()
@@ -466,18 +759,29 @@ class BTreeNode[K, T] {
 
         // Merge with an adjacent sibling
         let merge_idx = idx > 0 ? idx - 1 : idx
-        let left = parent.children.get(merge_idx) ! panic("btree merge left missing")
-        let right = parent.children.get(merge_idx + 1) ! panic("btree merge right missing")
-        let sep_k = parent.keys.get(merge_idx) ! panic("btree merge sep missing")
-        let sep_v = parent.values.get(merge_idx) ! panic("btree merge sep missing")
-        left.keys.append(sep_k)
-        left.values.append(sep_v)
-        each right.keys into rk : left.keys.append(rk)
-        each right.values into rv : left.values.append(rv)
-        each right.children into rc : left.children.append(rc)
-        parent.keys.remove(merge_idx)
-        parent.values.remove(merge_idx)
-        parent.children.remove(merge_idx + 1)
+        let left = parent.child_at(merge_idx)
+        let right = parent.child_at(merge_idx + 1)
+        let parent_children = parent.length() + 1
+        let sep_k, sep_v = parent.remove_entry_at(merge_idx)
+        let left_children = left.length() + 1
+        left.append_entry(sep_k, sep_v)
+        let right_len = right.length()
+        let ri: uint = 0
+        while ri < right_len {
+            left.append_entry(right.key_at(ri), right.val_at(ri))
+            right.clear_entry(ri)
+            ri++
+        }
+        if !right.is_leaf() {
+            let ci: uint = 0
+            while ci <= right_len {
+                left.set_child(left_children + ci, right.child_at(ci))
+                right.set_child(ci, null)
+                ci++
+            }
+        }
+        right.body.len = 0
+        parent.remove_child_at(merge_idx + 1, parent_children)
         left.recount()
     }
 
@@ -486,12 +790,9 @@ class BTreeNode[K, T] {
     /// Throws `empty` when the map is empty.
     + fn min() (K, T) !LookupError {
         let cur = this.root ?! throw .empty
-        while !cur.is_leaf() {
-            cur = cur.children.get(0) ! throw .empty
-        }
-        let k = cur.keys.get(0) ! throw .empty
-        let v = cur.values.get(0) ! throw .empty
-        return (k, v)
+        while !cur.is_leaf() : cur = cur.child_at(0)
+        if cur.length() == 0 : throw .empty
+        return (cur.key_at(0), cur.val_at(0))
     }
 
     /// Returns the largest `(key, value)` entry in O(log n).
@@ -499,13 +800,10 @@ class BTreeNode[K, T] {
     /// Throws `empty` when the map is empty.
     + fn max() (K, T) !LookupError {
         let cur = this.root ?! throw .empty
-        while !cur.is_leaf() {
-            cur = cur.children.get(cur.children.length - 1) ! throw .empty
-        }
-        let last = cur.keys.length - 1
-        let k = cur.keys.get(last) ! throw .empty
-        let v = cur.values.get(last) ! throw .empty
-        return (k, v)
+        while !cur.is_leaf() : cur = cur.child_at(cur.length())
+        let n = cur.length()
+        if n == 0 : throw .empty
+        return (cur.key_at(n - 1), cur.val_at(n - 1))
     }
 
     /// Removes and returns the smallest `(key, value)` entry in O(log n).
@@ -514,9 +812,9 @@ class BTreeNode[K, T] {
     + fn pop_min() (K, T) !LookupError {
         let root = this.root ?! throw .empty
         let k, v = this.pop_min_rec(root)
-        if root.keys.length == 0 {
+        if root.length() == 0 {
             if root.is_leaf() : this.root = null
-            else : this.root = root.children.get(0) !? null
+            else : this.root = root.child_at(0)
         }
         return (k, v)
     }
@@ -527,9 +825,9 @@ class BTreeNode[K, T] {
     + fn pop_max() (K, T) !LookupError {
         let root = this.root ?! throw .empty
         let k, v = this.pop_max_rec(root)
-        if root.keys.length == 0 {
+        if root.length() == 0 {
             if root.is_leaf() : this.root = null
-            else : this.root = root.children.get(0) !? null
+            else : this.root = root.child_at(0)
         }
         return (k, v)
     }
@@ -539,30 +837,23 @@ class BTreeNode[K, T] {
     /// Throws `missing` when every key in the map is greater than `key` or the map is empty.
     + fn floor(key: K) (K, T) !LookupError {
         let cur = this.root
-        let has_best = false
-        let best_node: ?BTreeNode[K, T] = null
+        let best_node: typeof(cur) = null
         let best_idx: uint = 0
         while isset(cur) {
-            let idx = this.lower_bound_in(cur, key)
-            if idx < cur.keys.length {
-                let k = cur.keys.get(idx) ! break
-                if !this.less(key, k) {
-                    let v = cur.values.get(idx) ! throw .missing
-                    return (k, v)
-                }
+            let idx = cur.lower_bound(this.before, key)
+            if idx < cur.length() {
+                let k = cur.key_at(idx)
+                if !this.less(key, k) : return (k, cur.val_at(idx))
             }
             if idx > 0 {
                 best_node = cur
                 best_idx = idx - 1
-                has_best = true
             }
             if cur.is_leaf() : break
-            cur = cur.children.get(idx) ! break
+            cur = cur.child_at(idx)
         }
-        if has_best && isset(best_node) {
-            let k = best_node.keys.get(best_idx) ! throw .missing
-            let v = best_node.values.get(best_idx) ! throw .missing
-            return (k, v)
+        if isset(best_node) {
+            return (best_node.key_at(best_idx), best_node.val_at(best_idx))
         }
         throw .missing
     }
@@ -572,28 +863,21 @@ class BTreeNode[K, T] {
     /// Throws `missing` when every key in the map is smaller than `key` or the map is empty.
     + fn ceil(key: K) (K, T) !LookupError {
         let cur = this.root
-        let has_best = false
-        let best_node: ?BTreeNode[K, T] = null
+        let best_node: typeof(cur) = null
         let best_idx: uint = 0
         while isset(cur) {
-            let idx = this.lower_bound_in(cur, key)
-            if idx < cur.keys.length {
-                let k = cur.keys.get(idx) ! break
-                if !this.less(key, k) {
-                    let v = cur.values.get(idx) ! throw .missing
-                    return (k, v)
-                }
+            let idx = cur.lower_bound(this.before, key)
+            if idx < cur.length() {
+                let k = cur.key_at(idx)
+                if !this.less(key, k) : return (k, cur.val_at(idx))
                 best_node = cur
                 best_idx = idx
-                has_best = true
             }
             if cur.is_leaf() : break
-            cur = cur.children.get(idx) ! break
+            cur = cur.child_at(idx)
         }
-        if has_best && isset(best_node) {
-            let k = best_node.keys.get(best_idx) ! throw .missing
-            let v = best_node.values.get(best_idx) ! throw .missing
-            return (k, v)
+        if isset(best_node) {
+            return (best_node.key_at(best_idx), best_node.val_at(best_idx))
         }
         throw .missing
     }
@@ -603,31 +887,26 @@ class BTreeNode[K, T] {
     /// Throws `range` when `index >= length`.
     + fn at(index: uint) (K, T) !LookupError {
         let cur = this.root ?! throw .range
-        if index >= cur.size : throw .range
+        if index >= cur.body.size : throw .range
         let rem = index
         while true {
             if cur.is_leaf() {
-                let k = cur.keys.get(rem) ! throw .range
-                let v = cur.values.get(rem) ! throw .range
-                return (k, v)
+                if rem >= cur.length() : throw .range
+                return (cur.key_at(rem), cur.val_at(rem))
             }
             let i: uint = 0
-            let n = cur.keys.length
+            let n = cur.length()
             let moved = false
             while i <= n {
-                let child = cur.children.get(i) ! throw .range
-                if rem < child.size {
+                let child = cur.child_at(i)
+                if rem < child.body.size {
                     cur = child
                     moved = true
                     break
                 }
-                rem -= child.size
+                rem -= child.body.size
                 if i < n {
-                    if rem == 0 {
-                        let k = cur.keys.get(i) ! throw .range
-                        let v = cur.values.get(i) ! throw .range
-                        return (k, v)
-                    }
+                    if rem == 0 : return (cur.key_at(i), cur.val_at(i))
                     rem--
                 }
                 i++
@@ -644,31 +923,8 @@ class BTreeNode[K, T] {
         let out = BTreeRange[K, T] {}
         if this.less(to, from) : return out
         let root = this.root ?! return out
-        this.collect_range(root, from, to, out)
+        root.collect_range(this.before, from, to, out)
         return out
-    }
-
-    - fn collect_range(node: BTreeNode[K, T], from: K, to: K, out: BTreeRange[K, T]) {
-        let start = this.lower_bound_in(node, from)
-        let n = node.keys.length
-        let leaf = node.is_leaf()
-        let i = start
-        while i < n {
-            if !leaf {
-                let child = node.children.get(i) ! break
-                this.collect_range(child, from, to, out)
-            }
-            let k = node.keys.get(i) ! break
-            if this.less(to, k) : return
-            let v = node.values.get(i) ! break
-            out._keys.append(k)
-            out._values.append(v)
-            i++
-        }
-        if !leaf {
-            let child = node.children.get(i) ! return
-            this.collect_range(child, from, to, out)
-        }
     }
 
     /// Returns a new array of the keys in ascending order.
@@ -689,19 +945,17 @@ class BTreeNode[K, T] {
 
     /// Removes the entries for which `func` returns true.
     + fn remove_where(func: fn(T, K)(bool)) {
+        let root = this.root ?! return
         let drop = Array[K].new()
-        each this as v, k {
-            if func(v, k) : drop.append(k)
-        }
+        root.collect_matching(func, true, drop)
         each drop into k : this.remove_entry(k)
     }
 
     /// Keeps only the entries for which `func` returns true.
     + fn retain(func: fn(T, K)(bool)) {
+        let root = this.root ?! return
         let drop = Array[K].new()
-        each this as v, k {
-            if !func(v, k) : drop.append(k)
-        }
+        root.collect_matching(func, false, drop)
         each drop into k : this.remove_entry(k)
     }
 
@@ -710,9 +964,23 @@ class BTreeNode[K, T] {
         this.root = null
     }
 
+    - fn merge_from_node(node: BTreeNode[K, T]) {
+        let n = node.length()
+        let leaf = node.is_leaf()
+        let i: uint = 0
+        while i < n {
+            if !leaf : this.merge_from_node(node.child_at(i))
+            this.set(node.key_at(i), node.val_at(i))
+            i++
+        }
+        if !leaf : this.merge_from_node(node.child_at(n))
+    }
+
     /// Copies every entry of `map` into this map, replacing values of keys both maps have.
     + fn merge_in_place(map: SELF) {
-        each map as v, k : this.set(k, v)
+        if this == map : return
+        let root = map.root
+        if isset(root) : this.merge_from_node(root)
     }
 
     /// Returns a new map with the entries of this map and of `map`; `map` wins on shared keys.

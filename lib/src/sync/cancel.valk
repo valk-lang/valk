@@ -1,4 +1,5 @@
 use core
+use coro
 use time
 use io
 
@@ -9,6 +10,7 @@ class CancelState {
     children: Array[CancelToken] (.{})
     callbacks: Array[atomic fn()()] (.{})
     fds: Array[Fd] (.{})
+    timers: Array[coro.CallbackTimer] (.{})
 }
 
 /// A cancellation signal shared between coroutines and threads.
@@ -35,10 +37,19 @@ class CancelState {
     /// Wakes the waiters, then cancels the children, then runs the callbacks, all on the
     /// calling thread.
     + fn cancel() @threadsafe {
+        this.cancel_inner(false)
+    }
+
+    - fn cancel_from_timer() @threadsafe {
+        this.cancel_inner(true)
+    }
+
+    - fn cancel_inner(defer_callbacks: bool) @threadsafe {
         let parent: ?CancelToken = null
         let waiters: ?Array[Waker] = null
         let children: ?Array[CancelToken] = null
         let callbacks: ?Array[atomic fn()()] = null
+        let timers: ?Array[coro.CallbackTimer] = null
         lock this.state as s {
             if s.cancelled : return
             s.cancelled = true
@@ -51,19 +62,32 @@ class CancelState {
             waiters = s.waiters.clone()
             children = s.children.clone()
             callbacks = s.callbacks.clone()
+            if s.timers.length > 0 {
+                let copy = Array[coro.CallbackTimer].new(s.timers.length)
+                each s.timers as t : copy.append(t)
+                timers = copy
+                s.timers.clear()
+            }
             s.waiters.clear()
             s.children.clear()
             s.callbacks.clear()
+        }
+        if isset(timers) {
+            each timers as t : t.cancel()
         }
         if isset(parent) : parent.forget_child(this.@cast(SELF))
         if isset(waiters) {
             each waiters as waker : waker.wake()
         }
         if isset(children) {
-            each children as child : child.cancel()
+            each children as child : child.cancel_inner(defer_callbacks)
         }
-        if isset(callbacks) {
-            each callbacks as callback : callback()
+        if isset(callbacks) && callbacks.length > 0 {
+            if defer_callbacks {
+                co run_cancel_callbacks(callbacks)
+            } else {
+                each callbacks as callback : callback()
+            }
         }
     }
 
@@ -136,11 +160,21 @@ class CancelState {
 
     /// Cancels the token after `ms` milliseconds.
     ///
-    /// The timer is a coroutine started on the calling thread, so it only fires while that
-    /// thread keeps running its coroutines.
+    /// The timer runs on the calling thread's event loop, so it only fires while that thread
+    /// keeps running its coroutines.
     + fn cancel_after(ms: uint) @threadsafe {
+        if this.is_cancelled() : return
         let token = this.@cast(SELF)
-        co cancel_later(token, ms)
+        let timer = coro.cb_timer_start(ms, 0, false, fn() bool {
+            token.cancel_from_timer()
+            return false
+        })
+        let already = false
+        lock this.state as s {
+            if s.cancelled : already = true
+            else : s.timers.append(timer)
+        }
+        if already : timer.cancel()
     }
 
     // Interrupts socket I/O on `fd` when cancelled (see
@@ -171,7 +205,6 @@ class CancelState {
     }
 }
 
-fn cancel_later(token: CancelToken, ms: uint) {
-    time.sleep_ms(ms)
-    token.cancel()
+fn run_cancel_callbacks(callbacks: Array[atomic fn()()]) {
+    each callbacks as callback : callback()
 }
