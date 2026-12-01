@@ -321,8 +321,18 @@ fn ir_emit_assign(ir: IRFunc, value: Value) !Error {
     }
     let result = ir_emit_value(ir, right) !>
     if ir.terminated : return
+    let left_prop = left.type == VAL.prop ? left.prop : null
+    let packed_prop = isset(left_prop) && left_prop.class.packed
+    if packed_prop && value.op.@cast(ASSIGN_OP) != ASSIGN_OP.set {
+        let irt = ir_type(left.rett) !>
+        let current = ir_emit_aligned_load(ir, irt, address, 1)
+        result = ir_emit_arith_update(ir, current, result, assign_value_op(value.op.@cast(ASSIGN_OP)), left.rett, value.exp ?? ir.func.exp) !>
+        ir_emit_aligned_store(ir, irt, result, address, 1)
+        return
+    }
     result = ir_emit_compound(ir, address, result, value.op.@cast(ASSIGN_OP), left.rett, value.exp ?? ir.func.exp) !>
-    ir_emit_store(ir, ir_type(left.rett) !>, result, address)
+    if packed_prop : ir_emit_aligned_store(ir, ir_type(left.rett) !>, result, address, 1)
+    else : ir_emit_store(ir, ir_type(left.rett) !>, result, address)
 }
 
 // A first-class load/store of an aggregate expands per element; storage
@@ -682,14 +692,14 @@ fn ir_name_alloca(ir: IRFunc, name: String, type: String, align: u32 (0)) {
         out.append_text(name)
         out.append_text(" = alloca ")
         out.append_text(type)
-        if align > 8 {
+        if align > 1 {
             out.append_text(", align ")
             out.write_uint_ascii(align.to(uint))
         }
         out.append_text("\n")
         return
     }
-    if align > 8 {
+    if align > 1 {
         ir.line_start()
         ir.write(name)
         ir.write(" = alloca ")
@@ -1009,7 +1019,7 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
         return ir_emit_interface_object(ir, value) !>
     }
     if t == VAL.decl || t == VAL.global || t == VAL.ptrv {
-        if value_shared_load_needs_atomic(value) && value.rett.is_integer_type() {
+        if value_shared_load_needs_atomic(value) && value.rett.is_shared_plain_word() {
             return ir_emit_atomic_load(ir, vgen_atomic_load(value, value.exp)) !>
         }
         // A reference other threads may replace: acquire, so its object is seen whole
@@ -1039,7 +1049,7 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
     if t == VAL.prop {
         let prop = value.prop
         if !isset(prop) : value.bug("IR property value is missing its property")
-        if value_shared_load_needs_atomic(value) && value.rett.is_integer_type() {
+        if value_shared_load_needs_atomic(value) && value.rett.is_shared_plain_word() {
             return ir_emit_atomic_load(ir, vgen_atomic_load(value, value.exp)) !>
         }
         // A reference other threads may replace: acquire, so its object is seen whole
@@ -1054,7 +1064,9 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
             && value.rett.get_non_nullable().kind != TYPE.closure {
                 return ir_emit_clean_embedded_load(ir, value, value.rett, address) !>
             }
-        let out = ir_emit_load(ir, ir_type(value.rett) !>, address)
+        let out = prop.class.packed
+            ? ir_emit_aligned_load(ir, ir_type(value.rett) !>, address, 1)
+            : ir_emit_load(ir, ir_type(value.rett) !>, address)
         return ir_clean_property_value(ir, prop.type, out)
     }
     if t == VAL.ptr_of {
@@ -1089,9 +1101,12 @@ fn ir_emit_value_code(ir: IRFunc, value: Value) String !Error {
             let address = ir_emit_address(ir, left) !>
             if ir.terminated : return "undef"
             let type = ir_type(left.rett) !>
-            let old = ir_emit_load(ir, type, address)
+            let left_prop = left.type == VAL.prop ? left.prop : null
+            let packed_prop = isset(left_prop) && left_prop.class.packed
+            let old = packed_prop ? ir_emit_aligned_load(ir, type, address, 1) : ir_emit_load(ir, type, address)
             let next = ir_emit_arith_update(ir, old, "1", value.op.@cast(VALUE_OP), left.rett, value.exp ?? ir.func.exp) !>
-            ir_emit_store(ir, type, next, address)
+            if packed_prop : ir_emit_aligned_store(ir, type, next, address, 1)
+            else : ir_emit_store(ir, type, next, address)
             return value.bool_val ? next : old
         }
         let op = value.op.@cast(VALUE_OP)
@@ -2158,8 +2173,8 @@ fn ir_emit_division_guard(ir: IRFunc, irt: String, left: String, right: String, 
     // A literal divisor was checked at compile time, except -1 which still overflows at the minimum
     let first = right.bytes > 0 ? right.get(0) : 0
     let literal = first.is_number() || first == '-'
-    if literal && !(right == "-1" && type.is_signed_type()) : return
-    let bad = literal ? "false" : ir_emit_binary_instruction(ir, "icmp eq", irt, right, "0")
+    if literal && right != "0" && !(right == "-1" && type.is_signed_type()) : return
+    let bad = literal ? (right == "0" ? "true" : "false") : ir_emit_binary_instruction(ir, "icmp eq", irt, right, "0")
     if type.is_signed_type() {
         let bits = type.number_byte_size() * 8
         let min = bits >= 64 ? "-9223372036854775808" : ("-" + (1.to(u64) << (bits - 1).to(u64)).to_string())
@@ -2352,9 +2367,12 @@ fn ir_emit_cast(ir: IRFunc, value: String, from: Type, to: Type) String !Error {
         // LLVM `bitcast` rejects aggregates and pointer/float pairs, so a
         // same-size store/load round-trip is the defined way to reinterpret.
         // `ir_cast_is_representable` rejects the pairs whose sizes differ.
-        let slot = ir_emit_alloca(ir, tt)
-        ir_emit_store(ir, ft, value, slot)
-        return ir_emit_load(ir, tt, slot)
+        let fa = from.storage_alignment() !>
+        let ta = to.storage_alignment() !>
+        let align = fa > ta ? fa : ta
+        let slot = ir_emit_alloca(ir, tt, align)
+        ir_emit_aligned_store(ir, ft, value, slot, align)
+        return ir_emit_aligned_load(ir, tt, slot, align)
     }
 
     return ir_emit_convert(ir, inst, ft, value, tt)
