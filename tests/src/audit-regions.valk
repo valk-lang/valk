@@ -1,0 +1,233 @@
+use valk.gc
+use valk.mem
+use valk.time
+
+global reg1_escaped: ?Reg1Foo (null)
+
+class Reg1Foo {
+    val: int (0)
+}
+
+class Reg1Holder {
+    x: Reg1Foo
+}
+
+fn reg1_escape_field(h: Reg1Holder) $noinline {
+    reg1_escaped = h.x
+}
+
+fn reg1_boom() $noinline {
+    let x = Reg1Foo { val: 42 }
+    let h = Reg1Holder { x: x }
+    reg1_escape_field(h)
+}
+
+fn reg_clobber_stack(depth: int) int $noinline {
+    let buf: [int x 32] = .{ depth... }
+    if depth <= 0 : return buf[0]
+    return buf[depth & 31] + reg_clobber_stack(depth - 1)
+}
+
+test "Audit REG-1: hard escape on field of small local object does not stack-allocate field" {
+    reg1_escaped = null
+    reg1_boom()
+    let _ = reg_clobber_stack(8)
+    gc.collect()
+    let got = reg1_escaped
+    assert(isset(got))
+    if isset(got) : assert(got.val == 42)
+    reg1_escaped = null
+}
+
+interface Reg2AnyBox {}
+
+struct Reg2Wrap is Reg2AnyBox {
+    s: String
+}
+
+fn reg2_read_str(a: Reg2AnyBox) String $noinline {
+    match a : String {
+        Reg2Wrap as w => return w.s
+        default => return ""
+    }
+}
+
+fn reg2_collect_round(n: int) String $noinline {
+    let out = ""
+    let i = 0
+    while i < 4 {
+        let bytes = [u8]{ 'a' + ((n + i) % 20).to(u8) x 16 }
+        let a: Reg2AnyBox = Reg2Wrap { s: bytes.to_string() }
+        out = reg2_read_str(a)
+        i++
+    }
+    return out
+}
+
+test "Audit REG-2: unboxing interface struct preserves region escape edge for plain-data fields" {
+    let saved = Array[String]{}
+    let i = 0
+    while i < 16 {
+        saved.append(reg2_collect_round(i))
+        i++
+    }
+    gc.collect()
+    let j = 0
+    while j < 16 {
+        let ch = ('a' + ((j + 3) % 20).to(u8))
+        let expected = [u8]{ ch x 16 }.to_string()
+        assert(saved[j] == expected)
+        j++
+    }
+}
+
+class Reg3Holder {
+    f: ?Reg1Foo (null)
+}
+
+fn reg3_ptrv_store() ?Reg1Foo $noinline {
+    @unsafe
+    let h = Reg3Holder {}
+    let f = Reg1Foo { val: 77 }
+    let p = @ref(h.f)
+    @ptrv(p, ?Reg1Foo, 0) = f
+    return h.f
+}
+
+test "Audit REG-3: unbarriered ptrv store records content edge for subsequent reads" {
+    let got = reg3_ptrv_store()
+    let _ = reg_clobber_stack(8)
+    gc.collect()
+    assert(isset(got))
+    if isset(got) : assert(got.val == 77)
+}
+
+struct Reg4Wrap {
+    p: Reg1Foo
+}
+
+fn reg4_cast_to_uint() uint $noinline {
+    @unsafe
+    let w = Reg4Wrap { p: Reg1Foo { val: 88 } }
+    return w.@cast(uint)
+}
+
+test "Audit REG-4: casting reference-bearing struct to uint escapes its references" {
+    @unsafe
+    let bits = reg4_cast_to_uint()
+    let _ = reg_clobber_stack(8)
+    let w = bits.@cast(Reg4Wrap)
+    assert(w.p.val == 88)
+}
+
+fn reg5_copy_bytes() Reg4Wrap $noinline {
+    @unsafe
+    let src = Reg4Wrap { p: Reg1Foo { val: 99 } }
+    let dst = Reg4Wrap { p: Reg1Foo { val: 0 } }
+    mem.copy_bytes(@ref(src).@cast(*u8), @ref(dst).@cast(*u8), size_of(Reg4Wrap))
+    return dst
+}
+
+test "Audit REG-5: mem.copy_bytes through *u8 cast of ref-bearing struct keeps references alive" {
+    let got = reg5_copy_bytes()
+    let _ = reg_clobber_stack(8)
+    gc.collect()
+    assert(got.p.val == 99)
+}
+
+fn reg6_sleep_task() int {
+    time.sleep_ms(5)
+    return 123
+}
+
+fn reg6_defer_suspends() int $noinline {
+    let tmp = Reg1Foo { val: 5 }
+    let task = co reg6_sleep_task()
+    defer {
+        let _ = await task
+    }
+    return tmp.val
+}
+
+fn reg6_susp_u64(x: u64) {
+    time.sleep_ms(x.to(uint))
+}
+
+fn reg6_call_int_cb(cb: fn(int)()) int $noinline {
+    let tmp = Reg1Foo { val: 11 }
+    cb(2)
+    return tmp.val
+}
+
+interface Reg6Stepper {
+    fn step();
+}
+
+class Reg6SuspStepper is Reg6Stepper {
+    fn step() {
+        time.sleep_ms(2)
+    }
+}
+
+fn reg6_run_bound_iface(cb: fn()()) int $noinline {
+    let tmp = Reg1Foo { val: 22 }
+    cb()
+    return tmp.val
+}
+
+fn reg6_break_in_cond() int $noinline {
+    let n = 0
+    while <{ break; return true } {
+        let tmp = Reg1Foo { val: 3 }
+        n += tmp.val
+    }
+    return n
+}
+
+synctest "Audit REG-6: defer suspension, signature coercion, bound interface, and while-cond break keep regions valid" {
+    let a = co reg6_defer_suspends()
+    let b = co reg6_call_int_cb(reg6_susp_u64)
+    let stepper: Reg6Stepper = Reg6SuspStepper {}
+    let bound = stepper.step
+    let c = co reg6_run_bound_iface(bound)
+    assert(await a == 5)
+    assert(await b == 11)
+    assert(await c == 22)
+    assert(reg6_break_in_cond() == 0)
+}
+
+class Reg7Owner {
+    arr: [Reg1Foo x 2]
+}
+
+fn reg7_nobuffers_pins(a: Reg1Foo, b: Reg1Foo) int @nobuffers $noinline {
+    let o = Reg7Owner { arr: .{ a, b } }
+    gc.collect()
+    return o.arr[0].val + o.arr[1].val
+}
+
+test "Audit REG-7: @nobuffers in-place array_init still emits region pins" {
+    let a = Reg1Foo { val: 30 }
+    let b = Reg1Foo { val: 12 }
+    assert(reg7_nobuffers_pins(a, b) == 42)
+}
+
+class Reg12Big {
+    data: [u8 x 128] ({ 0... })
+}
+
+test "Audit REG-12: fixed-array indexed overwrite and vscope continue work cleanly in loops" {
+    let arr: [?Reg12Big x 2] = .{ null, null }
+    let i = 0
+    while i < 200 {
+        let idx = i
+        i++
+        arr[idx % 2] = Reg12Big {}
+        let _ = <{
+            if idx % 3 == 0 : continue
+            return 1
+        }
+    }
+    let _ = arr[0]
+    assert(true)
+}
