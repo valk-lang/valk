@@ -187,6 +187,10 @@ struct Gc {
 
     fn lock() {
         this.mutex.lock()
+        if this.@cast(ptr) == thread_gc.@cast(ptr) && this.blanks_pending && this.state == GcState.idle && !in_collect_shared {
+            this.finish_deferred_blanks(false)
+            prune_marked_pools(this.alc_list_ptr[0])
+        }
     }
     // Releasing our own lock lets other threads collect for us while we
     // block, so leave them our stack pointer and registers
@@ -300,8 +304,10 @@ struct Gc {
         if !this.did_shutdown : this.loop_re_own()
         this.sweep_local_weak_cells()
 
+        this.filter_blanks()
         let defer_blanks = kind == CollectKind.shared && this.blanks.index > 0
         if !defer_blanks {
+            this.blanks_pending = false
             this.check_blanks()
 
             // A shared collection freed items of ours: every block gets settled
@@ -397,9 +403,9 @@ struct Gc {
         this.state = kind == CollectKind.shutdown ? GcState.stopping : GcState.idle
     }
 
-    // Runs deferred onfree callbacks + block settling single-threaded after end_shared_ranges()
-    // so allocating gc_free hooks cannot mutate shared_block_ranges during parallel scans
-    fn finish_deferred_blanks() {
+    // Runs deferred onfree callbacks + block settling on the owning thread after shared
+    // stack scanning ends (cannot run during parallel scans or on another thread)
+    fn finish_deferred_blanks(run_leak_check: bool (true)) {
         if !this.blanks_pending : return
         this.blanks_pending = false
         let prev_state = this.state
@@ -412,7 +418,7 @@ struct Gc {
         this.clear_window_freed()
         settle_blocks(this.touched_blocks, this.alc_list_ptr[0])
         this.flush_mem_usage()
-        if verify && !this.did_shutdown : this.leak_check()
+        if run_leak_check && verify && !this.did_shutdown : this.leak_check()
         this.state = prev_state
     }
 
@@ -658,6 +664,11 @@ struct Gc {
             adr = adr.$offset(size_of(ptr))
 
             let data = gcdata(item)
+            if data.is_shared() {
+                atomic(data.flags & (255 - flag_in_updates))
+                data.slot_logs = 0
+                continue
+            }
             data.remove_in_updates()
             data.slot_logs = 0
             if data.offset == 0 : continue
@@ -680,6 +691,7 @@ struct Gc {
             let ref = @ptrv(adr, ptr, 1)
             adr = adr.$offset(size_of(ptr) * 2)
             let data = gcdata(item)
+            if data.is_shared() : continue
             data.slot_logs = 0
             if data.is_owned_not_shared() : update_props(ref, ml)
         }
@@ -711,30 +723,40 @@ struct Gc {
         }
     }
 
-    fn check_blanks() {
+    // Drops live and shared entries from `blanks` and deduplicates dead local ones in place
+    fn filter_blanks() {
         let list = this.blanks
+        if list.index == 0 : return
         let data = list.data
         let adr = data
         let end = adr + list.index
-        list.reset()
-
-        // An item that was dis-owned, owned again and dis-owned again is in the list twice:
-        // the dead ones are marked and moved to the front, each once
         let unique = data
         while adr < end {
             let item = @ptrv(adr, GcItem)
             adr = adr.$offset(size_of(ptr))
 
-            let data = gcdata(item)
-            if data.is_not_new() || data.is_in_updates() : continue
-            data.set_in_updates()
+            let d = gcdata(item)
+            if d.is_not_new() || d.is_in_updates() : continue
+            d.set_in_updates()
             @ptrv(unique, GcItem) = item
             unique = unique.$offset(size_of(ptr))
         }
         adr = data
         while adr < unique {
+            gcdata(@ptrv(adr, GcItem)).remove_in_updates()
+            adr = adr.$offset(size_of(ptr))
+        }
+        list.index = unique - data
+    }
+
+    fn check_blanks() {
+        this.filter_blanks()
+        let list = this.blanks
+        let adr = list.data
+        let end = adr + list.index
+        list.reset()
+        while adr < end {
             let item = @ptrv(adr, GcItem)
-            gcdata(item).remove_in_updates()
             free_blank(item)
             adr = adr.$offset(size_of(ptr))
         }
@@ -742,34 +764,55 @@ struct Gc {
 
     fn sweep_local_weak_cells() {
         let list = this.weak_cells
-        if list.index == 0 : return
-        let base = list.data
-        let end = base + list.index
-        let read = base
-        let write = base
-        while read < end {
-            let cell = @ptrv(read, *WeakCell)
-            read = read.$offset(size_of(ptr))
-            let raw = atomic_load(cell.target)
-            if raw == 0 || (atomic_load(cell.state) & WEAK_OWNER_GONE) != 0 {
-                atomic_store(cell.target, 0)
-                weak_cell_unlist(cell)
-                continue
+        if list.index > 0 {
+            let base = list.data
+            let end = base + list.index
+            let read = base
+            let write = base
+            while read < end {
+                let cell = @ptrv(read, *WeakCell)
+                read = read.$offset(size_of(ptr))
+                let raw = atomic_load(cell.target)
+                if raw == 0 || (atomic_load(cell.state) & WEAK_OWNER_GONE) != 0 {
+                    atomic_store(cell.target, 0)
+                    weak_cell_unlist(cell)
+                    continue
+                }
+                let data = gcdata(raw.@cast(ptr))
+                if data.is_shared() {
+                    this.shared_weak_cells.add_ptr(cell.@cast(ptr))
+                    continue
+                }
+                if data.is_new() {
+                    atomic_store(cell.target, 0)
+                    weak_cell_unlist(cell)
+                    continue
+                }
+                @ptrv(write, *WeakCell) = cell
+                write = write.$offset(size_of(ptr))
             }
-            let data = gcdata(raw.@cast(ptr))
-            if data.is_shared() {
-                this.shared_weak_cells.add_ptr(cell.@cast(ptr))
-                continue
-            }
-            if data.is_new() {
-                atomic_store(cell.target, 0)
-                weak_cell_unlist(cell)
-                continue
-            }
-            @ptrv(write, *WeakCell) = cell
-            write = write.$offset(size_of(ptr))
+            list.index = write - base
         }
-        list.index = write - base
+
+        let slist = this.shared_weak_cells
+        if slist.index > 0 {
+            let base = slist.data
+            let end = base + slist.index
+            let read = base
+            let write = base
+            while read < end {
+                let cell = @ptrv(read, *WeakCell)
+                read = read.$offset(size_of(ptr))
+                if atomic_load(cell.target) == 0 || (atomic_load(cell.state) & WEAK_OWNER_GONE) != 0 {
+                    atomic_store(cell.target, 0)
+                    weak_cell_unlist(cell)
+                    continue
+                }
+                @ptrv(write, *WeakCell) = cell
+                write = write.$offset(size_of(ptr))
+            }
+            slist.index = write - base
+        }
     }
 
     //////////////////////////
@@ -843,7 +886,7 @@ struct Gc {
         let c_end_adr: ptr = c_adr + this.conditional_globals.index
         while c_adr < c_end_adr {
             let root = @ptrv(c_adr, ConditionalGlobalRoot)
-            if @ptrv(root.tag_ref, uint) == root.tag {
+            if @ptrv(root.tag_ref, u8).to(uint) == root.tag {
                 let item = @ptrv(root.ref, ?ptr)
                 if isset(item) : this.collect_stack_item(item)
             }
@@ -1120,7 +1163,7 @@ struct Gc {
         // 'gc_list', so a shared collection can never observe them while they
         // belong to no one.
         dump_shared(this.shared_items)
-        dump_shared(this.foreign_dead)
+        dump_foreign_dead(this.foreign_dead)
         dump_shared_roots(this.shared_roots)
         dump_shared_weak_cells(this.shared_weak_cells)
         this.flush_shared_pending()
@@ -1225,6 +1268,10 @@ global kept_root_stacks: uint (0)
 /// Test hook, only in `TEST` builds: bytes currently stored in the calling thread's `shared_roots`.
 + fn shared_roots_bytes_for_test() uint {
     return gc.shared_roots.index
+}
+/// Test hook, only in `TEST` builds: bytes currently stored in the calling thread's `shared_weak_cells`.
++ fn shared_weak_cells_bytes_for_test() uint {
+    return gc.shared_weak_cells.index
 }
 /// Test hook, only in `TEST` builds: unflushed pool byte delta on the calling thread.
 + fn mem_usage_pending_for_test() int {
