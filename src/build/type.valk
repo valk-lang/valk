@@ -570,9 +570,20 @@ class Type {
 
         if t.is_pointer() || t.kind == TYPE.closure || t.is_fat_borrow() : return psz
         if t.kind == TYPE.void || t.kind == TYPE.bool : return 1
-        // A named inline aggregate is emitted as an aligned byte blob, so it
-        // keeps its natural alignment inside tuples and other aggregates.
-        if t.is_inline && isset(t.class) && !t.is_fixed_array_type() : return t.storage_alignment() !>
+        // A named inline aggregate is emitted as an aligned byte blob whose LLVM
+        // element chunk is capped at 8 bytes (see ir_type_uncached). Match that
+        // exact IR alignment so `?T` and tuples agree with LLVM's layout.
+        if t.is_inline && isset(t.class) && !t.is_fixed_array_type() {
+            if t.is_null_zero() {
+                let size = t.byte_size() !>
+                return size > psz ? psz : (size == 0 ? 1 : size)
+            }
+            let size = t.byte_size() !>
+            let alignment = t.storage_alignment() !>
+            let chunk = alignment > 8 ? 8 : alignment
+            if chunk <= 1 || size == 0 || size % chunk != 0 : return 1
+            return chunk
+        }
 
         if t.kind == TYPE.union {
             return psz < 8 ? psz : 8
@@ -628,7 +639,7 @@ class Type {
         }
         if t.is_vector_type() : return t.vector_element().storage_alignment() !>
         if t.is_inline && isset(t.class) {
-            let class = t.get_class_or_null()
+            let class = t.storage_class()
             if !isset(class) : return 1
             let largest: u32 = class.align > 1 ? class.align : 1
             each class.props as prop {
@@ -785,6 +796,12 @@ class Type {
 
     fn get_direct_class_or_null() ?Class {
         return this.get_non_nullable().class
+    }
+
+    // Storage representation class — unwraps `mode X for Y` to Y.
+    fn storage_class() ?Class {
+        let c = this.get_direct_class_or_null()
+        return isset(c) ? c.representation_class() : null
     }
 
     // True if this type is nullable (`?T`). Used by `T.$is_nullable`.
@@ -1000,7 +1017,7 @@ class Type {
         let class = t.get_class_or_null()
         if !isset(class) : return false
         let rep = class.representation_class()
-        if rep.props_pending || rep.props_parsing : this.build.gc_refs_unsettled++
+        if !this.build.extends_stage_done || rep.props_pending || rep.props_parsing : this.build.gc_refs_unsettled++
         each rep.props as prop {
             if prop.type.has_gc_refs() : return true
         }
@@ -1051,7 +1068,7 @@ class Type {
             return count
         }
         if !t.is_inline : return 0
-        let class = t.get_class_or_null()
+        let class = t.storage_class()
         if !isset(class) : return 0
         let count: uint = 0
         each class.props as prop : count += prop.type.gc_root_count() !>
@@ -1084,6 +1101,8 @@ class Type {
         if this.is_locked != other.is_locked : return false
         if this.is_mut != other.is_mut : return false
         if this.is_local != other.is_local : return false
+        if this.is_inline != other.is_inline : return false
+        if this.is_pointer() != other.is_pointer() : return false
         // An enum shares its storage class with its base integer, but it is
         // its own type: `Slice[u8]` helpers must not land on `Slice[E]`.
         if this.get_enum() != other.get_enum() : return false
@@ -1601,7 +1620,10 @@ class Type {
     fn has_raw_pointer_props() bool {
         let cache = this.get_cache()
         if cache.has_raw_pointer_props_known : return cache.cached_has_raw_pointer_props
+        let b = this.build
+        let unsettled = b.gc_refs_unsettled
         let result = this.compute_has_raw_pointer_props()
+        if b.gc_refs_unsettled != unsettled : return result
         cache.cached_has_raw_pointer_props = result
         cache.has_raw_pointer_props_known = true
         return result
@@ -1610,9 +1632,12 @@ class Type {
     fn compute_has_raw_pointer_props() bool {
         let t = this.get_non_nullable()
         if type_value_has_embedded_pointer(t, true) : return true
-        let class = t.get_direct_class_or_null()
+        let class = t.storage_class()
         if !isset(class) : return false
         if class.kind != CLASS_KIND.struct && class.kind != CLASS_KIND.class : return false
+        if !this.build.extends_stage_done || class.props_pending || class.props_parsing {
+            this.build.gc_refs_unsettled++
+        }
         each class.props as prop {
             if type_value_has_embedded_pointer(prop.type, true) : return true
         }
@@ -1647,7 +1672,10 @@ class Type {
     fn has_borrowed_refs() bool {
         let cache = this.get_cache()
         if cache.has_borrowed_refs_known : return cache.cached_has_borrowed_refs
+        let b = this.build
+        let unsettled = b.gc_refs_unsettled
         let result = type_value_has_embedded_pointer(this, false)
+        if b.gc_refs_unsettled != unsettled : return result
         cache.cached_has_borrowed_refs = result
         cache.has_borrowed_refs_known = true
         return result
@@ -1658,7 +1686,10 @@ class Type {
         let a = this.get_non_nullable()
         let b = other.get_non_nullable()
         if a.kind == TYPE.union {
-            return b.kind == TYPE.union && a.union_accepts_union(b)
+            if b.kind == TYPE.union && a.union_accepts_union(b) : return true
+            let uclass = a.get_class_or_null()
+            if !isset(uclass) : return false
+            return isset(class_get_to_hook(uclass, b, false))
         }
         let source_class = a.get_class_or_null()
         let target_class = b.get_class_or_null()
@@ -1952,9 +1983,12 @@ fn type_value_has_embedded_pointer_inner(type: Type, include_raw: bool, seen: Ar
         return false
     }
     if !t.is_inline : return false
-    let class = t.get_direct_class_or_null()
+    let class = t.storage_class()
     if !isset(class) : return false
     if class.is_local : return true
+    if !t.build.extends_stage_done || class.props_pending || class.props_parsing {
+        t.build.gc_refs_unsettled++
+    }
     if seen.contains(class) : return false
     seen.append(class)
     each class.props as prop {
