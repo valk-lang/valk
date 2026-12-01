@@ -4,7 +4,10 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.2
++ Release 0.10.2
++ Performance (`http`): adaptive parked HTTP serve pool wake burst (ramps up exponentially when handlers suspend, stays at 1 for synchronous handlers) with lazy pool growth up to 1024 and idle trimming back to 64, fixing high-concurrency async latency and `mmap_lock` contention
++ Performance (`html`, `template`, `core`): bitmask fast path in `html.escape_into`, direct `ByteBuffer` escaping in `template` `@each` rendering, and zero-allocation stack insertion/merge paths in `Array.sort`
++ Fix (compiler): split class property/union layout parsing from method registration so class-level `#if T.$has_gc_refs` always sees settled layouts across recursive unions, structs, and modes, and error cleanly on circular property queries
 
 + Release 0.10.1
 + Standard library (`http`): added per-path request body size limits (`Server.set_max_request_body_size(route_prefix, max_bytes)`) across HTTP/1.1, HTTP/2, and HTTP/3 with longest-prefix matching and path normalization; lowered default `Server.max_request_body_size` from 32 MiB to 2 MiB
