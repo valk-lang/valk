@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.3
+
 + Release 0.10.2
 + Performance (`http`): adaptive parked HTTP serve pool wake burst (ramps up exponentially when handlers suspend, stays at 1 for synchronous handlers) with lazy pool growth up to 1024 and idle trimming back to 64, fixing high-concurrency async latency and `mmap_lock` contention
 + Performance (`html`, `template`, `core`): bitmask fast path in `html.escape_into`, direct `ByteBuffer` escaping in `template` `@each` rendering, and zero-allocation stack insertion/merge paths in `Array.sort`
