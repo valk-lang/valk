@@ -183,8 +183,9 @@ class Class {
     private_reach: ?String (null)
     private_reach_gen: uint (0)
     private_reach_mark: uint (0)
-    // Methods are registered ahead of the properties and queued for the later stages after them
+    // Pass 2 (`register_class_methods`) and Pass 3 (`finalize_generic_class`) completion flags
     methods_registered: bool (false)
+    generic_finalized: bool (false)
     body_exps: ?Array[Exp] (null)
     unqueued_methods: ?Array[Func] (null)
     struct_gc_known: bool (false)
@@ -395,8 +396,8 @@ class Class {
                 this.type_resolving = false
                 throw .error
             }
-            this.type_resolving = false
             members.append_many(resolved.get_members() ?! this.exp.bug("Union has no alternatives"))
+            this.type_resolving = false
             each members as member {
                 if type_holds_inline(member, this) {
                     this.exp.error("'" + this.pretty_name() + "' cannot contain itself by value, as in '" + member.compat_display_name() + "': put it in a container such as 'Array[" + this.pretty_name() + "]'")
@@ -549,24 +550,6 @@ class Class {
 
     // Whether sizing this class now would need the layout of a union whose alternatives are
     // still being resolved, directly or through a struct field
-    fn size_blocked_by_resolving_union() bool {
-        return this.size_blocked_by_resolving_union_inner(Array[Class]{})
-    }
-
-    fn size_blocked_by_resolving_union_inner(seen: Array[Class]) bool {
-        if this.size_known || this.kind != CLASS_KIND.struct : return false
-        if seen.contains(this) : return false
-        seen.append(this)
-        each this.props as prop {
-            if prop.is_slice_data : continue
-            let t = prop.type.get_non_nullable()
-            let c = t.class ?! continue
-            if t.kind == TYPE.union && c.type_resolving : return true
-            if t.is_inline && c.kind == CLASS_KIND.struct && c.size_blocked_by_resolving_union_inner(seen) : return true
-        }
-        return false
-    }
-
     fn compute_body_size() u32 !Error {
         if this.size_known : return this.size
         // A class can be asked for its size before the pipeline reaches its own
@@ -758,49 +741,68 @@ class Class {
         // made every build pay for hundreds of classes it never calls into
         // Documentation lists every method of what it shows
         gclass.lazy_methods = this.ns.build.options.mode != BUILDTYPE.doc
-        b.push_instantiation(at, "while instantiating '" + gclass.display_name + "' here")
-        defer b.pop_instantiation()
-
-        parse_class_properties(gclass) !>
-        let documentation_placeholder = false
-        if this.ns.build.options.mode == BUILDTYPE.doc {
-            each gtypes as type {
-                if type.kind == TYPE.any && !type.custom_name.is_empty() {
-                    documentation_placeholder = true
-                    break
-                }
-            }
-        }
-        // A struct holding a union that is still resolving its alternatives (a recursive
-        // `union X: ... | Map[X]` reaching a struct of the map) is sized later, on first use
-        if !documentation_placeholder && !gclass.size_blocked_by_resolving_union() : gclass.compute_size() !>
-        // Hooks register while their signature is parsed; in a lazy specialization the other
-        // methods wait until they are used
-        each gclass.funcs as f {
-            // Hooks by flag or by name, and the iteration protocol, are found without a lookup
-            if !gclass.lazy_methods || isset(f.flags) || f.name == "gc_free" || func_is_named_hook(f.name) || f.name.starts_with("_") : parse_func_types(f) !>
-        }
-        each gclass.groups as g {
-            each g.funcs as f {
-                parse_func_types(f) !>
-            }
-        }
-        if !documentation_placeholder {
-            validate_interface_declaration(gclass) !>
-            resolve_class_interfaces(gclass) !>
-        }
-        if !documentation_placeholder && this.name == "HashMap" && this.ns.name == "core" {
-            let key_type = gtypes.get(0) ! at.bug("HashMap specialization is missing its key type")
-            validate_hashmap_key_type(key_type, at) !>
-        }
-        if !documentation_placeholder && this.name == "Weak" && this.ns.name == "gc" {
-            let target = gtypes.get(0) ! at.bug("Weak specialization is missing its target type")
-            if !target.is_gc_type() || target.is_nullable_type() {
-                at.error("Weak[T] requires a non-nullable class or array type, got: " + target.compat_display_name())
-            }
+        b.pipeline.parse_properties.append(gclass)
+        // After the initial class-layout stage, drain Pass 1 (properties/unions) then Pass 2/3
+        // (methods/sizing/checks) on the new specialization closure before returning. While already
+        // inside a Pass 1 or Pass 2/3 drain, the enclosing worklist drains `gclass` in pass order.
+        if b.class_props_stage_done && b.in_props_pass == 0 && b.in_methods_pass == 0 {
+            b.pipeline.drain_class_passes(false) !>
         }
 
         return gclass
+    }
+}
+
+// Pass 3 for generic specializations: runs after Pass 1 (properties/unions) and Pass 2
+// (methods and `#if`/`#error` guards) have completed for the current specialization closure.
+fn finalize_generic_class(gclass: Class) !Error {
+    if gclass.generic_finalized : return
+    gclass.generic_finalized = true
+    let base = gclass.generic_from ?! return
+    let gtypes = gclass.generic_types ?! return
+    let b = gclass.ns.build
+    let at = gclass.instantiated_at ?? gclass.exp
+
+    let prev_depth = b.generic_depth
+    b.generic_depth = gclass.generic_depth
+    b.push_instantiation(at, "while instantiating '" + gclass.display_name + "' here")
+    defer b.pop_instantiation()
+    defer func_restore_generic_depth(b, prev_depth)
+
+    let documentation_placeholder = false
+    if b.options.mode == BUILDTYPE.doc {
+        each gtypes as type {
+            if type.kind == TYPE.any && !type.custom_name.is_empty() {
+                documentation_placeholder = true
+                break
+            }
+        }
+    }
+    if !documentation_placeholder : gclass.compute_size() !>
+    // Hooks register while their signature is parsed; in a lazy specialization the other
+    // methods wait until they are used
+    each gclass.funcs as f {
+        // Hooks by flag or by name, and the iteration protocol, are found without a lookup
+        if !gclass.lazy_methods || isset(f.flags) || f.name == "gc_free" || func_is_named_hook(f.name) || f.name.starts_with("_") : parse_func_types(f) !>
+    }
+    each gclass.groups as g {
+        each g.funcs as f {
+            parse_func_types(f) !>
+        }
+    }
+    if !documentation_placeholder {
+        validate_interface_declaration(gclass) !>
+        resolve_class_interfaces(gclass) !>
+    }
+    if !documentation_placeholder && base.name == "HashMap" && base.ns.name == "core" {
+        let key_type = gtypes.get(0) ! at.bug("HashMap specialization is missing its key type")
+        validate_hashmap_key_type(key_type, at) !>
+    }
+    if !documentation_placeholder && base.name == "Weak" && base.ns.name == "gc" {
+        let target = gtypes.get(0) ! at.bug("Weak specialization is missing its target type")
+        if !target.is_gc_type() || target.is_nullable_type() {
+            at.error("Weak[T] requires a non-nullable class or array type, got: " + target.compat_display_name())
+        }
     }
 }
 
