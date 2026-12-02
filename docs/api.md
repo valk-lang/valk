@@ -3848,6 +3848,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + alt_svc: ?String
     // The address this listener binds to.
     ~ host: String
+    // Enables HTTP/1.1 on this listener. Set to `false` with `http2 = true` for a cleartext h2c-only listener.
+    + http1: bool
     // Enables HTTP/2 on this listener (ALPN with TLS, h2c prior knowledge without TLS).
     + http2: bool
     // Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
@@ -4204,7 +4206,7 @@ type RequestHandler (atomic fn(Request)(Response))
     + max_memory: uint
     // The largest accepted request body in bytes; 0 means no limit. Defaults to 2 MiB.
     + max_request_body_size: uint
-    // The largest accepted request head (request line and headers) in bytes; 0 means no limit. Defaults to 8 KiB.
+    // The largest accepted request head (request line and headers) in bytes; 0 means no limit. Defaults to 16 KiB.
     + max_request_header_size: uint
     // The combined size of the request bodies being received at once, over all connections, in bytes; 0 means no limit. Defaults to a quarter of `core.memory_limit`, so uploads alone cannot run the process out of memory.
     + max_server_wide_body_size: uint

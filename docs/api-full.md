@@ -12668,6 +12668,8 @@ Thrown by `parse_http` when HTTP/1.x bytes are not a valid request or response.
     + alt_svc: ?String
     // The address this listener binds to.
     ~ host: String
+    // Enables HTTP/1.1 on this listener. Set to `false` with `http2 = true` for a cleartext h2c-only listener.
+    + http1: bool
     // Enables HTTP/2 on this listener (ALPN with TLS, h2c prior knowledge without TLS).
     + http2: bool
     // Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
@@ -12702,6 +12704,10 @@ The `Alt-Svc` header advertised on TCP responses from this listener; `null` emit
 #### host
 
 The address this listener binds to.
+
+#### http1
+
+Enables HTTP/1.1 on this listener. Set to `false` with `http2 = true` for a cleartext h2c-only listener.
 
 #### http2
 
@@ -13864,7 +13870,7 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     + max_memory: uint
     // The largest accepted request body in bytes; 0 means no limit. Defaults to 2 MiB.
     + max_request_body_size: uint
-    // The largest accepted request head (request line and headers) in bytes; 0 means no limit. Defaults to 8 KiB.
+    // The largest accepted request head (request line and headers) in bytes; 0 means no limit. Defaults to 16 KiB.
     + max_request_header_size: uint
     // The combined size of the request bodies being received at once, over all connections, in bytes; 0 means no limit. Defaults to a quarter of `core.memory_limit`, so uploads alone cannot run the process out of memory.
     + max_server_wide_body_size: uint
@@ -14028,7 +14034,7 @@ Larger requests are answered with 413 and the connection is closed. Use
 #### max_request_header_size
 
 The largest accepted request head (request line and headers) in bytes; 0 means
-no limit. Defaults to 8 KiB.
+no limit. Defaults to 16 KiB.
 
 Larger requests are answered with 431 and the connection is closed.
 

@@ -1,5 +1,6 @@
 
 use core
+use fs
 use time
 use net
 use io
@@ -35,6 +36,7 @@ value SERVE_POOL_MAX (1024)
 value SERVE_IDLE_MAX (64)
 value SERVE_ACTIVE_MAX (4096)
 value H2_SERVE_POOL_MAX (32)
+value H2_SERVE_ACTIVE_MAX (256)
 value SPARE_CONNECTIONS (64)
 // How often a worker checks whether it went idle. It is idle when it allocated less than
 // IDLE_ALLOCATED since the last check; it then gives back memory when it held IDLE_RELEASE more
@@ -46,10 +48,12 @@ value IDLE_RELEASE (16 * 1024 * 1024)
 value IDLE_RETRY_MAX_MS (60_000)
 // A worker collects once dropped request bodies add up to this: they are garbage from then on,
 // and a burst of them would otherwise wait for the next collection on top of the new ones
-value BODY_GARBAGE_MAX (64 * 1024 * 1024)
-value LARGE_BODY_SIZE (1024 * 1024)
+value BODY_GARBAGE_MAX (32 * 1024 * 1024)
+value LARGE_BODY_SIZE (64 * 1024)
 // Above `max_memory`, how often a worker tries to free memory before it refuses requests
-value MEMORY_RELEASE_MS (250)
+value MEMORY_RELEASE_MS (1000)
+// Maximum concurrent io_uring direct-accept helper coroutines spawned during connection bursts
+value ACCEPT_BURST_HELPERS (15)
 
 #if URING
 // Side-event payloads of parked polls: the slot plus one, then its generation.
@@ -95,6 +99,9 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
         server: server
         now: time.mono_ms()
     }
+    #if OS == "linux"
+    worker.cgroup_mem_fd = open_cgroup_memory_fd()
+    #end
     #if URING
     // Plain connections live in this thread's io_uring table when `direct` is enabled;
     // even without `direct`, plain WebSockets use io_uring multishot recv + async send
@@ -163,6 +170,10 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
         waker.wake()
     }
     #if OS == "linux"
+    if worker.cgroup_mem_fd >= 0 {
+        ext.close(worker.cgroup_mem_fd)
+        worker.cgroup_mem_fd = -1
+    }
     if worker.watch_efd >= 0 {
         @unsafe
         let one: u64 = 1
@@ -245,6 +256,10 @@ class Worker {
     // The clock reading of the last `over_memory` check and its answer
     memory_checked_at: uint (uint.$max)
     memory_over: bool (false)
+    memory_body_over: bool (false)
+    cgroup_mem_fd: i32 (-1)
+    cgroup_mem_at: uint (uint.$max)
+    cgroup_mem_cached: uint (0)
     // Wakes of parked connections in the current rate window, when it started, and wakes per
     // second over the last one
     wake_window_count: uint (0)
@@ -329,8 +344,10 @@ class Worker {
     h2_idle_servers: Array[sync.Waker] (.{})
     h2_active_conn: ?H2Connection (null)
     h2_servers: uint (0)
+    h2_overflow_servers: uint (0)
     h2_runners: uint (0)
     h2_waking: uint (0)
+    accept_helpers: uint (0)
     // Set once the worker drained: the watcher of parked connections ends
     ended: bool (false)
 
@@ -354,13 +371,17 @@ class Worker {
         let sock = listener_worker_socket(listener, worker_id)
         let shared_listener = !isset(listener.extra_sockets)
         let use_direct = this.direct && !isset(listener.tls_context)
+        let burst: uint = 0
         while server.stopping == 0 {
             this.tick()
             if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) {
+                burst = 0
                 time.sleep_ms(1)
                 continue
             }
+            let before = this.now
             let netcon = this.accept(sock, use_direct) ! {
+                burst = 0
                 if server.stopping != 0 || E == .io(.closed) : break
                 if E == .io(.timeout) : continue
                 if E == .max_connections {
@@ -379,10 +400,51 @@ class Worker {
                 #end
             }
             this.handle(netcon, listener)
+            if use_direct && this.now - before <= 1 {
+                burst++
+                if burst >= 4 && this.accept_helpers < ACCEPT_BURST_HELPERS && server.stopping == 0 {
+                    this.accept_helpers++
+                    ++server.acceptors
+                    co this.accept_burst_helper(listener, sock, shared_listener)
+                }
+            } else {
+                burst = 0
+            }
         }
         if --server.acceptors == 0 {
             close_all_listeners(server.listeners)
         }
+    }
+
+    fn accept_burst_helper(listener: atomic ServerListenerData, sock: atomic net.TcpServer, shared_listener: bool) {
+        let server = this.server
+        while server.stopping == 0 {
+            if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) : break
+            let netcon = this.accept_burst(sock) ! break
+            this.handle(netcon, listener)
+        }
+        this.accept_helpers--
+        if --server.acceptors == 0 {
+            close_all_listeners(server.listeners)
+        }
+    }
+
+    fn accept_burst(sock: atomic net.TcpServer) net.TcpConnection !net.NetError {
+        #if URING
+        let ring = this.accept_ring()
+        let accepted = sock.accept_direct(100, ring) ! {
+            if E != .max_connections : throw E
+            while this.ring_connections.length <= ring : this.ring_connections.append(0)
+            this.ring_connections.set(ring, uint.$max / 2) _
+            throw E
+        }
+        if isset(accepted) {
+            while this.ring_connections.length <= ring : this.ring_connections.append(0)
+            this.ring_connections.set(ring, (this.ring_connections.get(ring) !? 0) + 1) _
+            return accepted
+        }
+        #end
+        return sock.accept(100) !>
     }
 
     fn accept(sock: atomic net.TcpServer, use_direct: bool) net.TcpConnection !net.NetError {
@@ -526,6 +588,13 @@ class Worker {
         #end
         this.add_client(http_con)
 
+        // Under high concurrency, park plain HTTP/1.1 connections directly into io_uring/epoll
+        // instead of spawning thousands of per-connection coroutine stacks
+        if this.parking && this.clients.length >= SERVE_POOL_MAX && !rejected && !isset(listener.tls_context) && listener.http1 {
+            http_con.init_plain()
+            if http_con.park() : return
+        }
+
         // The TLS handshake happens inside the coroutine, so a slow client
         // never stalls the acceptor
         co http_con.handle()
@@ -624,22 +693,59 @@ class Worker {
         this.idle_collections = gc.gc.collect_count
     }
 
+    // Process memory: higher of the GC heap and (inside a memory-capped Linux container)
+    // the cgroup's `memory.current`, which also accounts for kernel socket buffers.
+    fn used_memory(force: bool (false)) uint {
+        let used = gc.mem_usage_shared
+        #if OS == "linux"
+        if this.cgroup_mem_fd >= 0 {
+            if force || this.cgroup_mem_at == uint.$max || this.now - this.cgroup_mem_at >= SWEEP_MS {
+                this.cgroup_mem_at = this.now
+                this.cgroup_mem_cached = read_cgroup_memory(this.cgroup_mem_fd)
+            }
+            if this.cgroup_mem_cached > used : used = this.cgroup_mem_cached
+        }
+        #end
+        return used
+    }
+
     // See `Server.max_memory`. The process-wide count every thread updates is read once per
     // tick of the worker's clock
     fn over_memory() bool {
         let limit = this.server.max_memory
         if limit == 0 : return false
         if this.now == this.memory_checked_at : return this.memory_over
+        this.refresh_memory_state(limit)
+        return this.memory_over
+    }
+
+    // Lower watermark (3/4 of `max_memory`) used before reserving large request/response/WS
+    // buffers so small GETs keep answering 200 while body floods shed load well before OOM.
+    fn over_memory_body() bool {
+        let limit = this.server.max_memory
+        if limit == 0 : return false
+        if this.now == this.memory_checked_at : return this.memory_body_over
+        this.refresh_memory_state(limit)
+        return this.memory_body_over
+    }
+
+    fn refresh_memory_state(limit: uint) {
         this.memory_checked_at = this.now
-        this.memory_over = false
-        if gc.mem_usage_shared < limit : return false
+        let soft = limit / 4 * 3
+        let used = this.used_memory(false)
+        if used < soft {
+            this.memory_over = false
+            this.memory_body_over = false
+            return
+        }
         let now = time.mono_ms()
         if now - this.last_memory_release >= MEMORY_RELEASE_MS {
             this.last_memory_release = now
             gc.release_memory()
+            used = this.used_memory(true)
         }
-        this.memory_over = gc.mem_usage_shared >= limit
-        return this.memory_over
+        this.memory_over = used >= limit
+        this.memory_body_over = used >= soft
     }
 
     // A request's input storage of `size` bytes was dropped
@@ -648,6 +754,15 @@ class Worker {
         this.body_garbage += size
         if this.body_garbage < BODY_GARBAGE_MAX : return
         this.body_garbage = 0
+        let limit = this.server.max_memory
+        if limit > 0 && this.used_memory(false) >= limit / 2 {
+            let now = time.mono_ms()
+            if now - this.last_memory_release >= MEMORY_RELEASE_MS {
+                this.last_memory_release = now
+                gc.release_memory()
+                return
+            }
+        }
         gc.collect()
     }
 
@@ -1090,7 +1205,11 @@ class Worker {
                 co this.sweep_active()
             }
         }
-        this.ready.push_back(connection)
+        if this.ready.length >= 64 && !connection.served && !isset(connection.ws) && connection.recv_bytes > 0 && connection.recv_bytes < 1024 {
+            this.ready.push_front(connection)
+        } else {
+            this.ready.push_back(connection)
+        }
     }
 
     fn sweep_active() {
@@ -1293,7 +1412,7 @@ class Worker {
     }
 
     fn dispatch_h2(conn: H2Connection) {
-        if conn.ready_streams.length == 0 : return
+        if conn.ready_streams.length == 0 || conn.stalled_streams >= 4 : return
         this.enqueue_h2(conn)
         if this.h2_runners == 0 && this.h2_waking == 0 {
             this.wake_one_h2()
@@ -1317,6 +1436,8 @@ class Worker {
                 return
             }
         }
+        if this.h2_overflow_servers >= H2_SERVE_ACTIVE_MAX : return
+        this.h2_overflow_servers++
         this.h2_waking++
         co this.h2_serve_overflow()
     }
@@ -1336,13 +1457,17 @@ class Worker {
     fn h2_serve_overflow() {
         this.h2_waking--
         this.h2_serve_ready()
+        this.h2_overflow_servers--
+        if this.h2_ready.length > 0 && this.h2_runners == 0 && this.h2_waking == 0 {
+            this.wake_one_h2()
+        }
     }
 
     fn h2_runner_yielded() {
         this.h2_runners--
         let conn = this.h2_active_conn
         this.h2_active_conn = null
-        if isset(conn) : this.enqueue_h2_any(conn)
+        if isset(conn) && conn.stalled_streams < 4 : this.enqueue_h2_any(conn)
         if this.h2_ready.length > 0 && this.h2_runners == 0 && this.h2_waking == 0 {
             this.wake_one_h2()
         }
@@ -1354,7 +1479,7 @@ class Worker {
         while true {
             let conn = this.h2_ready.pop_front() ! break
             conn.in_h2_queue = false
-            while true {
+            while conn.stalled_streams < 4 {
                 let stream = conn.ready_streams.pop_front() ! break
                 this.h2_active_conn = conn
                 self_coro.on_yield_fn = worker_h2_on_yield
@@ -1368,7 +1493,7 @@ class Worker {
                 self_coro.on_yield_fn = null
                 self_coro.on_yield_arg = null
                 if conn.session.out_len() >= H2_WRITE_BATCH {
-                    if conn.ready_streams.length > 0 : this.h2_active_conn = conn
+                    if conn.ready_streams.length > 0 && conn.stalled_streams < 4 : this.h2_active_conn = conn
                     self_coro.on_yield_fn = worker_h2_on_yield
                     self_coro.on_yield_arg = this.@cast(ptr)
                     conn.flush()
@@ -1381,7 +1506,7 @@ class Worker {
                     self_coro.on_yield_arg = null
                 }
             }
-            if conn.ready_streams.length > 0 : this.enqueue_h2(conn)
+            if conn.ready_streams.length > 0 && conn.stalled_streams < 4 : this.enqueue_h2(conn)
             if conn.session.has_output() {
                 self_coro.on_yield_fn = worker_h2_on_yield
                 self_coro.on_yield_arg = this.@cast(ptr)
@@ -1519,6 +1644,58 @@ fn worker_h2_on_yield(arg: ptr) {
 fn worker_serve_on_yield(arg: ptr) {
     let worker = arg.@cast(Worker)
     worker.serve_runner_yielded()
+}
+
+// Opens the cgroup memory usage file when this process runs inside a memory-capped cgroup,
+// or returns -1 when no numeric cgroup limit applies.
+fn open_cgroup_memory_fd() i32 {
+    let best_limit: uint = uint.$max
+    let best_path = ""
+    let groups = fs.read("/proc/self/cgroup") !? ""
+    if groups.bytes > 0 {
+        each groups.split("\n") as line {
+            if !line.starts_with("0::") : continue
+            let path = line.range(3, line.bytes - 3).trim()
+            while true {
+                let max_text = fs.read("/sys/fs/cgroup" + path + "/memory.max") !? ""
+                let lim = max_text.trim().to_uint() !? uint.$max
+                if lim < best_limit {
+                    best_limit = lim
+                    best_path = "/sys/fs/cgroup" + path + "/memory.current"
+                }
+                let slash = path.last_index_of("/") ! break
+                if slash == 0 && path.bytes <= 1 : break
+                path = path.range(0, slash)
+            }
+        }
+    }
+    if best_path.bytes == 0 {
+        let v1_lim = (fs.read("/sys/fs/cgroup/memory/memory.limit_in_bytes") !? "").trim().to_uint() !? uint.$max
+        let total = core.memory_limit()
+        if v1_lim < uint.$max && total > 0 && v1_lim <= total {
+            best_path = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
+        }
+    }
+    if best_path.bytes == 0 : return -1
+    @unsafe
+    return ext.open(best_path.data_cstring, 0)
+}
+
+fn read_cgroup_memory(fd: i32) uint {
+    @unsafe
+    let buf: [u8 x 32] = @undefined
+    let n = ext.pread(fd, @ref(buf).@cast(ptr), 32, 0)
+    if n <= 0 : return 0
+    let val: uint = 0
+    let i: uint = 0
+    let len = n.to(uint)
+    while i < len {
+        let ch = buf[i]
+        if ch < '0' || ch > '9' : break
+        val = val * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return val
 }
 #end
 

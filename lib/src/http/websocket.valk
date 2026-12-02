@@ -102,6 +102,8 @@ value WS_GUID ("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
 value WS_INITIAL_READ_SIZE (2048)
 value WS_READ_SIZE (16384)
 value WS_DEFAULT_MAX_MESSAGE_SIZE (16 * 1024 * 1024)
+// Maximum fragments in a single fragmented message (RFC 6455 continuation bomb guard)
+value WS_MAX_FRAGMENTS (1024)
 // permessage-deflate defaults: the level, and the size below which messages go uncompressed
 value WS_COMPRESS_LEVEL (6)
 value WS_COMPRESS_MIN_SIZE (256)
@@ -173,6 +175,7 @@ fn ws_clear_pools() {
     - input_pos: uint (0)
     - read_size: uint (WS_INITIAL_READ_SIZE)
     - fragments: ByteBuffer (ByteBuffer.new(0))
+    - reserved_frag_bytes: uint (0)
     - output: ByteBuffer (ByteBuffer.new(0))
     // Decompressed messages; with `inflate_takeover` it keeps the last 32 KiB as history
     - inflated: ByteBuffer (ByteBuffer.new(0))
@@ -183,6 +186,7 @@ fn ws_clear_pools() {
     - inflate_takeover: bool (false)
     - message_compressed: bool (false)
     - fragment_opcode: uint (0)
+    - fragment_count: uint (0)
     - in_fragment: bool (false)
     - is_client: bool
     // A write owns the socket; others append to `queue`, which it sends next
@@ -974,15 +978,20 @@ fn ws_clear_pools() {
         } else {
             if opcode != WS_OP_CONTINUATION {
                 this.fragment_opcode = opcode
+                this.fragment_count = 0
                 this.in_fragment = true
                 this.message_compressed = rsv1
             }
             if !fin {
+                if ++this.fragment_count > WS_MAX_FRAGMENTS : this.fail(1009, "Too many fragments") !>
+                if !this.reserve_frag_bytes(payload.length) : this.fail(1009, "Message too large") !>
                 this.fragments.write(payload)
             } else {
                 this.in_fragment = false
+                this.fragment_count = 0
                 complete = true
                 if this.message_compressed {
+                    if !this.reserve_frag_bytes(payload.length) : this.fail(1009, "Message too large") !>
                     this.fragments.write(payload)
                     // Nobody reads the message during `close`: skip decompressing it
                     if isset(out) {
@@ -997,13 +1006,14 @@ fn ws_clear_pools() {
                         if inflated.size > 65536 : inflated.shrink_capacity(32768)
                     }
                 } else if this.fragments.length > 0 {
+                    if !this.reserve_frag_bytes(payload.length) : this.fail(1009, "Message too large") !>
                     this.fragments.write(payload)
                     this.deliver(out, this.fragments) !>
                 } else {
                     this.deliver(out, payload) !>
                 }
-                this.fragments.clear()
-                this.fragments.shrink_capacity(0)
+                this.fragments.release_storage()
+                this.release_frag_bytes()
             }
         }
 
@@ -1263,12 +1273,36 @@ fn ws_clear_pools() {
         throw .protocol
     }
 
+    - fn reserve_frag_bytes(added: uint) bool {
+        if added == 0 : return true
+        let worker = this.async_worker
+        if !isset(worker) : return true
+        if worker.over_memory_body() : return false
+        if !worker.take_body_room(added) : return false
+        this.reserved_frag_bytes += added
+        return true
+    }
+
+    - fn release_frag_bytes() {
+        let held = this.reserved_frag_bytes
+        if held == 0 : return
+        this.reserved_frag_bytes = 0
+        let worker = this.async_worker
+        if isset(worker) {
+            worker.give_body_room(held)
+            worker.body_dropped(held)
+        }
+    }
+
     fn finish() {
         if this.closed : return
         if !this.writing && this.queue.length > 0 : this.flush_deferred() ! {}
         this.closed = true
         // A pending write sends what was queued (such as a close frame) first
         while this.writing : time.sleep_ms(1)
+        this.fragments.release_storage()
+        this.inflated.release_storage()
+        this.release_frag_bytes()
         this.async_worker = null
         this.queue.clear()
         ws_give_buf(this.queue)
@@ -1279,8 +1313,6 @@ fn ws_clear_pools() {
         this.input.clear()
         this.input_pos = 0
         ws_give_buf(this.input)
-        this.fragments.release_storage()
-        this.inflated.release_storage()
         this.con.close() ! core.cleanup_warning("Failed to close WebSocket connection", __FILE__, __LINE__)
     }
 

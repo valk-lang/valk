@@ -80,6 +80,10 @@ class H3ServerConn {
     has_peer_control: bool (false)
     has_peer_qpack_enc: bool (false)
     has_peer_qpack_dec: bool (false)
+    has_max_push_id: bool (false)
+    max_push_id: u64 (0)
+    has_peer_goaway: bool (false)
+    peer_goaway_id: u64 (0)
     uni_streams: HashMap[u64, H3ServerUniStream] (.new(4))
     bidi_streams: HashMap[u64, H3ServerStream] (.new(16))
     next_goaway_id: u64 (0)
@@ -245,20 +249,12 @@ class H3ServerConn {
                     return false
                 }
                 this.has_peer_qpack_enc = true
-                let dropped = buf.length
-                buf.clear()
-                qst.on_recv_consumed(dropped)
-                return true
             } else if stype == H3_STREAM_QPACK_DECODER {
                 if this.has_peer_qpack_dec {
                     this.close_with_error(H3_ERR_STREAM_CREATION_ERROR)
                     return false
                 }
                 this.has_peer_qpack_dec = true
-                let dropped = buf.length
-                buf.clear()
-                qst.on_recv_consumed(dropped)
-                return true
             } else if stype == H3_STREAM_PUSH {
                 this.close_with_error(H3_ERR_STREAM_CREATION_ERROR)
                 return false
@@ -268,6 +264,62 @@ class H3ServerConn {
                 qst.on_recv_consumed(dropped)
                 return true
             }
+        }
+        if u.stream_type == H3_STREAM_QPACK_ENCODER {
+            // Server advertises QPACK max table capacity 0: only Set Capacity(0) is valid (RFC 9204 §4.3)
+            while pos < view.length {
+                let b = view[pos]
+                if (b & 0xe0) == 0x20 {
+                    let st_code, cap, next = qpack_try_read_prefixed_int(view, pos, 5)
+                    if st_code == 0 : break
+                    if st_code < 0 || cap > 0 {
+                        this.close_with_error(H3_ERR_QPACK_ENCODER_STREAM_ERROR)
+                        return false
+                    }
+                    pos = next
+                } else {
+                    this.close_with_error(H3_ERR_QPACK_ENCODER_STREAM_ERROR)
+                    return false
+                }
+            }
+            if pos > 0 {
+                if pos == buf.length : buf.clear()
+                else : buf.clear_range(0, pos)
+                qst.on_recv_consumed(pos)
+            }
+            return true
+        }
+        if u.stream_type == H3_STREAM_QPACK_DECODER {
+            // Server encoder Insert Count is always 0 (RFC 9204 §4.4)
+            while pos < view.length {
+                let b = view[pos]
+                if (b & 0xc0) == 0x40 {
+                    // Stream Cancellation (01xxxxxx)
+                    let st_code, _, next = qpack_try_read_prefixed_int(view, pos, 6)
+                    if st_code == 0 : break
+                    if st_code < 0 {
+                        this.close_with_error(H3_ERR_QPACK_DECODER_STREAM_ERROR)
+                        return false
+                    }
+                    pos = next
+                } else if (b & 0xc0) == 0x00 {
+                    // Insert Count Increment (00xxxxxx): 0 or > insert_count (0) is illegal
+                    let st_code, _, _ = qpack_try_read_prefixed_int(view, pos, 6)
+                    if st_code == 0 : break
+                    this.close_with_error(H3_ERR_QPACK_DECODER_STREAM_ERROR)
+                    return false
+                } else {
+                    // Section Acknowledgment (1xxxxxxx) with no dynamic field sections sent
+                    this.close_with_error(H3_ERR_QPACK_DECODER_STREAM_ERROR)
+                    return false
+                }
+            }
+            if pos > 0 {
+                if pos == buf.length : buf.clear()
+                else : buf.clear_range(0, pos)
+                qst.on_recv_consumed(pos)
+            }
+            return true
         }
         if u.stream_type != H3_STREAM_CONTROL {
             let dropped = buf.length
@@ -311,7 +363,40 @@ class H3ServerConn {
                 u.got_settings = true
                 if !this.parse_settings(payload) : return false
             } else if u.frame_type == H3_FRAME_GOAWAY {
+                let ok, gid, next = h3_varint_try_read(payload, 0)
+                if !ok || next != payload.length {
+                    this.close_with_error(H3_ERR_FRAME_ERROR)
+                    return false
+                }
+                if this.has_peer_goaway && gid > this.peer_goaway_id {
+                    this.close_with_error(H3_ERR_ID_ERROR)
+                    return false
+                }
+                this.has_peer_goaway = true
+                this.peer_goaway_id = gid
                 this.draining = true
+            } else if u.frame_type == H3_FRAME_MAX_PUSH_ID {
+                let ok, pid, next = h3_varint_try_read(payload, 0)
+                if !ok || next != payload.length {
+                    this.close_with_error(H3_ERR_FRAME_ERROR)
+                    return false
+                }
+                if this.has_max_push_id && pid < this.max_push_id {
+                    this.close_with_error(H3_ERR_ID_ERROR)
+                    return false
+                }
+                this.has_max_push_id = true
+                this.max_push_id = pid
+            } else if u.frame_type == H3_FRAME_CANCEL_PUSH {
+                let ok, pid, next = h3_varint_try_read(payload, 0)
+                if !ok || next != payload.length {
+                    this.close_with_error(H3_ERR_FRAME_ERROR)
+                    return false
+                }
+                if !this.has_max_push_id || pid > this.max_push_id {
+                    this.close_with_error(H3_ERR_ID_ERROR)
+                    return false
+                }
             }
         }
         if pos > 0 {
@@ -368,7 +453,7 @@ class H3ServerConn {
                 }
                 if ftype == H3_FRAME_HEADERS {
                     if st.got_trailers {
-                        st.reset(H3_ERR_FRAME_UNEXPECTED)
+                        this.close_with_error(H3_ERR_FRAME_UNEXPECTED)
                         return
                     }
                     if flen > header_limit {
@@ -377,7 +462,7 @@ class H3ServerConn {
                     }
                 } else if ftype == H3_FRAME_DATA {
                     if !st.got_headers || st.got_trailers {
-                        st.reset(H3_ERR_FRAME_UNEXPECTED)
+                        this.close_with_error(H3_ERR_FRAME_UNEXPECTED)
                         return
                     }
                 }

@@ -23,6 +23,17 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
     if stage == 0 {
         context.request_start = pos
         let index = input.index_of('\r', pos) ! {
+            if !is_response {
+                // Reject an overlong or non-token method as 400 rather than 431
+                let scan_end = length - pos > 64 ? pos + 64 : length
+                let si = pos
+                while si < scan_end && is_tchar(input[si]) : si++
+                if si < scan_end {
+                    if input[si] != ' ' : throw .invalid
+                } else if length - pos > 64 {
+                    throw .invalid
+                }
+            }
             if max_header_size > 0 && length - context.request_start > max_header_size : throw .http431
             throw .incomplete
         }
@@ -51,7 +62,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             let space1 = pos
             while space1 < index && is_tchar(@ptrv(p, u8, space1)) : space1++
             let method_len = space1 - pos
-            if method_len == 0 || space1 == index || @ptrv(p, u8, space1) != ' ' : throw .invalid
+            if method_len == 0 || method_len > 64 || space1 == index || @ptrv(p, u8, space1) != ' ' : throw .invalid
             let space2 = space1 + 1
             while space2 < index && @ptrv(p, u8, space2) != ' ' : space2++
             if space2 == index : throw .invalid
@@ -136,6 +147,9 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 }
             }
 
+            // Unsupported Transfer-Encoding (checked after all headers so TE+CL still yields 400)
+            if !is_response && context.unsupported_transfer_encoding : throw .not_implemented
+
             // Host header = required (HTTP/1.1 only; 1.0 predates it)
             if !is_response && !context.has_host && !context.http10 : throw .missing_host_header
 
@@ -212,13 +226,10 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 let value_start = colon + 1
                 while value_start < index && input[value_start].is_html_spacing() : value_start++
                 let value_len = index - value_start
-                let v = "chunked"
                 while value_len > 0 && input[value_start + value_len - 1].is_space_or_tab() : value_len--
                 let value = input.view(value_start, value_len)
-                // Compared over the exact remainder of the line: "chu" must not
-                // read 4 bytes of the next line, and "chunkedXX" must not
-                // prefix-match.
-                if value.equals_ignore_ascii_case(v) {
+                let te_kind = classify_transfer_codings(value, !is_response)
+                if te_kind == 1 {
                     context.chunked = true
                     context.body_data = input.view(context.body_start, 0)
                     // A Content-Length that arrived earlier must not linger: stage 2
@@ -226,12 +237,10 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                     // readable through the public context.
                     context.content_length = 0
                     context.body_expected = 0
-                } else if is_transfer_codings(value) {
-                    // A well formed list naming a coding we cannot decode: something
-                    // stacked before chunked, or no chunked at all. Ignoring it would
-                    // frame the body differently than the sender framed it, so this
-                    // is reported as a missing capability, not as bad syntax.
-                    throw .not_implemented
+                } else if te_kind == 2 {
+                    if is_response : throw .not_implemented
+                    // Defer 501 until end of headers so a conflicting Content-Length still yields 400
+                    context.unsupported_transfer_encoding = true
                 } else {
                     throw .invalid
                 }
@@ -274,6 +283,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 if context.chunk_trailers {
                     while true {
                         let t = input.index_of('\r', pos) ! {
+                            input.index_of('\n', pos) -> _ : throw .invalid
                             // A trailer line that never ends must not grow the input forever
                             if max_header_size > 0 && (context.header_size >= max_header_size || input.length - context.trailer_start > max_header_size - context.header_size) : throw .http431
                             throw .incomplete
@@ -295,6 +305,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 let chlen = context.chunk_bytes
                 if chlen == 0 {
                     let index = input.index_of('\r', pos) ! {
+                        input.index_of('\n', pos) -> _ : throw .invalid
                         // Nor may a chunk size line, whatever extensions it carries
                         if input.length - pos > CHUNK_LINE_LIMIT : throw .invalid
                         chunked_clear(input, context, keep, pos)
@@ -308,10 +319,12 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                     if input[index + 1] != '\n' : throw .invalid
                     let line = input.range(pos, index - pos)
                     if !is_header_value(line) : throw .invalid
-                    // Chunk extensions (";name=value", after optional whitespace) carry
-                    // nothing we use and are ignored (RFC 9112 7.1.1)
+                    // Validate chunk extensions per RFC 9112 §7.1.1 before stripping them
                     let ext = line.index_of_byte(';') !? line.bytes
-                    if ext < line.bytes : line = line.range(0, ext).rtrim(" ").rtrim("\t")
+                    if ext < line.bytes {
+                        if !is_chunk_ext(line.view(ext, line.bytes - ext)) : throw .invalid
+                        line = line.range(0, ext).rtrim(" ").rtrim("\t")
+                    }
                     // A chunk size is bare hex digits. The '+' and '0x'/'0X' forms
                     // that String.hex_to_uint also accepts are not legal on the wire,
                     // and a front-end would not read them as the same number.
@@ -639,34 +652,103 @@ fn is_host_value(value: local &[u8]) bool $inline {
     return is_reg_host(value)
 }
 
-// RFC 9112 §8.4.1:
-//   TEF             = #transfer-coding
-//   transfer-coding = token *( OWS ";" OWS token [ "=" parameter ] )
-// Parameters are checked loosely on purpose: the question being answered is
-// whether this names codings at all (400 if not) versus whether it names one
-// this server can decode (501 if not). A quoted-string parameter is not parsed,
-// so one containing a comma or a byte outside this set reads as bad syntax
-// instead of being mis-framed.
-fn is_transfer_codings(value: local &[u8]) bool $inline {
+// RFC 9112 §6.1 & §6.3:
+// Returns 0 for invalid syntax or illegal chunked placement (400),
+// 1 for plain "chunked", and 2 for well-formed unsupported codings (501).
+fn classify_transfer_codings(value: local &[u8], is_request: bool) int $inline {
     let len = value.length
     let i: uint = 0
+    let count: uint = 0
+    let chunked_count: uint = 0
+    let chunked_has_params = false
+    let last_is_chunked = false
     while true {
         while i < len && value[i].is_space_or_tab() : i++
-        let name = i
+        let name_start = i
         while i < len && is_tchar(value[i]) : i++
-        if i == name : return false
+        if i == name_start : return 0
+        let name = value.view(name_start, i - name_start)
+        let is_chunked = name.equals_ignore_ascii_case("chunked")
+        let has_params = false
         while i < len && value[i] != ',' {
             let ch = value[i]
-            if ch == ';' || ch == '=' || ch.is_space_or_tab() || is_tchar(ch) {
+            if ch == ';' {
+                has_params = true
+                i++
+            } else if ch == '=' || ch.is_space_or_tab() || is_tchar(ch) {
                 i++
             } else {
-                return false
+                return 0
             }
         }
-        if i == len : return true
+        count++
+        if is_chunked {
+            chunked_count++
+            if has_params : chunked_has_params = true
+        }
+        last_is_chunked = is_chunked
+        if i == len : break
         // The separator promises one more coding after it.
         i++
     }
+    if is_request {
+        // RFC 9112 §6.1: chunked MUST NOT be applied more than once
+        if chunked_count > 1 : return 0
+        // RFC 9112 §6.3: if chunked appears in a request and is not final, MUST respond 400
+        if chunked_count == 1 && !last_is_chunked : return 0
+    }
+    if count == 1 && last_is_chunked && !chunked_has_params : return 1
+    return 2
+}
+
+// RFC 9112 §7.1.1:
+//   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+//   chunk-ext-name = token
+//   chunk-ext-val  = token / quoted-string
+fn is_chunk_ext(ext: local &[u8]) bool {
+    let len = ext.length
+    let i: uint = 0
+    while i < len {
+        while i < len && ext[i].is_space_or_tab() : i++
+        if i == len : return true
+        if ext[i] != ';' : return false
+        i++
+        while i < len && ext[i].is_space_or_tab() : i++
+        let name_start = i
+        while i < len && is_tchar(ext[i]) : i++
+        if i == name_start : return false
+        while i < len && ext[i].is_space_or_tab() : i++
+        if i < len && ext[i] == '=' {
+            i++
+            while i < len && ext[i].is_space_or_tab() : i++
+            if i == len : return false
+            if ext[i] == '"' {
+                i++
+                let closed = false
+                while i < len {
+                    let ch = ext[i++]
+                    if ch == '"' {
+                        closed = true
+                        break
+                    }
+                    if ch == '\\' {
+                        if i >= len : return false
+                        let esc = ext[i++]
+                        if !(esc == '\t' || (esc >= 0x20 && esc != 0x7f)) : return false
+                    } else if !(ch == '\t' || (ch >= 0x20 && ch != 0x7f)) {
+                        return false
+                    }
+                }
+                if !closed : return false
+            } else {
+                let val_start = i
+                while i < len && is_tchar(ext[i]) : i++
+                if i == val_start : return false
+            }
+            while i < len && ext[i].is_space_or_tab() : i++
+        }
+    }
+    return true
 }
 
 fn is_tchar(ch: u8) bool $inline {
