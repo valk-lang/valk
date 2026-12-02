@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.5
+
 + Release 0.10.4
 + Standard library (`http`): added zero-downtime TLS certificate and private key hot-reload across HTTPS, HTTP/2, and HTTP/3 via `reload_tls()` and automatic file-change polling via `tls_reload_interval_ms` on `http.Server` and `http.Listener`
 
