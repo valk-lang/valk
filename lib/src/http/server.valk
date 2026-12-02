@@ -319,14 +319,102 @@ class ServerQuicLink {
     next: ?atomic ServerQuicLink
 }
 
+struct TlsFileStamp {
+    valid: bool (false)
+    size: uint (0)
+    modified_time: uint (0)
+    changed_time: uint (0)
+    inode: uint (0)
+}
+
+fn tls_file_stamp(path: String) TlsFileStamp {
+    let info = fs.stat(path) ! return TlsFileStamp {}
+    return TlsFileStamp {
+        valid: true
+        size: info.size
+        modified_time: info.modified_time
+        changed_time: info.changed_time
+        inode: info.inode
+    }
+}
+
+fn tls_stamp_same(a: TlsFileStamp, b: TlsFileStamp) bool {
+    return a.valid && b.valid && a.size == b.size && a.modified_time == b.modified_time && a.changed_time == b.changed_time && a.inode == b.inode
+}
+
+class TlsReloadState {
+    cert_file: String
+    key_file: String
+    min_version: net.TlsVersion
+    cipher_list: ?String
+    cipher_suites: ?String
+    client_ca_file: ?String
+    client_ca_required: bool
+    http2: bool
+    cert_stamp: TlsFileStamp
+    key_stamp: TlsFileStamp
+}
+
 class ServerListenerData {
     socket: atomic net.TcpServer
     extra_sockets: ?atomic ServerSocketLink (null)
     tls_context: ?atomic net.SslServerContext (null)
+    tls_reload: ?atomic core.Lock[TlsReloadState] (null)
+    tls_reload_interval_ms: uint (0)
     http2: bool (false)
     alt_svc: String ("")
     quic_listeners: ?atomic ServerQuicLink (null)
     next: ?atomic ServerListenerData (null)
+}
+
+// Rebuilds `listener.tls_context` from its configured certificate and key files.
+// When `only_if_changed` is true, returns false if neither file's metadata changed.
+fn reload_listener_tls(listener: atomic ServerListenerData, only_if_changed: bool) bool !HttpError {
+    let state_lock = listener.tls_reload ?! throw .net(.init)
+    let cert_file = ""
+    let key_file = ""
+    let min_version = net.TlsVersion.tls_1_2
+    let cipher_list: ?String = null
+    let cipher_suites: ?String = null
+    let client_ca_file: ?String = null
+    let client_ca_required = true
+    let http2 = false
+    let prev_cert = TlsFileStamp {}
+    let prev_key = TlsFileStamp {}
+    lock state_lock as s {
+        cert_file = s.cert_file
+        key_file = s.key_file
+        min_version = s.min_version
+        cipher_list = s.cipher_list
+        cipher_suites = s.cipher_suites
+        client_ca_file = s.client_ca_file
+        client_ca_required = s.client_ca_required
+        http2 = s.http2
+        prev_cert = s.cert_stamp
+        prev_key = s.key_stamp
+    }
+
+    // Stat before reading so a rename arriving mid-load triggers one more check rather than being missed
+    let next_cert = tls_file_stamp(cert_file)
+    let next_key = tls_file_stamp(key_file)
+    if only_if_changed {
+        if !next_cert.valid || !next_key.valid : return false
+        if tls_stamp_same(prev_cert, next_cert) && tls_stamp_same(prev_key, next_key) : return false
+    }
+
+    let ctx = net.SslServerContext.new(cert_file, key_file, min_version, cipher_list, cipher_suites) !>
+    if isset(client_ca_file) : ctx.set_client_ca(client_ca_file, client_ca_required) !>
+    if http2 {
+        @unsafe
+        net.SSL_CTX_set_alpn_select_cb(ctx.ctx, h2_alpn_select, null)
+    }
+
+    lock state_lock as s {
+        listener.tls_context = ctx
+        s.cert_stamp = next_cert
+        s.key_stamp = next_key
+    }
+    return true
 }
 
 fn start_extra_worker(server: atomic ServerWorkerData, wid: uint) bool {
@@ -397,9 +485,14 @@ fn bind_listener(
     tls_context: ?atomic net.SslServerContext,
     tls_cert_file: String,
     tls_key_file: String,
+    tls_min_version: net.TlsVersion,
+    tls_cipher_list: ?String,
     tls_cipher_suites: ?String,
     tls_client_ca_file: ?String,
     tls_client_ca_required: bool,
+    tls_cert_stamp: TlsFileStamp,
+    tls_key_stamp: TlsFileStamp,
+    tls_reload_interval_ms: uint,
     http2: bool,
     http3: bool,
     alt_svc: ?String,
@@ -477,10 +570,34 @@ fn bind_listener(
         alt_svc_val = "h3=\":" + bound_port + "\"; ma=86400"
     }
 
+    let tls_reload: ?atomic core.Lock[TlsReloadState] = null
+    if isset(tls_context) && tls_cert_file.bytes > 0 && tls_key_file.bytes > 0 {
+        let state = TlsReloadState {
+            cert_file: tls_cert_file
+            key_file: tls_key_file
+            min_version: tls_min_version
+            cipher_list: tls_cipher_list
+            cipher_suites: tls_cipher_suites
+            client_ca_file: tls_client_ca_file
+            client_ca_required: tls_client_ca_required
+            http2: http2
+            cert_stamp: tls_cert_stamp
+            key_stamp: tls_key_stamp
+        }
+        tls_reload = core.Lock[TlsReloadState].new(state) ! {
+            socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
+            close_extra_sockets(extra_sockets)
+            close_quic_listeners(h3_listeners)
+            throw .net(.init)
+        }
+    }
+
     return ServerListenerData {
         socket: socket
         extra_sockets: extra_sockets
         tls_context: tls_context
+        tls_reload: tls_reload
+        tls_reload_interval_ms: isset(tls_reload) ? tls_reload_interval_ms : 0
         http2: http2
         alt_svc: alt_svc_val
         quic_listeners: h3_listeners
@@ -612,12 +729,20 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
     /// The `Alt-Svc` header advertised on TCP responses from this listener; `null` emits
     /// `h3=":<port>"; ma=86400` when `http3` is enabled.
     + alt_svc: ?String (null)
+    /// How often to check the TLS certificate and private key files on disk and reload them
+    /// without dropping connections, in milliseconds; 0 disables automatic reloading.
+    + tls_reload_interval_ms: uint (0)
     - tls_context: ?atomic net.SslServerContext (null)
+    - bound: ?atomic ServerListenerData (null)
     - tls_cert_file: String ("")
     - tls_key_file: String ("")
+    - tls_min_version: net.TlsVersion (net.TlsVersion.tls_1_2)
+    - tls_cipher_list: ?String (null)
     - tls_cipher_suites: ?String (null)
     - tls_client_ca_file: ?String (null)
     - tls_client_ca_required: bool (true)
+    - tls_cert_stamp: TlsFileStamp (.{})
+    - tls_key_stamp: TlsFileStamp (.{})
 
     /// Serves this listener over TLS with the given PEM certificate and private key files.
     + fn tls(
@@ -627,6 +752,8 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         cipher_list: ?String (null),
         cipher_suites: ?String (null)
     ) !HttpError {
+        let cert_stamp = tls_file_stamp(certificate_file)
+        let key_stamp = tls_file_stamp(private_key_file)
         this.tls_context = net.SslServerContext.new(
             certificate_file,
             private_key_file,
@@ -636,7 +763,11 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         ) !>
         this.tls_cert_file = certificate_file
         this.tls_key_file = private_key_file
+        this.tls_min_version = min_version
+        this.tls_cipher_list = cipher_list
         this.tls_cipher_suites = cipher_suites
+        this.tls_cert_stamp = cert_stamp
+        this.tls_key_stamp = key_stamp
     }
 
     /// Asks clients on this listener for a certificate leading to a CA in `ca_file` (mTLS).
@@ -645,6 +776,34 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         context.set_client_ca(ca_file, required) !>
         this.tls_client_ca_file = ca_file
         this.tls_client_ca_required = required
+    }
+
+    /// Reloads this listener's TLS certificate and private key from disk without dropping
+    /// active connections.
+    ///
+    /// Keeps serving the previous certificate if the files cannot be loaded or do not match.
+    /// Throws `init` before `tls` is configured, and `ssl` when OpenSSL rejects the new files.
+    + fn reload_tls() !HttpError {
+        let bound = this.bound
+        if isset(bound) {
+            reload_listener_tls(bound, false) !>
+            return
+        }
+        if !isset(this.tls_context) : throw .net(.init)
+        let cert_stamp = tls_file_stamp(this.tls_cert_file)
+        let key_stamp = tls_file_stamp(this.tls_key_file)
+        let ctx = net.SslServerContext.new(
+            this.tls_cert_file,
+            this.tls_key_file,
+            this.tls_min_version,
+            this.tls_cipher_list,
+            this.tls_cipher_suites
+        ) !>
+        let ca = this.tls_client_ca_file
+        if isset(ca) : ctx.set_client_ca(ca, this.tls_client_ca_required) !>
+        this.tls_context = ctx
+        this.tls_cert_stamp = cert_stamp
+        this.tls_key_stamp = key_stamp
     }
 }
 
@@ -663,6 +822,7 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
     /// The port the server listens on.
     ~ port: u16
     - tls_context: ?atomic net.SslServerContext
+    - primary_bound: ?atomic ServerListenerData (null)
     // Set by `start()`; a Server runs once
     - run: ?atomic ServerWorkerData (null)
     // A shutdown requested before `start()` got going, applied when it does
@@ -679,9 +839,16 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
     direct_handler: ?DirectHandler (null)
     - tls_cert_file: String ("")
     - tls_key_file: String ("")
+    - tls_min_version: net.TlsVersion (net.TlsVersion.tls_1_2)
+    - tls_cipher_list: ?String (null)
     - tls_cipher_suites: ?String (null)
     - tls_client_ca_file: ?String (null)
     - tls_client_ca_required: bool (true)
+    - tls_cert_stamp: TlsFileStamp (.{})
+    - tls_key_stamp: TlsFileStamp (.{})
+    /// How often to check the primary listener's TLS certificate and private key files on disk
+    /// and reload them without dropping connections, in milliseconds; 0 disables automatic reloading.
+    + tls_reload_interval_ms: uint (0)
     - extra_listeners: Array[Listener] (.{})
     -+ static_dirs: Array[String] (.{})
     -+ static_indexes: Array[String] (.{})
@@ -863,6 +1030,8 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         cipher_list: ?String (null),
         cipher_suites: ?String (null)
     ) !HttpError {
+        let cert_stamp = tls_file_stamp(certificate_file)
+        let key_stamp = tls_file_stamp(private_key_file)
         this.tls_context = net.SslServerContext.new(
             certificate_file,
             private_key_file,
@@ -872,7 +1041,11 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         ) !>
         this.tls_cert_file = certificate_file
         this.tls_key_file = private_key_file
+        this.tls_min_version = min_version
+        this.tls_cipher_list = cipher_list
         this.tls_cipher_suites = cipher_suites
+        this.tls_cert_stamp = cert_stamp
+        this.tls_key_stamp = key_stamp
     }
 
     /// Asks every client for a certificate that leads to a CA in the PEM file `ca_file`
@@ -887,6 +1060,34 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         context.set_client_ca(ca_file, required) !>
         this.tls_client_ca_file = ca_file
         this.tls_client_ca_required = required
+    }
+
+    /// Reloads the primary listener's TLS certificate and private key from disk without dropping
+    /// active connections.
+    ///
+    /// Keeps serving the previous certificate if the files cannot be loaded or do not match.
+    /// Throws `init` before `tls` is configured, and `ssl` when OpenSSL rejects the new files.
+    + fn reload_tls() !HttpError {
+        let bound = this.primary_bound
+        if isset(bound) {
+            reload_listener_tls(bound, false) !>
+            return
+        }
+        if !isset(this.tls_context) : throw .net(.init)
+        let cert_stamp = tls_file_stamp(this.tls_cert_file)
+        let key_stamp = tls_file_stamp(this.tls_key_file)
+        let ctx = net.SslServerContext.new(
+            this.tls_cert_file,
+            this.tls_key_file,
+            this.tls_min_version,
+            this.tls_cipher_list,
+            this.tls_cipher_suites
+        ) !>
+        let ca = this.tls_client_ca_file
+        if isset(ca) : ctx.set_client_ca(ca, this.tls_client_ca_required) !>
+        this.tls_context = ctx
+        this.tls_cert_stamp = cert_stamp
+        this.tls_key_stamp = key_stamp
     }
 
     /// Stops accepting connections and gives in-flight requests `timeout_ms` to finish.
@@ -960,9 +1161,14 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
             this.tls_context,
             this.tls_cert_file,
             this.tls_key_file,
+            this.tls_min_version,
+            this.tls_cipher_list,
             this.tls_cipher_suites,
             this.tls_client_ca_file,
             this.tls_client_ca_required,
+            this.tls_cert_stamp,
+            this.tls_key_stamp,
+            this.tls_reload_interval_ms,
             this.http2,
             this.http3,
             this.alt_svc,
@@ -970,6 +1176,7 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
             this.show_info,
             count
         ) !>
+        this.primary_bound = primary
         let listeners_head = primary
         let listener_count: uint = 1
         let has_plain = !isset(this.tls_context)
@@ -981,9 +1188,14 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
                 extra.tls_context,
                 extra.tls_cert_file,
                 extra.tls_key_file,
+                extra.tls_min_version,
+                extra.tls_cipher_list,
                 extra.tls_cipher_suites,
                 extra.tls_client_ca_file,
                 extra.tls_client_ca_required,
+                extra.tls_cert_stamp,
+                extra.tls_key_stamp,
+                extra.tls_reload_interval_ms,
                 extra.http2,
                 extra.http3,
                 extra.alt_svc,
@@ -996,6 +1208,7 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
                 close_all_quic(listeners_head)
                 throw E
             }
+            extra.bound = bound
             listeners_head = bound
             listener_count++
             if !isset(extra.tls_context) : has_plain = true

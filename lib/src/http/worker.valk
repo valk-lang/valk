@@ -146,8 +146,14 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
         l = l.next
     }
 
+    let reload_task: ?co() = null
+    if worker_id == 0 && has_tls_reload(server.listeners) {
+        reload_task = co tls_reload_loop(server)
+    }
+
     worker.accept_loop(server.listeners, worker_id)
     each accept_tasks as task : await task
+    if isset(reload_task) : await reload_task
     worker.drain()
     each h3_tasks as task : await task
     worker.return_body_room()
@@ -174,6 +180,62 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
 // others accept, so a few long-lived connections do not end up on one thread
 fn worker_may_accept(own: uint, total: uint, workers: uint) bool {
     return (own + 1) * workers <= total + workers + total / 8
+}
+
+fn has_tls_reload(listeners: atomic ServerListenerData) bool {
+    let l: ?atomic ServerListenerData = listeners
+    while isset(l) {
+        if l.tls_reload_interval_ms > 0 && isset(l.tls_reload) : return true
+        l = l.next
+    }
+    return false
+}
+
+// Periodically checks watched TLS listeners for updated certificate/key files on disk
+// and swaps their SslServerContext atomically without dropping active connections.
+fn tls_reload_loop(server: atomic ServerWorkerData) {
+    let watched = Array[atomic ServerListenerData].new()
+    let next_at = Array[uint].new()
+    let now = time.mono_ms()
+    let l: ?atomic ServerListenerData = server.listeners
+    while isset(l) {
+        if l.tls_reload_interval_ms > 0 && isset(l.tls_reload) {
+            watched.append(l)
+            next_at.append(now + l.tls_reload_interval_ms)
+        }
+        l = l.next
+    }
+    if watched.length == 0 : return
+
+    let sleep_ch: ?atomic sync.Channel[bool] = sync.Channel[bool].new(1) !? null
+    while server.stopping == 0 {
+        let cur = time.mono_ms()
+        let earliest = uint.$max
+        each next_at as due {
+            if due < earliest : earliest = due
+        }
+        if earliest > cur {
+            let wait_ms = earliest - cur
+            if isset(sleep_ch) {
+                sleep_ch.recv(wait_ms, server.stop) ! {}
+            } else {
+                time.sleep_ms(wait_ms < 50 ? wait_ms : 50)
+            }
+            if server.stopping != 0 : break
+        }
+        let check_now = time.mono_ms()
+        each watched as listener, idx {
+            let due = next_at.get(idx) !? 0
+            if due > check_now : continue
+            let interval = listener.tls_reload_interval_ms
+            let delay = interval
+            reload_listener_tls(listener, true) ! {
+                // Retry soon when caught mid-swap between replacing the cert and key files
+                if delay > 100 : delay = 100
+            }
+            next_at.set(idx, check_now + delay) ! {}
+        }
+    }
 }
 
 class Worker {

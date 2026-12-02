@@ -797,3 +797,109 @@ test "HTTP server: multi-listener serves HTTP/1.1, h2c, HTTPS/H2 and HTTP/3 on s
     assert(server.shutdown(2000))
     await running !!
 }
+
+fn tls_write_pair(cert_dst: String, key_dst: String, cert_src: String, key_src: String) {
+    let cert_bytes = fs.read(cert_src) !!
+    let key_bytes = fs.read(key_src) !!
+    fs.write(cert_dst, cert_bytes) !!
+    fs.write(key_dst, key_bytes) !!
+}
+
+fn tls_probe_fp(port: u16, expected_fp: String) bool {
+    let opts = http.Options {
+        verify_tls_cert: false
+        certificate_sha256: expected_fp
+        timeout_ms: 2000 * TIME_SCALE
+    }
+    let res = http.get("https://127.0.0.1:" + port + "/check", opts) ! return false
+    return res.status == 200
+}
+
+test "HTTPS server: TLS certificate hot reload (manual and automatic)" {
+    let fp_a = tls_cert_sha256()
+    let fp_b = "b4580d34c4fc1330f955c0f87f6ce02e81e6c74ea03788046016f073b8b86025"
+    let dir = fs.add(fs.temp_dir(), "valk-tls-reload-" + String.random(8))
+    fs.create_dir(dir) !!
+    defer { fs.delete_all(dir) _ }
+
+    let manual_cert = fs.add(dir, "manual.crt")
+    let manual_key = fs.add(dir, "manual.key")
+    let auto_cert = fs.add(dir, "auto.crt")
+    let auto_key = fs.add(dir, "auto.key")
+    tls_write_pair(manual_cert, manual_key, tls_cert_path(), tls_key_path())
+    tls_write_pair(auto_cert, auto_key, tls_cert_path(), tls_key_path())
+
+    let handler: atomic fn(http.Request)(http.Response) = fn(req: http.Request) http.Response {
+        return http.Response.text("ok:" + req.path)
+    }
+    let server = http.Server.new("127.0.0.1", 19725, handler)
+    server.tls(manual_cert, manual_key) !!
+
+    let auto_listener = server.add_listener("127.0.0.1", 19726)
+    auto_listener.tls(auto_cert, auto_key) !!
+    auto_listener.tls_reload_interval_ms = 50
+
+    let running = co server.start(2)
+    defer {
+        server.shutdown(2000)
+        await running _
+    }
+    time.sleep_ms(30)
+
+    // Both listeners start on pair A
+    assert(tls_probe_fp(19725, fp_a))
+    assert(tls_probe_fp(19726, fp_a))
+
+    // Manual reload: mismatched cert/key fails cleanly without disturbing active cert
+    fs.write(manual_cert, fs.read(tls_asset("tls-client-cert.pem")) !!) !!
+    let mismatch_failed = false
+    server.reload_tls() ! { mismatch_failed = true }
+    assert(mismatch_failed)
+    assert(tls_probe_fp(19725, fp_a))
+
+    // Complete swap and reload manually -> serves pair B
+    fs.write(manual_key, fs.read(tls_asset("tls-client-key.pem")) !!) !!
+    server.reload_tls() !!
+    assert(tls_probe_fp(19725, fp_b))
+    assert(!tls_probe_fp(19725, fp_a))
+
+    // Automatic reload on extra listener: keep an established connection open across swap
+    let keepalive = http.Client.new()
+    let ka_opts = http.Options { verify_tls_cert: false, timeout_ms: 2000 * TIME_SCALE }
+    assert((keepalive.get("https://127.0.0.1:19726/before", ka_opts) !!).status == 200)
+
+    // Simulate non-atomic rotation: write new cert first, wait past one poll tick, then write key
+    fs.write(auto_cert, fs.read(tls_asset("tls-client-cert.pem")) !!) !!
+    time.sleep_ms(80)
+    // Old cert keeps answering during the mismatch window
+    assert(tls_probe_fp(19726, fp_a))
+    fs.write(auto_key, fs.read(tls_asset("tls-client-key.pem")) !!) !!
+
+    let rotated = false
+    let tries: uint = 0
+    while tries < 40 {
+        if tls_probe_fp(19726, fp_b) {
+            rotated = true
+            break
+        }
+        time.sleep_ms(50)
+        tries++
+    }
+    assert(rotated)
+    assert((keepalive.get("https://127.0.0.1:19726/after", ka_opts) !!).status == 200)
+
+    // Rotate back to pair A automatically
+    tls_write_pair(auto_cert, auto_key, tls_cert_path(), tls_key_path())
+    let restored = false
+    tries = 0
+    while tries < 40 {
+        if tls_probe_fp(19726, fp_a) {
+            restored = true
+            break
+        }
+        time.sleep_ms(50)
+        tries++
+    }
+    assert(restored)
+    keepalive.close()
+}
