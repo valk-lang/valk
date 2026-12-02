@@ -3717,8 +3717,7 @@ Does nothing when the mutex is not locked.
 
 A stack of plain values in one manually allocated block, for recycling items.
 
-`get` returns the most recently added item. `T` cannot contain GC references: `add`
-fails to compile for such a type.
+`get` returns the most recently added item. `T` cannot contain GC references.
 
 #### count
 
@@ -12675,7 +12674,11 @@ Thrown by `parse_http` when HTTP/1.x bytes are not a valid request or response.
     + http3: bool
     // The port this listener binds to.
     ~ port: u16
+    // How often to check the TLS certificate and private key files on disk and reload them without dropping connections, in milliseconds; 0 disables automatic reloading.
+    + tls_reload_interval_ms: uint
 
+    // Reloads this listener's TLS certificate and private key from disk without dropping active connections.
+    + fn reload_tls() void !HttpError
     // Serves this listener over TLS with the given PEM certificate and private key files.
     + fn tls(certificate_file: String, private_key_file: String, min_version: TlsVersion (net.TlsVersion.tls_1_2), cipher_list: ?String (null), cipher_suites: ?String (null)) void !HttpError
     // Asks clients on this listener for a certificate leading to a CA in `ca_file` (mTLS).
@@ -12711,6 +12714,19 @@ Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
 #### port
 
 The port this listener binds to.
+
+#### tls_reload_interval_ms
+
+How often to check the TLS certificate and private key files on disk and reload them
+without dropping connections, in milliseconds; 0 disables automatic reloading.
+
+#### reload_tls
+
+Reloads this listener's TLS certificate and private key from disk without dropping
+active connections.
+
+Keeps serving the previous certificate if the files cannot be loaded or do not match.
+Throws `init` before `tls` is configured, and `ssl` when OpenSSL rejects the new files.
 
 #### tls
 
@@ -13864,6 +13880,8 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     + stop_on_signal: bool
     // How long in-flight requests may take after a stop signal, in milliseconds.
     + stop_on_signal_timeout_ms: uint
+    // How often to check the primary listener's TLS certificate and private key files on disk and reload them without dropping connections, in milliseconds; 0 disables automatic reloading.
+    + tls_reload_interval_ms: uint
     // Whether WebSocket upgrades accept the permessage-deflate extension (RFC 7692) when the client offers it. Off by default: compression saves bandwidth but costs CPU per message. `WebSocket.upgrade` and `send_websocket` can choose per endpoint.
     + websocket_compression: bool
     // The DEFLATE level messages are compressed with, from 1 (fastest) to 9 (smallest); 0 sends them uncompressed. Defaults to 6.
@@ -13883,6 +13901,8 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     + fn handle(handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
     // Creates a server for `host` and `port`; nothing is opened until `start`.
     + static fn new(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response) (handler_default)) Server
+    // Reloads the primary listener's TLS certificate and private key from disk without dropping active connections.
+    + fn reload_tls() void !HttpError
     // Stops accepting connections and gives in-flight requests `timeout_ms` to finish.
     + fn request_shutdown(timeout_ms: uint (5000)) void
     // Sets the largest accepted request body in bytes for requests whose path matches `route_prefix`; 0 means no limit.
@@ -14052,6 +14072,11 @@ connections.
 
 How long in-flight requests may take after a stop signal, in milliseconds.
 
+#### tls_reload_interval_ms
+
+How often to check the primary listener's TLS certificate and private key files on disk
+and reload them without dropping connections, in milliseconds; 0 disables automatic reloading.
+
 #### websocket_compression
 
 Whether WebSocket upgrades accept the permessage-deflate extension (RFC 7692) when the
@@ -14133,6 +14158,14 @@ Creates a server for `host` and `port`; nothing is opened until `start`.
 
 `handler` is a regular or a direct handler, see `handle`. The default handler
 answers every request with "Hello world!".
+
+#### reload_tls
+
+Reloads the primary listener's TLS certificate and private key from disk without dropping
+active connections.
+
+Keeps serving the previous certificate if the files cannot be loaded or do not match.
+Throws `init` before `tls` is configured, and `ssl` when OpenSSL rejects the new files.
 
 #### request_shutdown
 
@@ -18996,8 +19029,8 @@ Thrown by the `signal` functions.
 
 Returns a channel that receives `true` once, `ms` milliseconds from now.
 
-Use it with `select` for a deadline. The timer is a coroutine on the calling thread, so it
-only fires while that thread keeps running its coroutines. Throws `init` when the channel
+Use it with `select` for a deadline. The timer runs on the calling thread's event loop, so
+it only fires while that thread keeps running its coroutines. Throws `init` when the channel
 cannot be created.
 
 ### select
@@ -19018,7 +19051,7 @@ if ready == 0 : handle(jobs.try_recv() ! continue)
 
 Returns a `Ticker` whose channel receives every `interval_ms` milliseconds until `stop`.
 
-Like `after`, the ticker is a coroutine on the calling thread. Throws `init` when the
+Like `after`, the ticker runs on the calling thread's event loop. Throws `init` when the
 channel cannot be created.
 
 ## Classes for 'sync'
@@ -19106,8 +19139,8 @@ calling thread.
 
 Cancels the token after `ms` milliseconds.
 
-The timer is a coroutine started on the calling thread, so it only fires while that
-thread keeps running its coroutines.
+The timer runs on the calling thread's event loop, so it only fires while that thread
+keeps running its coroutines.
 
 #### child
 

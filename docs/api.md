@@ -3854,7 +3854,11 @@ type RequestHandler (atomic fn(Request)(Response))
     + http3: bool
     // The port this listener binds to.
     ~ port: u16
+    // How often to check the TLS certificate and private key files on disk and reload them without dropping connections, in milliseconds; 0 disables automatic reloading.
+    + tls_reload_interval_ms: uint
 
+    // Reloads this listener's TLS certificate and private key from disk without dropping active connections.
+    + fn reload_tls() void !HttpError
     // Serves this listener over TLS with the given PEM certificate and private key files.
     + fn tls(certificate_file: String, private_key_file: String, min_version: TlsVersion (net.TlsVersion.tls_1_2), cipher_list: ?String (null), cipher_suites: ?String (null)) void !HttpError
     // Asks clients on this listener for a certificate leading to a CA in `ca_file` (mTLS).
@@ -4216,6 +4220,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + stop_on_signal: bool
     // How long in-flight requests may take after a stop signal, in milliseconds.
     + stop_on_signal_timeout_ms: uint
+    // How often to check the primary listener's TLS certificate and private key files on disk and reload them without dropping connections, in milliseconds; 0 disables automatic reloading.
+    + tls_reload_interval_ms: uint
     // Whether WebSocket upgrades accept the permessage-deflate extension (RFC 7692) when the client offers it. Off by default: compression saves bandwidth but costs CPU per message. `WebSocket.upgrade` and `send_websocket` can choose per endpoint.
     + websocket_compression: bool
     // The DEFLATE level messages are compressed with, from 1 (fastest) to 9 (smallest); 0 sends them uncompressed. Defaults to 6.
@@ -4235,6 +4241,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + fn handle(handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
     // Creates a server for `host` and `port`; nothing is opened until `start`.
     + static fn new(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response) (handler_default)) Server
+    // Reloads the primary listener's TLS certificate and private key from disk without dropping active connections.
+    + fn reload_tls() void !HttpError
     // Stops accepting connections and gives in-flight requests `timeout_ms` to finish.
     + fn request_shutdown(timeout_ms: uint (5000)) void
     // Sets the largest accepted request body in bytes for requests whose path matches `route_prefix`; 0 means no limit.
