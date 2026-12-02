@@ -268,5 +268,29 @@ if [ "$trace_status" -eq 0 ] || [[ "$trace_out" != *"leaf_shift_boom"* ]]; then
     exit 1
 fi
 
+echo "> Build static archive and executable into path with spaces and shell chars"
+space_dir="$workdir/dir with spaces \$HOME"
+mkdir -p "$space_dir"
+space_archive="$space_dir/libanswer$archive_ext"
+out=$("$VALK" build "$DIR/library.valk" --lib --static-lib --no-warn -o "$space_archive" 2>&1)
+status=$?
+check_build "$out" "static library in path with spaces"
+if [ ! -f "$space_archive" ]; then
+    echo "# Static library was not created in path with spaces: $space_archive"
+    exit 1
+fi
+if command -v clang >/dev/null 2>&1; then
+    cat << 'EOF' > "$space_dir/hello.valk"
+fn main() i32 {
+    return 0
+}
+EOF
+    space_bin="$space_dir/clang_app"
+    out=$("$VALK" build "$space_dir/hello.valk" --clang --no-warn -o "$space_bin" 2>&1)
+    status=$?
+    check_build "$out" "clang build in path with spaces"
+    "$space_bin" || exit $?
+fi
+
 echo "# Library tests passed"
-echo "# Test count: 11"
+echo "# Test count: 12"
