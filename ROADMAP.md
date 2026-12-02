@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.4
+
 + Release 0.10.3
 + Performance (`core`, `coro`, `sync`): inlined `BTreeNode` storage with size-tiered nodes and lazy internal-node children (1 GC object per leaf) plus O(N+M) `BTreeSet` set algebra; packed Unicode 16.0.0 tables as 3-byte little-endian data with single-pass ASCII fast paths; replaced timer coroutines (`sync.after`, `sync.ticker`, `CancelToken.cancel_after`) with a per-thread O(log N) callback timer min-heap across all 4 OS backends; switched `timed_parks` and Windows sleep/I/O timeouts to binary min-heaps and throttled non-blocking macOS `kevent` polling
 + Performance (`lsp`): added dependency-tracked whole-file caching for `inlayHint` (with viewport slicing) and `semanticTokens` piggybacked on diagnostics builds, plus cursor-targeted function body filtering for `hover`, `definition`, `completion`, and `signatureHelp`
