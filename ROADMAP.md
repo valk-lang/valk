@@ -4,7 +4,11 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.3
++ Release 0.10.3
++ Performance (`core`, `coro`, `sync`): inlined `BTreeNode` storage with size-tiered nodes and lazy internal-node children (1 GC object per leaf) plus O(N+M) `BTreeSet` set algebra; packed Unicode 16.0.0 tables as 3-byte little-endian data with single-pass ASCII fast paths; replaced timer coroutines (`sync.after`, `sync.ticker`, `CancelToken.cancel_after`) with a per-thread O(log N) callback timer min-heap across all 4 OS backends; switched `timed_parks` and Windows sleep/I/O timeouts to binary min-heaps and throttled non-blocking macOS `kevent` polling
++ Performance (`lsp`): added dependency-tracked whole-file caching for `inlayHint` (with viewport slicing) and `semanticTokens` piggybacked on diagnostics builds, plus cursor-targeted function body filtering for `hover`, `definition`, `completion`, and `signatureHelp`
++ Fix (GC, regions & runtime): hardened `Weak[atomic T]` shared publication, shared GC `updated_slots` and `gc_free` thread routing, region escape analysis / suspension propagation / fixed-array overwrite drops, `io_uring` shutdown order, `Channel`/`Waker`/`CancelToken`/`TaskPool` edge cases, `ThreadSuspendGate` monotonic timeouts, and `dlopen` TLS / leaf stack-trace unwinding
++ Fix (compiler, safety & stdlib): fixed borrow/immutability/nullability/atomic/locked isolation checks, `$align(16+)` nullable/tuple layout, atomic shared float/bool LLVM lowering, C ABI struct/vector/variadic passing, `clone` GC root tracing, non-mutating `BTreeMap` iteration, O(N) `Array.remove_where`/`extract` and SIMD `String.replace`, direct `argv` process execution for `clang`/`ar`/`ld`/`xcrun`, and `-mno-outline-atomics` for `--clang` on Linux arm64
 
 + Release 0.10.2
 + Performance (`http`): adaptive parked HTTP serve pool wake burst (ramps up exponentially when handlers suspend, stays at 1 for synchronous handlers) with lazy pool growth up to 1024 and idle trimming back to 64, fixing high-concurrency async latency and `mmap_lock` contention
