@@ -5,9 +5,25 @@ use valk.fs
 use valk.time
 use valk.gc
 
+struct WatchFileStamp {
+    mtime: uint (0)
+    size: uint (0)
+}
+
+extend Build {
+    fn watch_file(path: String) {
+        if !this.options.is_watch || this.watch_files.has(path) : return
+        let info = fs.stat(path) ! {
+            this.watch_files.set(path, WatchFileStamp {})
+            return
+        }
+        this.watch_files.set(path, WatchFileStamp { mtime: info.modified_time, size: info.size })
+    }
+}
+
 fn build_watch(options: BuildOptions) {
-    // Modification time per watched path, from the moment the build read it
-    let modtimes = Map[uint]{}
+    // Metadata per watched path from when the build read it
+    let stamps = Map[WatchFileStamp]{}
     let files = Array[String]{}
     let dirs = Array[String]{}
     // The program started by --run, so it can be stopped before it gets relinked
@@ -22,7 +38,7 @@ fn build_watch(options: BuildOptions) {
         }
 
         println("=======================================")
-        running = watch_run_build(options, files, dirs, modtimes)
+        running = watch_run_build(options, files, dirs, stamps)
 
         gc.collect()
         if options.verbose > 0 {
@@ -35,22 +51,28 @@ fn build_watch(options: BuildOptions) {
             exit(1)
         }
 
-        watch_wait_for_change(files, dirs, modtimes)
+        watch_wait_for_change(files, dirs, stamps)
         helper.msg("♻️", "Files changed - rebuild")
     }
 }
 
-fn watch_run_build(options: BuildOptions, files: Array[String], dirs: Array[String], modtimes: Map[uint]) ?core.Process {
+fn watch_run_build(options: BuildOptions, files: Array[String], dirs: Array[String], stamps: Map[WatchFileStamp]) ?core.Process {
     let b = Build.init(options)
     b.run() ! { }
     let ok = b.print_messages()
     b.stats.print(options.verbose, ok)
 
-    // Sources actually loaded, plus #embed targets.
+    // Sources actually loaded, plus #embed targets, using stamps captured before reading.
     files.clear()
-    each b.cache.loaded_files as _, path : files.append(path, true)
-    each b.watch_files as path : files.append(path, true)
-    each files as path : modtimes.set(path, helper.modified_time(path) !? 0)
+    stamps.clear()
+    each b.cache.loaded_files as src, path {
+        files.append(path, true)
+        stamps.set(path, WatchFileStamp { mtime: src.file_mtime, size: src.content.bytes })
+    }
+    each b.watch_files as stamp, path {
+        files.append(path, true)
+        if !stamps.has(path) : stamps.set(path, stamp)
+    }
 
     dirs.clear()
     each b.lists.namespaces as ns {
@@ -68,9 +90,9 @@ fn watch_run_build(options: BuildOptions, files: Array[String], dirs: Array[Stri
     return p
 }
 
-fn watch_wait_for_change(files: Array[String], dirs: Array[String], modtimes: Map[uint]) {
+fn watch_wait_for_change(files: Array[String], dirs: Array[String], stamps: Map[WatchFileStamp]) {
     let watcher = fs.Watcher.new() ! {
-        watch_wait_poll(files, dirs, modtimes)
+        watch_wait_poll(files, dirs, stamps)
         return
     }
     defer watcher.close() _
@@ -98,16 +120,19 @@ fn watch_wait_for_change(files: Array[String], dirs: Array[String], modtimes: Ma
     }
 
     if !watched_any {
-        watch_wait_poll(files, dirs, modtimes)
+        watch_wait_poll(files, dirs, stamps)
         return
     }
 
     // Catch edits or new files that landed between reading sources and registering watches
-    if watch_has_change(files, dirs, modtimes) : return
+    if watch_has_change(files, dirs, stamps) {
+        watch_debounce(watcher)
+        return
+    }
 
     while true {
         let ev = watcher.next(0) ! {
-            watch_wait_poll(files, dirs, modtimes)
+            watch_wait_poll(files, dirs, stamps)
             return
         }
         if !isset(ev) : continue
@@ -125,7 +150,7 @@ fn watch_wait_for_change(files: Array[String], dirs: Array[String], modtimes: Ma
             }
             relevant = true
         } else if watch_dirs.has(path) {
-            relevant = watch_has_change(files, dirs, modtimes)
+            relevant = watch_has_change(files, dirs, stamps)
         }
 
         if relevant {
@@ -148,37 +173,38 @@ fn watch_debounce(watcher: fs.Watcher) {
     }
 }
 
-fn watch_has_change(files: Array[String], dirs: Array[String], modtimes: Map[uint]) bool {
-    if watch_find_new_files(files, dirs, modtimes) : return true
+fn watch_file_changed(file: String, stamps: Map[WatchFileStamp]) bool {
+    let info = fs.stat(file) ! {
+        helper.msg("ℹ️", "File removed: " + file)
+        return true
+    }
+    let prev = stamps.get(file) ! return true
+    return info.modified_time != prev.mtime || info.size != prev.size
+}
+
+fn watch_has_change(files: Array[String], dirs: Array[String], stamps: Map[WatchFileStamp]) bool {
+    if watch_find_new_files(files, dirs, stamps) : return true
     each files as file {
-        let mod = helper.modified_time(file) ! {
-            helper.msg("ℹ️", "File removed: " + file)
-            return true
-        }
-        if mod != (modtimes.get(file) !? 0) : return true
+        if watch_file_changed(file, stamps) : return true
     }
     return false
 }
 
-fn watch_wait_poll(files: Array[String], dirs: Array[String], modtimes: Map[uint]) {
+fn watch_wait_poll(files: Array[String], dirs: Array[String], stamps: Map[WatchFileStamp]) {
     let count = 0
     while true {
         if count++ % 4 == 0 {
-            if watch_find_new_files(files, dirs, modtimes) : return
+            if watch_find_new_files(files, dirs, stamps) : return
         }
         each files as file {
-            let mod = helper.modified_time(file) ! {
-                helper.msg("ℹ️", "File removed: " + file)
-                return
-            }
-            if mod != (modtimes.get(file) !? 0) : return
+            if watch_file_changed(file, stamps) : return
         }
         time.sleep_ms(500)
     }
 }
 
 // True when a watched directory gained a .valk file the last build never saw.
-fn watch_find_new_files(files: Array[String], dirs: Array[String], modtimes: Map[uint]) bool {
+fn watch_find_new_files(files: Array[String], dirs: Array[String], stamps: Map[WatchFileStamp]) bool {
     let found = false
     each dirs as dir {
         let dir_files = fs.files_in(dir, false, true, false) !? Array[String]{}
@@ -187,7 +213,8 @@ fn watch_find_new_files(files: Array[String], dirs: Array[String], modtimes: Map
             if files.contains(path) : continue
             helper.msg("ℹ️", "New file: " + path)
             files.append(path)
-            modtimes.set(path, helper.modified_time(path) !? 0)
+            let info = fs.stat(path) !? null
+            stamps.set(path, isset(info) ? WatchFileStamp { mtime: info.modified_time, size: info.size } : WatchFileStamp {})
             found = true
         }
     }

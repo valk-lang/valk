@@ -1889,7 +1889,7 @@ cleanup_watch() {
 }
 # Wait for initial run
 watch_ok=0
-for _ in $(seq 1 100); do
+for _ in $(seq 1 200); do
     if grep -q "watch-v1" "$watch_log" 2>/dev/null; then
         watch_ok=1
         break
@@ -1909,7 +1909,7 @@ fn main() {
 }
 EOF
 watch_ok=0
-for _ in $(seq 1 100); do
+for _ in $(seq 1 200); do
     if grep -q "watch-v2" "$watch_log" 2>/dev/null; then
         watch_ok=1
         break
@@ -1922,6 +1922,28 @@ if [ "$watch_ok" -ne 1 ]; then
     cat "$watch_log"
     exit 1
 fi
+# Truncate then write (simulates split O_TRUNC + write during a rebuild)
+: > "$watch_dir/src/main.valk"
+sleep 0.15
+cat > "$watch_dir/src/main.valk" <<'EOF'
+fn main() {
+    println("watch-v3")
+}
+EOF
+watch_ok=0
+for _ in $(seq 1 200); do
+    if grep -q "watch-v3" "$watch_log" 2>/dev/null; then
+        watch_ok=1
+        break
+    fi
+    sleep 0.05
+done
+if [ "$watch_ok" -ne 1 ]; then
+    cleanup_watch
+    echo "# --watch did not recover after truncate-then-write:"
+    cat "$watch_log"
+    exit 1
+fi
 # Add a new .valk file in the watched namespace directory
 cat > "$watch_dir/src/extra.valk" <<'EOF'
 fn watch_helper() int {
@@ -1929,7 +1951,7 @@ fn watch_helper() int {
 }
 EOF
 watch_ok=0
-for _ in $(seq 1 100); do
+for _ in $(seq 1 200); do
     if grep -q "New file:" "$watch_log" 2>/dev/null && grep -q "extra.valk" "$watch_log" 2>/dev/null; then
         watch_ok=1
         break
