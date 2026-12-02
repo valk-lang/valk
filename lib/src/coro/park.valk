@@ -48,6 +48,8 @@ struct Park {
     next: ?ptr
     // Monotonic ms after which the waiter gives up, 0 for never
     deadline_ms: uint
+    // 1-based index in this thread's `timed_parks` heap (0 = not in heap); owner thread only
+    heap_slot: uint
     // An event wait (Waker): its thread polls for the next wake before sleeping
     poll: bool
 }
@@ -75,7 +77,7 @@ struct Home {
 global home_ptr: ?ptr (null)
 // The last wait of this thread ended through its inbox: worth polling before the next one
 global home_woken: bool (false)
-// Parks of this thread's coroutines that wait with a deadline
+// Binary min-heap of this thread's coroutines that wait with a deadline, nearest first
 global timed_parks: Array[ptr] (.new(8))
 global free_park: ?*Park (null)
 
@@ -131,6 +133,7 @@ fn park_new(poll: bool (false)) *Park {
     p.refs = 2
     p.next = null
     p.deadline_ms = 0
+    p.heap_slot = 0
     let current = current_coro
     if isset(current) {
         let h = home()
@@ -169,7 +172,7 @@ fn park_wait(p: *Park, timeout_ms: uint) bool {
     if !isset(current) : return park_wait_native(p, timeout_ms)
     if timeout_ms > 0 {
         p.deadline_ms = time.deadline_ms(timeout_ms)
-        timed_parks.append(p.@cast(ptr))
+        timed_park_insert(p)
     }
     while (atomic_load(p.state) & PARK_WOKEN) == 0 {
         if p.deadline_ms > 0 && time.mono_ms() >= p.deadline_ms : break
@@ -177,7 +180,7 @@ fn park_wait(p: *Park, timeout_ms: uint) bool {
         current.yield()
         current.park = null
     }
-    if timeout_ms > 0 : timed_parks.remove_value(p.@cast(ptr))
+    if timeout_ms > 0 : timed_park_remove(p)
     // A wake that raced a timeout still counts, its delivery is dropped from here on
     return (atomic(p.state | PARK_LEFT) & PARK_WOKEN) != 0
 }
@@ -254,6 +257,7 @@ fn deliver(p: *Park) {
     let coro = c.@cast(Coro)
     if coro.park != p.@cast(ptr) : return
     coro.park = null
+    if p.heap_slot != 0 : timed_park_remove(p)
     run_coros.append(coro)
 }
 
@@ -261,13 +265,76 @@ fn deliver(p: *Park) {
 // Deadlines
 //////////////////////
 
+fn timed_park_insert(p: *Park) {
+    timed_parks.append(p.@cast(ptr))
+    timed_park_up(timed_parks.length - 1, p)
+}
+
+fn timed_park_remove(p: *Park) {
+    let slot = p.heap_slot
+    if slot == 0 : return
+    p.heap_slot = 0
+    let last_ptr = timed_parks.pop_last() ! return
+    if slot - 1 == timed_parks.length : return
+    let last = last_ptr.@cast(*Park)
+    timed_park_down(timed_park_up(slot - 1, last), last)
+}
+
+fn timed_park_up(index: uint, p: *Park) uint {
+    while index > 0 {
+        let above = (index - 1) / 2
+        let parent_ptr = timed_parks.get(above) ! break
+        let parent = parent_ptr.@cast(*Park)
+        if parent.deadline_ms <= p.deadline_ms : break
+        timed_parks.set(index, parent_ptr) _
+        parent.heap_slot = index + 1
+        index = above
+    }
+    timed_parks.set(index, p.@cast(ptr)) _
+    p.heap_slot = index + 1
+    return index
+}
+
+fn timed_park_down(index: uint, p: *Park) {
+    let len = timed_parks.length
+    while true {
+        let below = index * 2 + 1
+        if below >= len : break
+        let child_ptr = timed_parks.get(below) ! break
+        let child = child_ptr.@cast(*Park)
+        let other_ptr = timed_parks.get(below + 1) !? child_ptr
+        let other = other_ptr.@cast(*Park)
+        if other.deadline_ms < child.deadline_ms {
+            child_ptr = other_ptr
+            child = other
+            below++
+        }
+        if p.deadline_ms <= child.deadline_ms : break
+        timed_parks.set(index, child_ptr) _
+        child.heap_slot = index + 1
+        index = below
+    }
+    timed_parks.set(index, p.@cast(ptr)) _
+    p.heap_slot = index + 1
+}
+
+fn timed_parks_clear() {
+    while timed_parks.length > 0 {
+        let p = timed_parks.pop_last() ! break
+        p.@cast(*Park).heap_slot = 0
+    }
+}
+
 // Runs coroutines whose park deadline passed and fires due callback timers
 fn expire_parks() {
     if timed_parks.length > 0 {
         let now = time.mono_ms()
-        each timed_parks as p {
-            let park = p.@cast(*Park)
-            if park.deadline_ms <= now : deliver(park)
+        while timed_parks.length > 0 {
+            let top = timed_parks.get(0) ! break
+            let park = top.@cast(*Park)
+            if park.deadline_ms > now : break
+            timed_park_remove(park)
+            deliver(park)
         }
     }
     if cb_timers.length > 0 : run_cb_timers()
@@ -278,13 +345,12 @@ fn park_wait_ms() uint {
     let nearest = cb_timer_wait_ms()
     if nearest == 0 : return 0
     if timed_parks.length == 0 : return nearest
+    let top = timed_parks.get(0) ! return nearest
+    let deadline = top.@cast(*Park).deadline_ms
     let now = time.mono_ms()
-    each timed_parks as p {
-        let deadline = p.@cast(*Park).deadline_ms
-        if deadline <= now : return 0
-        if deadline - now < nearest : nearest = deadline - now
-    }
-    return nearest
+    if deadline <= now : return 0
+    let rem = deadline - now
+    return rem < nearest ? rem : nearest
 }
 
 //////////////////////
@@ -368,6 +434,7 @@ fn poll_home() {
 // The thread ends: no wake can reach it anymore
 fn home_close() {
     cb_timers_clear()
+    timed_parks_clear()
     let cached = free_park
     if isset(cached) {
         free_park = null
