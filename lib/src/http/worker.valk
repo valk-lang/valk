@@ -12,8 +12,10 @@ use coro
 
 // Sleep between drain passes over the open connections
 value DRAIN_POLL_MS (10)
-// How often read deadlines are checked; a read past its deadline is interrupted
+// How often read deadlines are checked when sub-second timeouts are configured
 value SWEEP_MS (25)
+// How often read deadlines are checked with standard >=1s timeouts
+value SWEEP_NORMAL_MS (250)
 // How often the idle deadlines of parked connections are checked
 value PARKED_SWEEP_MS (1000)
 // How long the watcher of parked connections waits before it checks whether the worker ended
@@ -140,13 +142,15 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
 
     let accept_tasks = Array[co()].new()
     let h3_tasks = Array[co()].new()
+    let h3_workers = Array[H3Worker].new()
     let l: ?atomic ServerListenerData = server.listeners
     let is_first = true
     while isset(l) {
         let ql = listener_worker_quic(l, worker_id)
         if isset(ql) {
-            let quic_l = ql
-            h3_tasks.append(co h3_worker_run(server, quic_l))
+            let h3w = h3_worker_new(server, ql)
+            h3_workers.append(h3w)
+            h3_tasks.append(co h3w.run())
         }
         if !is_first {
             let extra_l = l
@@ -164,6 +168,7 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     worker.accept_loop(server.listeners, worker_id)
     each accept_tasks as task : await task
     if isset(reload_task) : await reload_task
+    each h3_workers as h3w : h3w.wake_if_idle()
     worker.drain()
     each h3_tasks as task : await task
     worker.return_body_room()
@@ -308,6 +313,7 @@ class Worker {
     epoll_fd: i32 (-1)
     watch_efd: i32 (-1)
     sweeping_clients: bool (false)
+    sweep_armed: bool (false)
     // Connections are direct descriptors of this thread's io_uring, parked on polls there whose
     // completions come through `side`
     direct: bool (false)
@@ -354,12 +360,39 @@ class Worker {
     // Set once the worker drained: the watcher of parked connections ends
     ended: bool (false)
 
+    fn sweep_interval_ms() uint {
+        let s = this.server
+        let h = s.header_timeout_ms
+        let b = s.body_timeout_ms
+        let i = s.idle_timeout_ms
+        if (h > 0 && h < 1000) || (b > 0 && b < 1000) || (i > 0 && i < 1000) : return SWEEP_MS
+        return SWEEP_NORMAL_MS
+    }
+
+    fn needs_fast_parked_sweep() bool {
+        let s = this.server
+        let h = s.header_timeout_ms
+        let b = s.body_timeout_ms
+        let i = s.idle_timeout_ms
+        return (h > 0 && h < 2000) || (b > 0 && b < 2000) || (i > 0 && i < 2000)
+    }
+
     fn accept_timeout_ms() uint {
-        if this.clients.length > 0 : return SWEEP_MS
+        if this.clients.length > 0 : return this.sweep_interval_ms()
         if this.parked_list.length == 0 && !this.has_idle_memory() : return 0
         let idle = this.server.idle_timeout_ms
         if idle > 0 && idle < PARKED_SWEEP_MS : return SWEEP_MS
         return PARKED_SWEEP_MS
+    }
+
+    fn sweep_active() {
+        let interval = this.sweep_interval_ms()
+        while !this.ended && this.clients.length > 0 {
+            time.sleep_ms(interval)
+            if this.ended : break
+            this.tick()
+        }
+        this.sweeping_clients = false
     }
 
     fn has_idle_memory() bool {
@@ -376,14 +409,21 @@ class Worker {
         let use_direct = this.direct && !isset(listener.tls_context)
         let burst: uint = 0
         while server.stopping == 0 {
-            this.tick()
+            let want_sweep = !this.sweep_armed
+            if want_sweep : this.tick()
             if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) {
                 burst = 0
                 time.sleep_ms(1)
                 continue
             }
             let before = this.now
-            let netcon = this.accept(sock, use_direct) ! {
+            let timeout_ms: uint = 0
+            if want_sweep {
+                timeout_ms = this.accept_timeout_ms()
+                if timeout_ms > 0 : this.sweep_armed = true
+            }
+            let netcon = this.accept(sock, use_direct, timeout_ms) ! {
+                if timeout_ms > 0 : this.sweep_armed = false
                 burst = 0
                 if server.stopping != 0 || E == .io(.closed) : break
                 if E == .io(.timeout) : continue
@@ -402,6 +442,7 @@ class Worker {
                 continue
                 #end
             }
+            if timeout_ms > 0 : this.sweep_armed = false
             this.handle(netcon, listener)
             if use_direct && this.now - before <= 1 {
                 burst++
@@ -450,8 +491,7 @@ class Worker {
         return sock.accept(100) !>
     }
 
-    fn accept(sock: atomic net.TcpServer, use_direct: bool) net.TcpConnection !net.NetError {
-        let timeout_ms = this.accept_timeout_ms()
+    fn accept(sock: atomic net.TcpServer, use_direct: bool, timeout_ms: uint) net.TcpConnection !net.NetError {
         #if URING
         if use_direct {
             let ring = this.accept_ring()
@@ -608,7 +648,7 @@ class Worker {
     fn tick() {
         let now = time.mono_ms()
         this.now = now
-        if now - this.last_sweep < SWEEP_MS : return
+        if now - this.last_sweep < this.sweep_interval_ms() : return
         this.last_sweep = now
         refresh_date_header()
         each this.clients as connection {
@@ -1047,6 +1087,7 @@ class Worker {
             ws_give_buf(buf)
             this.free_ws_sends.append(send_id)
             ws.writing = false
+            ws.notify_write_done()
             ws.finish()
             return
         }
@@ -1068,6 +1109,7 @@ class Worker {
             this.free_ws_sends.append(send_id)
             ws.writing = false
             ws.flush_pending() ! ws.finish()
+            if !ws.writing : ws.notify_write_done()
             return
         }
         buf.clear()
@@ -1077,6 +1119,7 @@ class Worker {
         if ws.queue.length > 0 && !ws.closed {
             ws.flush_pending() ! ws.finish()
         }
+        if !ws.writing : ws.notify_write_done()
     }
 
     // Like `watch_parked`, for direct descriptors: the receives armed for them complete as side
@@ -1204,8 +1247,8 @@ class Worker {
             this.link(connection, false)
             if connection.served : connection.last_gap_ms = now - connection.idle_since
             connection.idle_since = 0
-            if !this.sweeping_clients {
-                if now - this.last_sweep >= SWEEP_MS : refresh_date_header()
+            if now - this.last_sweep >= this.sweep_interval_ms() : refresh_date_header()
+            if !this.sweeping_clients && this.needs_fast_parked_sweep() {
                 this.sweeping_clients = true
                 co this.sweep_active()
             }
@@ -1215,15 +1258,6 @@ class Worker {
         } else {
             this.ready.push_back(connection)
         }
-    }
-
-    fn sweep_active() {
-        while !this.ended && this.clients.length > 0 {
-            time.sleep_ms(SWEEP_MS)
-            if this.ended : break
-            this.tick()
-        }
-        this.sweeping_clients = false
     }
 
     // Serving coroutines that wait get the woken connections; one runner drains a synchronous

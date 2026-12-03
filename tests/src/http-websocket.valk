@@ -1502,3 +1502,114 @@ test "WebSocket: excessive continuation fragments close with 1009" {
     assert(ws_read_close_code(con) == 1009)
     con.close() _
 }
+
+test "WebSocket: direct event upgrade validation, SIMD unmask/UTF-8 boundaries and pipelined batch" {
+    let server = http.Server.new("127.0.0.1", 19733, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send_websocket_events(
+            req,
+            fn(ws: http.WebSocket, msg: &http.WebSocketMessageView) {
+                if msg.type == .text : ws.write(msg.data) _
+                else : ws.write_binary(msg.data) _
+            }
+        )
+    })
+    let running = co server.start(1)
+    time.sleep_ms(20)
+    defer {
+        server.request_shutdown(1000)
+        await running _
+    }
+
+    // Invalid upgrades rejected by zero-alloc validator
+    let bad_reqs = Array[String]{
+        // Duplicate Sec-WebSocket-Key
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Duplicate Sec-WebSocket-Version
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Bad base64 key length (15 decoded bytes instead of 16)
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAA\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Missing Upgrade: websocket
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    }
+    each bad_reqs as req {
+        let c = net.tcp_client("127.0.0.1", 19733) !!
+        c.write(req) !!
+        let buf = [u8]{ 0 x 512 }
+        let n = c.read(buf) !!
+        assert(buf.view(0, n).to_string().starts_with("HTTP/1.1 400 "))
+        c.close() _
+    }
+
+    // Multi-token Connection + mixed-case headers accepted
+    let c_ok = net.tcp_client("127.0.0.1", 19733) !!
+    c_ok.write("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nupGrAdE: WebSocket\r\ncOnNeCtIoN: keep-alive, Upgrade\r\nsEc-wEbSoCkEt-kEy: dGhlIHNhbXBsZSBub25jZQ==\r\nsEc-wEbSoCkEt-vErSiOn: 13\r\n\r\n") !!
+    let hbuf = [u8]{ 0 x 512 }
+    let hn = c_ok.read(hbuf) !!
+    let head = hbuf.view(0, hn).to_string()
+    assert(head.starts_with("HTTP/1.1 101 ") && head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    c_ok.close() _
+
+    // SIMD unmask + ASCII/UTF-8 boundary lengths (0..129 bytes)
+    let ws = http.WebSocket.connect("ws://127.0.0.1:19733/ws") !!
+    let lengths = Array[uint]{ 0, 1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 23, 24, 31, 32, 33, 48, 64, 129 }
+    each lengths as len {
+        let ascii = "a".repeat(len)
+        ws.write(ascii) !!
+        let r1 = ws.read() !!
+        assert(r1.type == .text && r1.data == ascii)
+
+        ws.write_binary(ascii) !!
+        let r2 = ws.read() !!
+        assert(r2.type == .binary && r2.data == ascii)
+    }
+
+    // Valid multi-byte UTF-8 at offset 0, 15, 16, and tail
+    let utf8_cases = Array[String]{
+        "€hello world 0123456789",
+        "0123456789abcde€tail",
+        "0123456789abcdef🚀end",
+        "0123456789abcdef0123456789abcdefé",
+    }
+    each utf8_cases as txt {
+        ws.write(txt) !!
+        let r = ws.read() !!
+        assert(r.type == .text && r.data == txt)
+    }
+
+    // Pipelined 16 masked frames sent in one write all echo back cleanly
+    let pipe = ws_raw_client(19733, "/ws")
+    let batch = ByteBuffer.new(1024)
+    each 0 .. 16 as idx {
+        batch.write(ws_frame(1, "pipelined-msg-" + idx + "-0123456789", true))
+    }
+    pipe.write(batch) !!
+    let got_pipe = ByteBuffer.new(1024)
+    let expected_total: uint = 0
+    each 0 .. 16 as idx {
+        let msg = "pipelined-msg-" + idx + "-0123456789"
+        expected_total += 2 + msg.bytes
+    }
+    let tmp = [u8]{ 0 x 1024 }
+    while got_pipe.length < expected_total {
+        let n = pipe.read(tmp) !!
+        assert(n > 0)
+        got_pipe.write(tmp.view(0, n))
+    }
+    assert(got_pipe.length == expected_total)
+    pipe.close() _
+
+    // Invalid UTF-8 at SIMD boundary offsets (0, 15, 16, tail) must close with 1007
+    let bad_offsets = Array[uint]{ 0, 15, 16, 33 }
+    each bad_offsets as off {
+        let bad = ws_raw_client(19733, "/ws")
+        let p = ByteBuffer.new(off + 18)
+        each 0 .. off : p.write_byte('x')
+        p.write_byte(0xff)
+        each 0 .. 16 : p.write_byte('y')
+        bad.write(ws_frame(1, p.to_string(), true)) ! {}
+        assert(ws_read_close_code(bad) == 1007)
+        bad.close() _
+    }
+
+    ws.close(1000, "done") !!
+}
