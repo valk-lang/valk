@@ -195,9 +195,11 @@ fn ws_clear_pools() {
     -+ writing: bool (false)
     -+ queue: ByteBuffer (ByteBuffer.new(0))
     - sending: ?ByteBuffer (null)
-    - finish_waker: ?sync.Waker (null)
+    -+ finish_waker: ?sync.Waker (null)
     -+ async_worker: ?Worker (null)
     -+ read_short: bool (false)
+    -+ inline_more: bool (false)
+    -+ inline_yielded: bool (false)
     - max_queue: uint (WS_MAX_QUEUE)
     - close_sent: bool (false)
     -+ closed: bool (false)
@@ -576,7 +578,7 @@ fn ws_clear_pools() {
             return
         }
         let batch_limit = this.max_queue < 65536 ? this.max_queue : 65536
-        if !this.is_client && !isset(this.con.ssl) && !this.close_sent && this.input_pos < this.input.length && this.queue.length < batch_limit {
+        if !this.is_client && !isset(this.con.ssl) && !this.close_sent && (this.inline_more || this.input_pos < this.input.length) && this.queue.length < batch_limit {
             each parts as part : this.queue.write(part)
             if this.queue.length >= batch_limit : this.flush_deferred() !>
             return
@@ -622,17 +624,22 @@ fn ws_clear_pools() {
         this.flush() !>
     }
 
-    - fn flush_deferred() !WebSocketError {
-        if this.closed : throw .net(.io(.closed))
+    - fn flush_deferred(allow_closed: bool (false)) !WebSocketError {
+        if this.closed && !allow_closed : throw .net(.io(.closed))
         if this.writing || this.queue.length == 0 : return
         #if URING
         let worker = this.async_worker
-        if isset(worker) && worker.uring_ws && !this.close_sent && !isset(this.con.ssl) && this.queue.length <= 65536 {
+        if isset(worker) && worker.uring_ws && (!this.close_sent || allow_closed) && !isset(this.con.ssl) && this.queue.length <= 65536 {
             this.writing = true
             if worker.submit_ws_send_buf(this, this.queue) : return
             this.writing = false
         }
         #end
+        if allow_closed {
+            this.writing = true
+            co this.flush()
+            return
+        }
         this.writing = true
         let out = this.queue
         this.queue = this.get_sending()
@@ -689,8 +696,8 @@ fn ws_clear_pools() {
         if isset(w) : w.wake()
     }
 
-    fn flush_pending() !WebSocketError {
-        if !this.writing && this.queue.length > 0 : this.flush_deferred() !>
+    fn flush_pending(allow_closed: bool (false)) !WebSocketError {
+        if !this.writing && this.queue.length > 0 : this.flush_deferred(allow_closed) !>
     }
 
     fn has_buffered() bool $inline {
@@ -780,7 +787,7 @@ fn ws_clear_pools() {
         }
         if !this.is_client {
             let batch_limit = this.max_queue < 65536 ? this.max_queue : 65536
-            let batching = !isset(this.con.ssl) && !this.close_sent && this.input_pos < this.input.length && this.queue.length < batch_limit
+            let batching = !isset(this.con.ssl) && !this.close_sent && (this.inline_more || this.input_pos < this.input.length) && this.queue.length < batch_limit
             if this.writing || batching || this.queue.length > 0 {
                 if this.queue.length == 0 : ws_take_buf(this.queue, data.length + 10)
                 websocket_append_unmasked(this.queue, first.to(u8), data)
@@ -1109,6 +1116,69 @@ fn ws_clear_pools() {
         if this.fragment_opcode == WS_OP_TEXT && !websocket_utf8_is_valid(data) : this.fail(1007, "Invalid UTF-8") !>
         if isset(out) : out.write(data) ! throw .net(.io(.write))
     }
+
+    #if URING
+    fn can_dispatch_inline() bool $inline {
+        return !this.inline_yielded && !this.closed && this.input.length == 0 && !this.in_fragment && this.deflate_bits == 0
+    }
+
+    // Zero-copy inline dispatch of complete single-frame masked TEXT/BINARY messages straight from
+    // an io_uring provided buffer (`data[0..bytes]`). Stops before partial, fragmented, compressed,
+    // or control frames, or if `on_message` closes the socket or yields. Returns bytes consumed.
+    fn dispatch_inline_buf(data: ptr, bytes: uint, on_message: fn(WebSocket, &WebSocketMessageView)(), worker: Worker) uint !WebSocketError {
+        @unsafe
+        let pos: uint = 0
+        let max = this.max_message_size
+        while !this.closed && !this.inline_yielded && pos + 2 <= bytes {
+            let b0 = @ptrv(data, u8, pos)
+            let opcode = (b0 & 0x0f).to(uint)
+            let b1 = @ptrv(data, u8, pos + 1)
+            if (b0 & 0xf0) != 0x80 || (opcode != WS_OP_TEXT && opcode != WS_OP_BINARY) || (b1 & 0x80) == 0 : break
+            let length = (b1 & 0x7f).to(uint)
+            let header: uint = 2
+            if length == 126 {
+                if pos + 4 > bytes : break
+                length = (@ptrv(data, u8, pos + 2).to(uint) << 8) | @ptrv(data, u8, pos + 3).to(uint)
+                header = 4
+            } else if length == 127 {
+                if pos + 10 > bytes : break
+                let hview: local &[u8] = [u8]{ owner: null, data: data.@offset(pos + 2).@cast(*[u8]), length: 8 }
+                length = u64.read_big_endian(hview).to(uint)
+                if (length >> 63) != 0 : break
+                header = 10
+            }
+            if max > 0 && length > max : break
+            header += 4
+            let rem = bytes - pos
+            if length > rem || header > rem - length : break
+            let total = header + length
+            let payload: local mut &[u8] = [u8]{ owner: null, data: data.@offset(pos + header).@cast(*[u8]), length: length }
+            let k = pos + header - 4
+            let k0 = @ptrv(data, u8, k)
+            let k1 = @ptrv(data, u8, k + 1)
+            let k2 = @ptrv(data, u8, k + 2)
+            let k3 = @ptrv(data, u8, k + 3)
+            let next_pos = pos + total
+            if opcode == WS_OP_TEXT {
+                if !websocket_unmask_and_check_ascii(payload, k0, k1, k2, k3) && !websocket_utf8_is_valid(payload) {
+                    this.inline_more = false
+                    worker.inline_ws_pos = bytes
+                    this.fail(1007, "Invalid UTF-8") !>
+                }
+            } else {
+                websocket_mask(payload, k0, k1, k2, k3)
+            }
+            this.inline_more = next_pos < bytes
+            worker.inline_ws_pos = next_pos
+            let kind = opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
+            let view = WebSocketMessageView { type: kind, data: payload }
+            on_message(this, &view)
+            pos = next_pos
+        }
+        this.inline_more = false
+        return pos
+    }
+    #end
 
     // Non-blocking zero-copy dispatch of buffered complete single-frame messages to `on_message`.
     // Returns true if at least one message was dispatched, false when more bytes are needed.

@@ -1613,3 +1613,98 @@ test "WebSocket: direct event upgrade validation, SIMD unmask/UTF-8 boundaries a
 
     ws.close(1000, "done") !!
 }
+
+test "WebSocket: inline event dispatch handles yielding callbacks, mixed control frames and server close" {
+    let counts: atomic WsEventCounters = .{}
+    let server = http.Server.new("127.0.0.1", 19736, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send_websocket_events(
+            req,
+            fn(ws: http.WebSocket, msg: &http.WebSocketMessageView) {
+                let text = msg.data.to_string()
+                if text == "slow" {
+                    time.sleep_ms(60 * TIME_SCALE)
+                    ws.write("slow-done") _
+                } else if text == "close-me" {
+                    ws.close(1000, "bye") _
+                } else {
+                    ws.write(text) _
+                }
+            },
+            on_close: fn(ws: http.WebSocket) {
+                counts.closed++
+            }
+        )
+    })
+    let running = co server.start(1)
+    time.sleep_ms(20)
+    defer {
+        server.request_shutdown(1000 * TIME_SCALE)
+        await running _
+    }
+
+    // 1. Yielding callback on conn A must not stall fast echo on conn B, and pipelined frames
+    //    behind the yielding frame + a frame sent while yielded must arrive in exact FIFO order.
+    let slow_raw = ws_raw_client(19736, "/ws")
+    let fast_ws = http.WebSocket.connect("ws://127.0.0.1:19736/ws") !!
+    // Send "slow" + "after-slow" in one TCP write so "after-slow" sits in the same ring buffer
+    let slow_batch = ByteBuffer.new(64)
+    slow_batch.write(ws_frame(1, "slow", true))
+    slow_batch.write(ws_frame(1, "after-slow", true))
+    slow_raw.write(slow_batch) !!
+    // Give the server a tick to enter "slow" and yield, then send a 3rd frame while yielded
+    time.sleep_ms(10 * TIME_SCALE)
+    slow_raw.write(ws_frame(1, "while-yielded", true)) !!
+
+    // Fast connection must echo immediately while slow_raw is still sleeping
+    let t0 = time.mono_ms()
+    fast_ws.write("ping-fast") !!
+    let fast_reply = fast_ws.read() !!
+    assert(fast_reply.data == "ping-fast")
+    assert(time.mono_ms() - t0 < 45 * TIME_SCALE)
+    fast_ws.close(1000, "ok") !!
+
+    // Read all 3 replies from slow_raw and verify exact FIFO order
+    let expected = ws_frame(1, "slow-done", false) + ws_frame(1, "after-slow", false) + ws_frame(1, "while-yielded", false)
+    let got = ByteBuffer.new(expected.bytes)
+    let tmp = [u8]{ 0 x 128 }
+    slow_raw.read_timeout_ms = 2000 * TIME_SCALE
+    while got.length < expected.bytes {
+        let n = slow_raw.read(tmp) !!
+        assert(n > 0)
+        got.write(tmp.view(0, n))
+    }
+    assert(got.to_string() == expected)
+    slow_raw.close() _
+
+    // 2. Mixed text + Ping + text + Close in a single TCP write
+    let mixed = ws_raw_client(19736, "/ws")
+    let mb = ByteBuffer.new(128)
+    mb.write(ws_frame(1, "first", true))
+    mb.write(ws_frame(9, "p1", true))
+    mb.write(ws_frame(1, "second", true))
+    mb.write(ws_frame(8, "\x03\xe8", true))
+    mixed.write(mb) !!
+    let exp_mixed = ws_frame(1, "first", false) + ws_frame(10, "p1", false) + ws_frame(1, "second", false) + ws_frame(8, "\x03\xe8", false)
+    let got_mixed = ByteBuffer.new(exp_mixed.bytes)
+    mixed.read_timeout_ms = 2000 * TIME_SCALE
+    while got_mixed.length < exp_mixed.bytes {
+        let n = mixed.read(tmp) !!
+        assert(n > 0)
+        got_mixed.write(tmp.view(0, n))
+    }
+    assert(got_mixed.to_string() == exp_mixed)
+    mixed.close() _
+
+    // 3. Server-initiated ws.close() inside inline on_message triggers clean close + on_close
+    let closer = http.WebSocket.connect("ws://127.0.0.1:19736/ws") !!
+    closer.write("close-me") !!
+    let closed_err = false
+    closer.read() ! {
+        closed_err = true
+    }
+    assert(closed_err && closer.close_code == 1000)
+
+    assert(server.shutdown(2000 * TIME_SCALE))
+    await running !!
+    assert(counts.closed >= 4)
+}

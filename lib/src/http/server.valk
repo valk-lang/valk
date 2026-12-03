@@ -119,6 +119,8 @@ struct StaticMatch {
     info: ?fs.FileInfo (null)
     // Pre-resolved cache entry when the path hit the worker's file cache
     cached: ?CachedFile (null)
+    // Whether an active StaticWatch keeps this entry fresh without per-request stat()
+    watched: bool (false)
     // A directory's index asked for without the trailing slash: redirect first
     redirect: bool
 }
@@ -141,7 +143,7 @@ fn slice_has_pair(data: local &[u8], a: u8, b: u8) bool $inline {
 }
 
 // Like `static_file`, taking a borrowed path slice so cache hits allocate zero Strings.
-fn static_file_view(dirs: ?atomic ServerStaticDir, raw_path: local &[u8]) ?StaticMatch {
+fn static_file_view(dirs: ?atomic ServerStaticDir, raw_path: local &[u8], watch: ?atomic StaticWatch (null)) ?StaticMatch {
     if !isset(dirs) || raw_path.length == 0 : return null
     if !static_dirs_may_match(dirs, raw_path) : return null
     let decoded: local &[u8] = raw_path
@@ -161,16 +163,17 @@ fn static_file_view(dirs: ?atomic ServerStaticDir, raw_path: local &[u8]) ?Stati
         decoded = buf.view(0, buf.length)
     }
     if slice_has_pair(decoded, '.', '.') || slice_has_byte(decoded, 0) : return null
+    let watched = file_cache_sync_watch(watch)
     let dir = dirs
     while isset(dir) {
-        let found = static_file_in_view(dir, decoded, raw_path)
+        let found = static_file_in_view(dir, decoded, raw_path, watched)
         if isset(found) : return found
         dir = dir.next
     }
     return null
 }
 
-fn static_file_in_view(dir: atomic ServerStaticDir, path: local &[u8], raw_path: local &[u8]) ?StaticMatch {
+fn static_file_in_view(dir: atomic ServerStaticDir, path: local &[u8], raw_path: local &[u8], watched: bool (false)) ?StaticMatch {
     let rel: local &[u8] = path
     if dir.prefix.bytes > 0 {
         if !path.starts_with(dir.prefix) : return null
@@ -181,13 +184,13 @@ fn static_file_in_view(dir: atomic ServerStaticDir, path: local &[u8], raw_path:
         let full = fs.resolve(fs.add(dir.path, rel.to_string()))
         if !full.starts_with(dir.path) : return null
         let info = fs.stat(full) ! return null
-        if info.kind == fs.FileKind.file : return StaticMatch { path: full, info: info, redirect: false }
+        if info.kind == fs.FileKind.file : return StaticMatch { path: full, info: info, watched: watched, redirect: false }
         if info.kind != fs.FileKind.directory || dir.index.bytes == 0 : return null
         let index = fs.add(full, dir.index)
         let index_info = fs.stat(index) ! return null
         if index_info.kind != fs.FileKind.file : return null
         let ends_slash = raw_path.length > 0 && raw_path[raw_path.length - 1] == '/'
-        return StaticMatch { path: index, info: index_info, redirect: !ends_slash }
+        return StaticMatch { path: index, info: index_info, watched: watched, redirect: !ends_slash }
     }
     let full_buf = static_path_scratch
     full_buf.clear()
@@ -198,6 +201,7 @@ fn static_file_in_view(dir: atomic ServerStaticDir, path: local &[u8], raw_path:
     if !full_view.starts_with(dir.path) : return null
     let hit = file_cache_find_view(full_view)
     if isset(hit) {
+        if watched : return StaticMatch { path: hit.path, info: hit.info, cached: hit, watched: true, redirect: false }
         let info = fs.stat(hit.path) ! return null
         if info.kind == fs.FileKind.file {
             if file_cache_same(hit.meta.size, hit.meta.modified, hit.changed, hit.inode, info) {
@@ -209,13 +213,13 @@ fn static_file_in_view(dir: atomic ServerStaticDir, path: local &[u8], raw_path:
     }
     let full = full_view.to_string()
     let info = fs.stat(full) ! return null
-    if info.kind == fs.FileKind.file : return StaticMatch { path: full, info: info, redirect: false }
+    if info.kind == fs.FileKind.file : return StaticMatch { path: full, info: info, watched: watched, redirect: false }
     if info.kind != fs.FileKind.directory || dir.index.bytes == 0 : return null
     let index = fs.add(full, dir.index)
     let index_info = fs.stat(index) ! return null
     if index_info.kind != fs.FileKind.file : return null
     let ends_slash = raw_path.length > 0 && raw_path[raw_path.length - 1] == '/'
-    return StaticMatch { path: index, info: index_info, redirect: !ends_slash }
+    return StaticMatch { path: index, info: index_info, watched: watched, redirect: !ends_slash }
 }
 
 fn normalize_static_prefix(prefix: String) String {
@@ -626,6 +630,7 @@ class ServerWorkerData {
     handler: RequestHandler
     direct_handler: ?DirectHandler (null)
     static_dirs: ?atomic ServerStaticDir
+    static_watch: ?atomic StaticWatch (null)
     body_limits: ?atomic ServerBodyLimit
     show_info: bool
     idle_timeout_ms: uint
@@ -1326,6 +1331,8 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
             }
             #end
         }
+        let static_watch = static_watch_start(static_dirs)
+        server.static_watch = static_watch
         this.run = server
         if this.early_stop : server.request_shutdown(this.early_stop_timeout_ms)
 
@@ -1350,6 +1357,7 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
 
         worker(server, 0)
         server.done.await_unlock()
+        if isset(static_watch) : static_watch.stop()
         if failed : throw .net(.init)
     }
 
