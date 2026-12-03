@@ -3848,6 +3848,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + alt_svc: ?String
     // The address this listener binds to.
     ~ host: String
+    // Enables HTTP/1.1 on this listener. Set to `false` with `http2 = true` for a cleartext h2c-only listener.
+    + http1: bool
     // Enables HTTP/2 on this listener (ALPN with TLS, h2c prior knowledge without TLS).
     + http2: bool
     // Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
@@ -4178,7 +4180,7 @@ type RequestHandler (atomic fn(Request)(Response))
 + class Server {
     // The `Alt-Svc` header advertised on TCP (HTTP/1.1 and HTTP/2) responses.
     + alt_svc: ?String
-    // A worker that wakes for only a few idle keep-alive connections waits this many milliseconds before it looks for more, so one wake-up serves the requests that arrived meanwhile together: fewer system calls, and handlers on a pipelined database connection share round trips (about 25% less CPU per request under moderate load). It waits only while idle connections wake often enough that more are expected in that time, so a trickle of requests is not delayed. A request on an idle connection may wait up to this long; a busy worker never waits. 0 turns it off.
+    // Optional delay in milliseconds before a worker checks for more idle keep-alive connections after waking a small batch, trading up to this much latency for fewer wake-ups under moderate load. 0 (default) wakes connections immediately.
     + batch_delay_ms: uint
     // How long each read of a request body may take, in milliseconds.
     + body_timeout_ms: uint
@@ -4204,7 +4206,7 @@ type RequestHandler (atomic fn(Request)(Response))
     + max_memory: uint
     // The largest accepted request body in bytes; 0 means no limit. Defaults to 2 MiB.
     + max_request_body_size: uint
-    // The largest accepted request head (request line and headers) in bytes; 0 means no limit. Defaults to 8 KiB.
+    // The largest accepted request head (request line and headers) in bytes; 0 means no limit. Defaults to 16 KiB.
     + max_request_header_size: uint
     // The combined size of the request bodies being received at once, over all connections, in bytes; 0 means no limit. Defaults to a quarter of `core.memory_limit`, so uploads alone cannot run the process out of memory.
     + max_server_wide_body_size: uint

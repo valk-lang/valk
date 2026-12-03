@@ -118,7 +118,7 @@ class Connection {
 
         this.peer_address = this.netcon.peer_address() !? net.SocketAddress {}
         let ssl = this.netcon.ssl
-        let is_h2 = listener.http2 && isset(ssl) && (ssl.selected_alpn() ?? "") == "h2"
+        let is_h2 = listener.http2 && (isset(ssl) ? (ssl.selected_alpn() ?? "") == "h2" : !listener.http1)
         if is_h2 {
             // H2 manages its own input/output buffers; return the unused HTTP/1.1 buffers to the worker
             this.context.drop_views(this.input)
@@ -135,22 +135,30 @@ class Connection {
             return
         }
 
-        let context = this.context
-        context.peer_address = this.peer_address
+        this.init_plain()
+
+        if this.rejected {
+            this.send_error(503, this.res)
+            this.finish()
+            return
+        }
+
+        this.serve()
+    }
+
+    fn init_plain() {
+        let server = this.worker.server
+        let listener = this.listener
+        if this.peer_address.port == 0 {
+            this.peer_address = this.netcon.peer_address() !? net.SocketAddress {}
+        }
+        this.context.peer_address = this.peer_address
         let res = this.res
         res.compress = server.compress
         res.compress_level = server.compress_level
         res.websocket_compression = server.websocket_compression
         res.alt_svc = listener.alt_svc
         res.stop = server.stop
-
-        if this.rejected {
-            this.send_error(503, res)
-            this.finish()
-            return
-        }
-
-        this.serve()
     }
 
     // Serves requests until the connection ends, or until it parks between two requests;
@@ -285,14 +293,14 @@ class Connection {
             let is_file = false
             let path_str: ?String = null
             if isset(server.static_dirs) && context.path.length > 0 && static_dirs_may_match(server.static_dirs, context.path) {
-                let found = static_file_view(server.static_dirs, context.path)
+                let found = static_file_view(server.static_dirs, context.path, server.static_watch)
                 if isset(found) {
                     if found.redirect {
                         let p = context.path.to_string()
                         path_str = p
                         let q = context.query_string.length == 0 ? "" : context.query_string.to_string()
                         res.send_response(Response.redirect(static_redirect_location(p, q), 301))
-                    } else : res.send_file_as(found.path, found.info, null, null, 200, found.cached)
+                    } else : res.send_file_as(found.path, found.info, null, null, 200, found.cached, found.watched)
                     is_file = true
                 }
             }
@@ -396,10 +404,13 @@ class Connection {
             let reached_end = context.parsed_index >= input.length
             let input_size = input.size
             if reached_end {
-                input.clear()
-                input.shrink_capacity(this.read_size)
+                if input_size > INPUT_POOL_MAX {
+                    input.release_storage()
+                } else {
+                    input.clear()
+                }
                 context.parsed_index = 0
-            } else if context.parsed_index > 4096 {
+            } else if context.parsed_index > 16384 {
                 input.clear_until(context.parsed_index)
                 context.parsed_index = 0
                 input.shrink_capacity(this.read_size)
@@ -472,7 +483,7 @@ class Connection {
                 if handled {
                     had_data = true
                     this.served = true
-                    continue
+                    if !uring_ws || this.input_signaled || ws.has_buffered() : continue
                 }
                 if uring_ws : this.input_signaled = false
                 ws.flush_pending() ! break
@@ -511,7 +522,7 @@ class Connection {
             if !ssl.free_buffers() : return false
         }
         let ws = this.ws
-        if isset(ws) : ws.release_idle_buffers()
+        if isset(ws) && this.worker.connections > park_min_connections : ws.release_idle_buffers()
         this.head_started = 0
         this.idle_since = 0
         this.deadline_ms = 0
@@ -545,7 +556,8 @@ class Connection {
     // on a worker with an epoll set (or direct ring), while the server runs
     fn can_park() bool {
         #if OS == "linux"
-        if this.last_gap_ms < PARK_GAP_MS || this.worker.server.stopping != 0 || !this.worker.parking
+        if (this.last_gap_ms < PARK_GAP_MS && this.worker.clients.length <= SERVE_POOL_MAX)
+            || this.worker.server.stopping != 0 || !this.worker.parking
             || this.worker.connections <= park_min_connections : return false
         let ssl = this.netcon.ssl
         if isset(ssl) && ssl.has_pending() : return false
@@ -568,7 +580,7 @@ class Connection {
         worker.now = now
         this.head_started = 0
         this.idle_since = now
-        let timeout = worker.server.idle_timeout_ms
+        let timeout = this.served ? worker.server.idle_timeout_ms : worker.server.header_timeout_ms
         this.deadline_ms = timeout == 0 ? 0 : now.checked_add(timeout) !? uint.$max
         this.active = false
         this.parked = true
@@ -701,6 +713,13 @@ class Connection {
                     throw E
                 }
             }
+        } else if request.stage >= 2 || this.input_signaled {
+            this.input_signaled = false
+            bytes = this.netcon.read_ready(buffer.view_spare(size)) ! {
+                this.deadline_ms = 0
+                this.idle_since = 0
+                throw E
+            }
         } else {
             bytes = this.netcon.read(buffer.view_spare(size)) ! {
                 this.deadline_ms = 0
@@ -710,7 +729,7 @@ class Connection {
         }
         this.deadline_ms = 0
         if this.idle_since > 0 {
-            if bytes > 0 && this.served : this.last_gap_ms = time.mono_ms() - this.idle_since
+            if bytes > 0 && this.served && worker.connections > park_min_connections : this.last_gap_ms = time.mono_ms() - this.idle_since
             this.idle_since = 0
         }
         // A read that filled its room can leave input whose edge is already spent
@@ -753,8 +772,10 @@ class Connection {
 
     fn reserve_body(context: Context) bool {
         let expected = context.body_expected
+        if expected > 0 && this.input.size > expected && this.input.size > INPUT_POOL_MAX : expected = this.input.size
         if expected <= this.reserved_body_size : return true
 
+        if this.worker.over_memory_body() : return false
         let added = expected - this.reserved_body_size
         let limit = this.worker.server.max_server_wide_body_size
         if limit > 0 && expected > limit : return false

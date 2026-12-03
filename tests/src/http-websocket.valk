@@ -1483,3 +1483,233 @@ synctest "WebSocket: send_websocket_events upgrades from a direct handler" {
     await running !!
     assert(counts.closed == 1)
 }
+
+test "WebSocket: excessive continuation fragments close with 1009" {
+    let server = http.Server.new("127.0.0.1", 19728, ws_quiet_handler)
+    let running = co server.start(1)
+    time.sleep_ms(20)
+    defer {
+        server.request_shutdown(1000)
+        await running _
+    }
+
+    let con = ws_raw_client(19728, "/echo")
+    let batch = ByteBuffer.new(16_384)
+    batch.write(ws_frame(1, "a", true, false))
+    let frag = ws_frame(0, "a", true, false)
+    each 0 .. 1030 : batch.write(frag)
+    con.write(batch) ! {}
+    assert(ws_read_close_code(con) == 1009)
+    con.close() _
+}
+
+test "WebSocket: direct event upgrade validation, SIMD unmask/UTF-8 boundaries and pipelined batch" {
+    let server = http.Server.new("127.0.0.1", 19733, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send_websocket_events(
+            req,
+            fn(ws: http.WebSocket, msg: &http.WebSocketMessageView) {
+                if msg.type == .text : ws.write(msg.data) _
+                else : ws.write_binary(msg.data) _
+            }
+        )
+    })
+    let running = co server.start(1)
+    time.sleep_ms(20)
+    defer {
+        server.request_shutdown(1000)
+        await running _
+    }
+
+    // Invalid upgrades rejected by zero-alloc validator
+    let bad_reqs = Array[String]{
+        // Duplicate Sec-WebSocket-Key
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Duplicate Sec-WebSocket-Version
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Bad base64 key length (15 decoded bytes instead of 16)
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAA\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Missing Upgrade: websocket
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    }
+    each bad_reqs as req {
+        let c = net.tcp_client("127.0.0.1", 19733) !!
+        c.write(req) !!
+        let buf = [u8]{ 0 x 512 }
+        let n = c.read(buf) !!
+        assert(buf.view(0, n).to_string().starts_with("HTTP/1.1 400 "))
+        c.close() _
+    }
+
+    // Multi-token Connection + mixed-case headers accepted
+    let c_ok = net.tcp_client("127.0.0.1", 19733) !!
+    c_ok.write("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nupGrAdE: WebSocket\r\ncOnNeCtIoN: keep-alive, Upgrade\r\nsEc-wEbSoCkEt-kEy: dGhlIHNhbXBsZSBub25jZQ==\r\nsEc-wEbSoCkEt-vErSiOn: 13\r\n\r\n") !!
+    let hbuf = [u8]{ 0 x 512 }
+    let hn = c_ok.read(hbuf) !!
+    let head = hbuf.view(0, hn).to_string()
+    assert(head.starts_with("HTTP/1.1 101 ") && head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    c_ok.close() _
+
+    // SIMD unmask + ASCII/UTF-8 boundary lengths (0..129 bytes)
+    let ws = http.WebSocket.connect("ws://127.0.0.1:19733/ws") !!
+    let lengths = Array[uint]{ 0, 1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 23, 24, 31, 32, 33, 48, 64, 129 }
+    each lengths as len {
+        let ascii = "a".repeat(len)
+        ws.write(ascii) !!
+        let r1 = ws.read() !!
+        assert(r1.type == .text && r1.data == ascii)
+
+        ws.write_binary(ascii) !!
+        let r2 = ws.read() !!
+        assert(r2.type == .binary && r2.data == ascii)
+    }
+
+    // Valid multi-byte UTF-8 at offset 0, 15, 16, and tail
+    let utf8_cases = Array[String]{
+        "€hello world 0123456789",
+        "0123456789abcde€tail",
+        "0123456789abcdef🚀end",
+        "0123456789abcdef0123456789abcdefé",
+    }
+    each utf8_cases as txt {
+        ws.write(txt) !!
+        let r = ws.read() !!
+        assert(r.type == .text && r.data == txt)
+    }
+
+    // Pipelined 16 masked frames sent in one write all echo back cleanly
+    let pipe = ws_raw_client(19733, "/ws")
+    let batch = ByteBuffer.new(1024)
+    each 0 .. 16 as idx {
+        batch.write(ws_frame(1, "pipelined-msg-" + idx + "-0123456789", true))
+    }
+    pipe.write(batch) !!
+    let got_pipe = ByteBuffer.new(1024)
+    let expected_total: uint = 0
+    each 0 .. 16 as idx {
+        let msg = "pipelined-msg-" + idx + "-0123456789"
+        expected_total += 2 + msg.bytes
+    }
+    let tmp = [u8]{ 0 x 1024 }
+    while got_pipe.length < expected_total {
+        let n = pipe.read(tmp) !!
+        assert(n > 0)
+        got_pipe.write(tmp.view(0, n))
+    }
+    assert(got_pipe.length == expected_total)
+    pipe.close() _
+
+    // Invalid UTF-8 at SIMD boundary offsets (0, 15, 16, tail) must close with 1007
+    let bad_offsets = Array[uint]{ 0, 15, 16, 33 }
+    each bad_offsets as off {
+        let bad = ws_raw_client(19733, "/ws")
+        let p = ByteBuffer.new(off + 18)
+        each 0 .. off : p.write_byte('x')
+        p.write_byte(0xff)
+        each 0 .. 16 : p.write_byte('y')
+        bad.write(ws_frame(1, p.to_string(), true)) ! {}
+        assert(ws_read_close_code(bad) == 1007)
+        bad.close() _
+    }
+
+    ws.close(1000, "done") !!
+}
+
+test "WebSocket: inline event dispatch handles yielding callbacks, mixed control frames and server close" {
+    let counts: atomic WsEventCounters = .{}
+    let slow_entered: atomic sync.Channel[bool] = sync.Channel[bool].new(1) !!
+    let release_slow: atomic sync.Channel[bool] = sync.Channel[bool].new(1) !!
+    let server = http.Server.new("127.0.0.1", 19736, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send_websocket_events(
+            req,
+            fn(ws: http.WebSocket, msg: &http.WebSocketMessageView) {
+                let text = msg.data.to_string()
+                if text == "slow" {
+                    slow_entered.send(true) _
+                    release_slow.recv(5000 * TIME_SCALE) _
+                    ws.write("slow-done") _
+                } else if text == "close-me" {
+                    ws.close(1000, "bye") _
+                } else {
+                    ws.write(text) _
+                }
+            },
+            on_close: fn(ws: http.WebSocket) {
+                counts.closed++
+            }
+        )
+    })
+    let running = co server.start(1)
+    time.sleep_ms(20)
+    defer {
+        release_slow.close()
+        server.request_shutdown(1000 * TIME_SCALE)
+        await running _
+    }
+
+    // 1. Yielding callback on conn A must not stall fast echo on conn B, and pipelined frames
+    //    behind the yielding frame + a frame sent while yielded must arrive in exact FIFO order.
+    let slow_raw = ws_raw_client(19736, "/ws")
+    let fast_ws = http.WebSocket.connect("ws://127.0.0.1:19736/ws") !!
+    // Send "slow" + "after-slow" in one TCP write so "after-slow" sits in the same ring buffer
+    let slow_batch = ByteBuffer.new(64)
+    slow_batch.write(ws_frame(1, "slow", true))
+    slow_batch.write(ws_frame(1, "after-slow", true))
+    slow_raw.write(slow_batch) !!
+    // Wait until the server is suspended inside "slow", then send a 3rd frame while yielded
+    assert((slow_entered.recv(2000 * TIME_SCALE) !? false) == true)
+    slow_raw.write(ws_frame(1, "while-yielded", true)) !!
+
+    // Fast connection must echo while slow_raw is still blocked on release_slow
+    fast_ws.write("ping-fast") !!
+    let fast_reply = fast_ws.read() !!
+    assert(fast_reply.data == "ping-fast")
+    fast_ws.close(1000, "ok") !!
+
+    // Unblock "slow" and verify all 3 replies arrive in exact FIFO order
+    release_slow.send(true) _
+
+    // Read all 3 replies from slow_raw and verify exact FIFO order
+    let expected = ws_frame(1, "slow-done", false) + ws_frame(1, "after-slow", false) + ws_frame(1, "while-yielded", false)
+    let got = ByteBuffer.new(expected.bytes)
+    let tmp = [u8]{ 0 x 128 }
+    slow_raw.read_timeout_ms = 2000 * TIME_SCALE
+    while got.length < expected.bytes {
+        let n = slow_raw.read(tmp) !!
+        assert(n > 0)
+        got.write(tmp.view(0, n))
+    }
+    assert(got.to_string() == expected)
+    slow_raw.close() _
+
+    // 2. Mixed text + Ping + text + Close in a single TCP write
+    let mixed = ws_raw_client(19736, "/ws")
+    let mb = ByteBuffer.new(128)
+    mb.write(ws_frame(1, "first", true))
+    mb.write(ws_frame(9, "p1", true))
+    mb.write(ws_frame(1, "second", true))
+    mb.write(ws_frame(8, "\x03\xe8", true))
+    mixed.write(mb) !!
+    let exp_mixed = ws_frame(1, "first", false) + ws_frame(10, "p1", false) + ws_frame(1, "second", false) + ws_frame(8, "\x03\xe8", false)
+    let got_mixed = ByteBuffer.new(exp_mixed.bytes)
+    mixed.read_timeout_ms = 2000 * TIME_SCALE
+    while got_mixed.length < exp_mixed.bytes {
+        let n = mixed.read(tmp) !!
+        assert(n > 0)
+        got_mixed.write(tmp.view(0, n))
+    }
+    assert(got_mixed.to_string() == exp_mixed)
+    mixed.close() _
+
+    // 3. Server-initiated ws.close() inside inline on_message triggers clean close + on_close
+    let closer = http.WebSocket.connect("ws://127.0.0.1:19736/ws") !!
+    closer.write("close-me") !!
+    let closed_err = false
+    closer.read() ! {
+        closed_err = true
+    }
+    assert(closed_err && closer.close_code == 1000)
+
+    assert(server.shutdown(2000 * TIME_SCALE))
+    await running !!
+    assert(counts.closed >= 4)
+}

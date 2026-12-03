@@ -6,6 +6,7 @@ use net
 use core
 use compress
 use sync
+use time
 
 // Responses smaller than this are sent uncompressed: gzip would save little or nothing
 value GZIP_MIN_SIZE (1024)
@@ -14,6 +15,29 @@ value HTTP_COMPRESS_LEVEL (1)
 // Compressed response bodies are built here; one that grew past this is not kept
 value GZIP_SCRATCH_KEEP (256 * 1024)
 global gzip_scratch: ByteBuffer (.new(4096))
+// Thread-local RFC 7231 Date header cached per second as "\r\nDate: <29B>\r\n\r\n"
+global cached_date_sec: int (-1)
+global cached_date_managed: bool (false)
+global cached_date_tail: ByteBuffer (.new(41))
+
+fn refresh_date_header() {
+    let sec = (time.unix_ns() / 1_000_000_000).to(int)
+    if sec == cached_date_sec : return
+    let dt = time.DateTime.from_unix_seconds(sec) !? time.DateTime.now()
+    let date_buf: [u8 x HTTP_DATE_SIZE] = @undefined
+    let n = format_date_in(dt, &date_buf)
+    let dv: local &[u8] = &date_buf
+    cached_date_tail.clear()
+    cached_date_tail.write("\r\nDate: ")
+    cached_date_tail.write(dv.view(0, n))
+    cached_date_tail.write("\r\n\r\n")
+    cached_date_sec = sec
+}
+
+fn write_date_header(out: ByteBuffer) $inline {
+    if !cached_date_managed : refresh_date_header()
+    out.write(cached_date_tail.view(2, cached_date_tail.length - 4))
+}
 // A connection keeps an output buffer of this size between responses; a larger one goes
 // back to the thread's pool, so idle connections hold no large buffers
 value OUTPUT_SMALL_SIZE (2048)
@@ -413,6 +437,20 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
             this.send("WebSocket upgrade requires HTTP/1.1", 400)
             return
         }
+        if !isset(protocol) && !isset(headers) {
+            let accept_buf: [u8 x 28] = @undefined
+            let accept_view: local mut &[u8] = &accept_buf
+            let has_ext = false
+            if !websocket_accept_key_view(request.method, request.header_data, accept_view, &has_ext) {
+                this.send("Expected a WebSocket upgrade request", 400)
+                return
+            }
+            if !has_ext || !(compression ?? this.websocket_compression) {
+                this.write_fast_upgrade(accept_view)
+                this.websocket_handler = handler
+                return
+            }
+        }
         let request_headers = request.headers()
         let accept = websocket_accept_key(request.method.to_string(), request_headers)
         if !isset(accept) {
@@ -441,6 +479,22 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
             this.send("WebSocket upgrade requires HTTP/1.1", 400)
             return
         }
+        if !isset(protocol) && !isset(headers) {
+            let accept_buf: [u8 x 28] = @undefined
+            let accept_view: local mut &[u8] = &accept_buf
+            let has_ext = false
+            if !websocket_accept_key_view(request.method, request.header_data, accept_view, &has_ext) {
+                this.send("Expected a WebSocket upgrade request", 400)
+                return
+            }
+            if !has_ext || !(compression ?? this.websocket_compression) {
+                this.write_fast_upgrade(accept_view)
+                this.websocket_on_message = on_message
+                this.websocket_on_open = on_open
+                this.websocket_on_close = on_close
+                return
+            }
+        }
         let request_headers = request.headers()
         let accept = websocket_accept_key(request.method.to_string(), request_headers)
         if !isset(accept) {
@@ -450,6 +504,17 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         let response_headers = Headers.new()
         websocket_upgrade_headers(response_headers, accept, request_headers, protocol, headers)
         this.send_upgrade_events(response_headers, on_message, on_open, on_close, compression)
+    }
+
+    - fn write_fast_upgrade(accept: local &[u8]) {
+        this.responded = true
+        this.close = false
+        this.keep_alive = false
+        this.reserve_output(136)
+        let out = this.output
+        out.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+        out.write(accept)
+        out.write("\r\n\r\n")
     }
 
     - fn send_upgrade(headers: ?Headers, handler: fn(WebSocket)(), compression: ?bool) {
@@ -513,7 +578,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     }
 
     // `send_file` with the file's metadata when the caller already has it
-    -+ fn send_file_as(path: String, known: ?fs.FileInfo, filename: ?String, headers: ?Headers, code: u16, known_cached: ?CachedFile (null)) {
+    -+ fn send_file_as(path: String, known: ?fs.FileInfo, filename: ?String, headers: ?Headers, code: u16, known_cached: ?CachedFile (null), known_watched: bool (false)) {
         if this.responded : return
 
         let found = known
@@ -546,7 +611,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         }
         if isset(cached) {
             if has_plan {
-                let sidecar = cached_precompressed(cached, content_type, this.compress, fh.accept_encoding, &plan)
+                let sidecar = cached_precompressed(cached, content_type, this.compress, fh.accept_encoding, &plan, known_watched)
                 if isset(sidecar) {
                     this.send_memory_file(sidecar, content_type, filename, headers, 200, plan)
                     return
@@ -646,6 +711,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
             this.write_file_plan_headers(plan)
         }
         this.write_connection_header()
+        if !(isset(headers) && headers.has("date")) : write_date_header(out)
         this.write_alt_svc(headers)
         this.write_headers(headers)
         out.write("\r\n")
@@ -759,7 +825,10 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
             out.write("\"\r\n")
         }
 
-        if code >= 200 : this.write_alt_svc(headers)
+        if code >= 200 {
+            if !(isset(headers) && headers.has("date")) : write_date_header(out)
+            this.write_alt_svc(headers)
+        }
         this.write_headers(headers)
         out.write("\r\n")
     }
@@ -882,7 +951,7 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.responded = true
 
         let has_body = ResponseWriter.status_has_body(code) && !this.head
-        let est = 96 + content_type.bytes + (has_body ? body.length : 0)
+        let est = 136 + content_type.bytes + (has_body ? body.length : 0)
         this.reserve_output(est)
         let buf = this.output
 
@@ -899,8 +968,14 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
                 buf.write("\r\nContent-Length: ")
             }
             buf.write_uint_ascii(body.length)
-            if compressible : buf.write("\r\nVary: Accept-Encoding\r\n\r\n")
-            else : buf.write("\r\n\r\n")
+            if compressible {
+                buf.write("\r\nVary: Accept-Encoding\r\n")
+                if !cached_date_managed : refresh_date_header()
+                buf.write(cached_date_tail.view(2, cached_date_tail.length - 2))
+            } else {
+                if !cached_date_managed : refresh_date_header()
+                buf.write(cached_date_tail)
+            }
             if has_body : buf.write(body)
             return
         }
@@ -915,7 +990,10 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.write_content_length(code, body.length)
         this.write_connection_header()
         if compressible : buf.write("Vary: Accept-Encoding\r\n")
-        if code >= 200 : this.write_alt_svc(headers)
+        if code >= 200 {
+            if !(isset(headers) && headers.has("date")) : write_date_header(buf)
+            this.write_alt_svc(headers)
+        }
 
         this.write_headers(headers)
         buf.write("\r\n")
@@ -936,7 +1014,10 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         if sized : this.write_content_length(code, body.length)
         this.write_connection_header()
         if isset(plan) : this.write_file_plan_headers(plan)
-        if code >= 200 : this.write_alt_svc(headers)
+        if code >= 200 {
+            if !(isset(headers) && headers.has("date")) : write_date_header(buf)
+            this.write_alt_svc(headers)
+        }
         this.write_headers(headers)
         buf.write("\r\n")
         if !this.head {
@@ -1103,17 +1184,39 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
                 }
             }
 
-            let data = this.body_data
-            if isset(data) && this.count_bytes_to_send() == 0 {
-                this.body_data = null
-                write_all_to(writer, data) !>
-            }
-
             let pos = this.output_pos
             let bytes = out.length - pos
+            let data = this.body_data
+            if isset(data) {
+                if bytes == 0 {
+                    this.body_data = null
+                    writer.write(data) !>
+                    continue
+                }
+                if bytes < SEND_WITH_READ_MAX {
+                    let room = SEND_WITH_READ_MAX - bytes
+                    if data.bytes <= room {
+                        this.body_data = null
+                        this.reserve_output(data.bytes)
+                        out = this.output
+                        out.write(data)
+                        bytes = out.length - pos
+                    } else if isset(writer.ssl) {
+                        this.body_data = null
+                        this.reserve_output(room)
+                        out = this.output
+                        out.write(data.view(0, room))
+                        bytes = out.length - pos
+                        writer.write(out.view(pos, bytes)) !>
+                        this.output_pos += bytes
+                        writer.write(data.view(room, data.bytes - room)) !>
+                        continue
+                    }
+                }
+            }
             if bytes == 0 : break
 
-            writer.write(out.view(pos, out.length)) !>
+            writer.write(out.view(pos, bytes)) !>
             this.output_pos += bytes
         }
     }

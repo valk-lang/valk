@@ -408,3 +408,121 @@ test "QUIC: DPLPMTUD probe upgrade, loss fallback without CC penalty, PTO retran
     assert(!conn.is_draining_expired(2_010_000))
     assert(conn.is_draining_expired(conn.draining_until_us))
 }
+
+fn quic_make_test_conn(ep: net.QuicEndpoint) net.QuicConn {
+    @unsafe
+    let odcid: [u8 x 8] = { 1, 2, 3, 4, 5, 6, 7, 8 }
+    let pcid: [u8 x 8] = { 9, 8, 7, 6, 5, 4, 3, 2 }
+    let addr: [u8 x 16] = { 0... }
+    return net.QuicConn.create(ep, @ref(odcid).@cast(ptr), 8, @ref(pcid).@cast(ptr), 8, @ref(addr).@cast(ptr), 16, 1_000_000) ?! panic("QuicConn.create failed")
+}
+
+test "QUIC compliance: transport params, crypto buffer limit, frame space, stream state, and frame encoding" {
+    @unsafe
+    // RFC 9000 §18.2: clients must not send preferred_address (0x0d) or retry_source_connection_id (0x10)
+    let tp_pref = ByteBuffer.new(32)
+    net.quic_buf_put_varint(tp_pref, net.QUIC_TP_PREFERRED_ADDRESS)
+    net.quic_buf_put_varint(tp_pref, 0)
+    let ok_pref, _ = net.quic_decode_peer_transport_params(tp_pref.data, tp_pref.length)
+    assert(!ok_pref)
+
+    let tp_retry = ByteBuffer.new(32)
+    net.quic_buf_put_varint(tp_retry, net.QUIC_TP_RETRY_SCID)
+    net.quic_buf_put_varint(tp_retry, 0)
+    let ok_retry, _ = net.quic_decode_peer_transport_params(tp_retry.data, tp_retry.length)
+    assert(!ok_retry)
+
+    // RFC 9000 §7.5: CRYPTO buffer offset gap beyond 64 KiB fails push()
+    let crx = net.QuicCryptoRx {}
+    let sample = "abcd"
+    assert(!crx.push(70_000, sample.data, 4))
+    assert(crx.push(0, sample.data, 4))
+
+    let ctx = net.QuicServerContext.new(tls_cert_path(), tls_key_path()) !!
+    let ql = net.QuicListener.new(ctx, "127.0.0.1", 0, 5000, false) !!
+    let ep = net.QuicEndpoint.new(ql, 8)
+    defer ep.close()
+
+    // Empty packet (no frames) -> PROTOCOL_VIOLATION (0x0a)
+    let c0 = quic_make_test_conn(ep)
+    c0.process_frames(net.QUIC_LVL_APP, 0, sample.data, 0, 1_000_000)
+    assert(c0.closing && c0.close_err_code == net.QUIC_ERR_PROTOCOL_VIOLATION)
+    c0.free_resources()
+
+    // PATH_CHALLENGE in Handshake packet -> PROTOCOL_VIOLATION
+    let c1 = quic_make_test_conn(ep)
+    let f_pc: [u8 x 9] = { net.QUIC_FRAME_PATH_CHALLENGE, 1, 2, 3, 4, 5, 6, 7, 8 }
+    c1.process_frames(net.QUIC_LVL_HANDSHAKE, 0, @ref(f_pc).@cast(ptr), 9, 1_000_000)
+    assert(c1.closing && c1.close_err_code == net.QUIC_ERR_PROTOCOL_VIOLATION)
+    c1.free_resources()
+
+    // ACK for unsent packet number -> PROTOCOL_VIOLATION
+    let c2 = quic_make_test_conn(ep)
+    let f_ack: [u8 x 5] = { net.QUIC_FRAME_ACK, 5, 0, 0, 0 }
+    c2.process_frames(net.QUIC_LVL_APP, 0, @ref(f_ack).@cast(ptr), 5, 1_000_000)
+    assert(c2.closing && c2.close_err_code == net.QUIC_ERR_PROTOCOL_VIOLATION)
+    c2.free_resources()
+
+    // HANDSHAKE_DONE and NEW_TOKEN from client -> PROTOCOL_VIOLATION
+    let c3 = quic_make_test_conn(ep)
+    let f_hd: [u8 x 1] = { net.QUIC_FRAME_HANDSHAKE_DONE }
+    c3.process_frames(net.QUIC_LVL_APP, 0, @ref(f_hd).@cast(ptr), 1, 1_000_000)
+    assert(c3.closing && c3.close_err_code == net.QUIC_ERR_PROTOCOL_VIOLATION)
+    c3.free_resources()
+
+    let c4 = quic_make_test_conn(ep)
+    let f_nt: [u8 x 3] = { net.QUIC_FRAME_NEW_TOKEN, 1, 0x42 }
+    c4.process_frames(net.QUIC_LVL_APP, 0, @ref(f_nt).@cast(ptr), 3, 1_000_000)
+    assert(c4.closing && c4.close_err_code == net.QUIC_ERR_PROTOCOL_VIOLATION)
+    c4.free_resources()
+
+    // RETIRE_CONNECTION_ID -> PROTOCOL_VIOLATION
+    let c5 = quic_make_test_conn(ep)
+    let f_rcid: [u8 x 2] = { net.QUIC_FRAME_RETIRE_CONNECTION_ID, 1 }
+    c5.process_frames(net.QUIC_LVL_APP, 0, @ref(f_rcid).@cast(ptr), 2, 1_000_000)
+    assert(c5.closing && c5.close_err_code == net.QUIC_ERR_PROTOCOL_VIOLATION)
+    c5.free_resources()
+
+    // STREAM on send-only server-uni stream (sid=3) -> STREAM_STATE_ERROR
+    let c6 = quic_make_test_conn(ep)
+    let f_st: [u8 x 3] = { net.QUIC_FRAME_STREAM_BASE, 3, 0x41 }
+    c6.process_frames(net.QUIC_LVL_APP, 0, @ref(f_st).@cast(ptr), 3, 1_000_000)
+    assert(c6.closing && c6.close_err_code == net.QUIC_ERR_STREAM_STATE_ERROR)
+    c6.free_resources()
+
+    // STOP_SENDING on uncreated server-bidi stream (sid=1) -> STREAM_STATE_ERROR
+    let c7 = quic_make_test_conn(ep)
+    let f_ss: [u8 x 3] = { net.QUIC_FRAME_STOP_SENDING, 1, 0 }
+    c7.process_frames(net.QUIC_LVL_APP, 0, @ref(f_ss).@cast(ptr), 3, 1_000_000)
+    assert(c7.closing && c7.close_err_code == net.QUIC_ERR_STREAM_STATE_ERROR)
+    c7.free_resources()
+
+    // MAX_STREAM_DATA on receive-only client-uni stream (sid=2) -> STREAM_STATE_ERROR
+    let c8 = quic_make_test_conn(ep)
+    let f_msd: [u8 x 3] = { net.QUIC_FRAME_MAX_STREAM_DATA, 2, 10 }
+    c8.process_frames(net.QUIC_LVL_APP, 0, @ref(f_msd).@cast(ptr), 3, 1_000_000)
+    assert(c8.closing && c8.close_err_code == net.QUIC_ERR_STREAM_STATE_ERROR)
+    c8.free_resources()
+
+    // MAX_STREAMS > 2^60 -> FRAME_ENCODING_ERROR
+    let c9 = quic_make_test_conn(ep)
+    let fb = ByteBuffer.new(16)
+    fb.write_byte(net.QUIC_FRAME_MAX_STREAMS_BIDI)
+    net.quic_buf_put_varint(fb, (1.to(u64) << 60) + 1)
+    c9.process_frames(net.QUIC_LVL_APP, 0, fb.data, fb.length, 1_000_000)
+    assert(c9.closing && c9.close_err_code == net.QUIC_ERR_FRAME_ENCODING_ERROR)
+    c9.free_resources()
+
+    // NEW_CONNECTION_ID with retire_prior_to > seq or 0-byte CID -> FRAME_ENCODING_ERROR
+    let c10 = quic_make_test_conn(ep)
+    let f_ncid: [u8 x 21] = { net.QUIC_FRAME_NEW_CONNECTION_ID, 1, 2, 1, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    c10.process_frames(net.QUIC_LVL_APP, 0, @ref(f_ncid).@cast(ptr), 21, 1_000_000)
+    assert(c10.closing && c10.close_err_code == net.QUIC_ERR_FRAME_ENCODING_ERROR)
+    c10.free_resources()
+
+    let c11 = quic_make_test_conn(ep)
+    let f_ncid0: [u8 x 20] = { net.QUIC_FRAME_NEW_CONNECTION_ID, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    c11.process_frames(net.QUIC_LVL_APP, 0, @ref(f_ncid0).@cast(ptr), 20, 1_000_000)
+    assert(c11.closing && c11.close_err_code == net.QUIC_ERR_FRAME_ENCODING_ERROR)
+    c11.free_resources()
+}

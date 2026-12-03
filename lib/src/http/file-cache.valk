@@ -1,6 +1,10 @@
 use fs
 use io
 use compress
+#if OS == "linux"
+use core
+use ext
+#end
 
 // Files up to this size are kept in memory by the worker that served them
 value FILE_CACHE_MAX_FILE (1024 * 1024)
@@ -9,10 +13,163 @@ value FILE_CACHE_BUDGET (8 * 1024 * 1024)
 // Files one worker keeps track of; the cache starts over when one more is asked for
 value FILE_CACHE_MAX_ENTRIES (4096)
 
-// One version of a file, known by its size, times and inode. Each request still stats the
-// file, so a change on disk is seen at once.
+value SIDECAR_UNKNOWN (0)
+value SIDECAR_MISSING (1)
+value SIDECAR_EXISTS_UNLOADED (2)
+value SIDECAR_CACHED (3)
+value SIDECAR_TOO_LARGE (4)
+
+#if OS == "linux"
+value STATIC_IN_MODIFY (0x00000002)
+value STATIC_IN_ATTRIB (0x00000004)
+value STATIC_IN_CLOSE_WRITE (0x00000008)
+value STATIC_IN_MOVED_FROM (0x00000040)
+value STATIC_IN_MOVED_TO (0x00000080)
+value STATIC_IN_CREATE (0x00000100)
+value STATIC_IN_DELETE (0x00000200)
+value STATIC_IN_DELETE_SELF (0x00000400)
+value STATIC_IN_MOVE_SELF (0x00000800)
+value STATIC_IN_Q_OVERFLOW (0x00004000)
+value STATIC_IN_MASK (STATIC_IN_CREATE | STATIC_IN_MODIFY | STATIC_IN_CLOSE_WRITE | STATIC_IN_ATTRIB | STATIC_IN_DELETE | STATIC_IN_DELETE_SELF | STATIC_IN_MOVED_FROM | STATIC_IN_MOVED_TO | STATIC_IN_MOVE_SELF)
+value STATIC_WATCH_MAX_DIRS (512)
+value STATIC_WATCH_MAX_ENTRIES (8192)
+
+extern fn inotify_init1(flags: i32) i32;
+extern fn inotify_add_watch(fd: i32, pathname: cstring, mask: u32) i32;
+
+shared static_watch_next_id: uint (0)
+
+local struct StaticWatchScan {
+    dirs: uint (0)
+    entries: uint (0)
+}
+
+fn static_watch_scan_dir(fd: i32, dir_path: String, scan: local mut &StaticWatchScan) bool {
+    @unsafe
+    if scan.dirs >= STATIC_WATCH_MAX_DIRS : return false
+    if fs.is_symlink(dir_path) : return false
+    let wd = inotify_add_watch(fd, dir_path.data_cstring, STATIC_IN_MASK)
+    if wd < 0 : return false
+    scan.dirs++
+    let entries = fs.read_dir(dir_path) ! return false
+    defer entries.close() ! {}
+    while true {
+        let name = entries.next() ! return false
+        if !isset(name) : break
+        scan.entries++
+        if scan.entries > STATIC_WATCH_MAX_ENTRIES : return false
+        let full = fs.add(dir_path, name)
+        if fs.is_symlink(full) : return false
+        if fs.is_dir(full) {
+            if !static_watch_scan_dir(fd, full, scan) : return false
+        }
+    }
+    return true
+}
+
+fn static_watch_scan_all(fd: i32, dirs: ?atomic ServerStaticDir) bool {
+    let scan = StaticWatchScan {}
+    let cur = dirs
+    while isset(cur) {
+        if !static_watch_scan_dir(fd, cur.path, &scan) : return false
+        cur = cur.next
+    }
+    return scan.dirs > 0
+}
+
+// Watches `static_dirs` via Linux inotify so workers skip per-request `stat()` syscalls while
+// still invalidating cached files and sidecars immediately on any change.
+class StaticWatch {
+    id: uint
+    fd: i32
+    dirs: ?atomic ServerStaticDir
+    mutex: atomic core.SyncMutex (.new())
+    gen: uint (0)
+    disabled: u8 (0)
+
+    fn drain() @threadsafe {
+        @unsafe
+        this.mutex.lock()
+        let fd = this.fd
+        if fd < 0 {
+            this.mutex.unlock()
+            return
+        }
+        let changed = false
+        let rescan = false
+        let fail = false
+        let buf: [u8 x 4096] = @undefined
+        while true {
+            let n = ext.read(fd, @ref(buf).@cast(ptr), 4096)
+            if n < 0 {
+                if ext.get_errno() == ext.EINTR : continue
+                break
+            }
+            if n == 0 : break
+            changed = true
+            let len = n.to(uint)
+            let off: uint = 0
+            while off + 16 <= len {
+                let base_ptr = @ref(buf).@cast(ptr).@offset(off)
+                let mask = @ptrv(base_ptr, u32, 1)
+                let name_len = @ptrv(base_ptr, u32, 3).to(uint)
+                if off + 16 + name_len > len : break
+                if (mask & STATIC_IN_Q_OVERFLOW) != 0 {
+                    fail = true
+                } else if (mask & (STATIC_IN_CREATE | STATIC_IN_MOVED_TO | STATIC_IN_DELETE_SELF | STATIC_IN_MOVE_SELF)) != 0 {
+                    rescan = true
+                }
+                off += 16 + name_len
+            }
+        }
+        if !fail && rescan && atomic_load(this.disabled) == 0 {
+            if !static_watch_scan_all(fd, this.dirs) : fail = true
+        }
+        if fail : atomic_store(this.disabled, 1)
+        if changed || fail : atomic_store(this.gen, atomic_load(this.gen) + 1)
+        this.mutex.unlock()
+    }
+
+    fn stop() @threadsafe {
+        this.mutex.lock()
+        let fd = this.fd
+        this.fd = -1
+        atomic_store(this.disabled, 1)
+        this.mutex.unlock()
+        if fd >= 0 : ext.close(fd)
+    }
+}
+
+fn static_watch_start(dirs: ?atomic ServerStaticDir) ?atomic StaticWatch {
+    if !isset(dirs) : return null
+    let fd = inotify_init1(ext.O_NONBLOCK | ext.O_CLOEXEC)
+    if fd < 0 : return null
+    if !static_watch_scan_all(fd, dirs) {
+        ext.close(fd)
+        return null
+    }
+    let id = atomic(static_watch_next_id + 1) + 1
+    return StaticWatch {
+        id: id
+        fd: fd
+        dirs: dirs
+    }
+}
+#else
+class StaticWatch {
+    fn stop() @threadsafe {}
+}
+
+fn static_watch_start(dirs: ?atomic ServerStaticDir) ?atomic StaticWatch {
+    return null
+}
+#end
+
+// One version of a file, known by its size, times and inode. Without an active `StaticWatch`,
+// each request still stats the file, so a change on disk is seen at once.
 class CachedFile {
     meta: FileMeta
+    info: fs.FileInfo
     changed: uint
     inode: uint
     path: String
@@ -34,12 +191,48 @@ class CachedSidecar {
     modified: uint (0)
     changed: uint (0)
     inode: uint (0)
+    state: u8 (SIDECAR_UNKNOWN)
     data: ?String (null)
 }
 
 global file_cache: ?HashMap[String, CachedFile] (null)
 global file_cache_by_hash: ?HashMap[uint, CachedFile] (null)
 global file_cache_bytes: uint (0)
+#if OS == "linux"
+global file_cache_watch_id: uint (0)
+global file_cache_watch_gen: uint (0)
+#end
+
+fn file_cache_clear() {
+    let cache = file_cache
+    if isset(cache) : cache.clear()
+    let by_hash = file_cache_by_hash
+    if isset(by_hash) : by_hash.clear()
+    file_cache_bytes = 0
+}
+
+fn file_cache_sync_watch(watch: ?atomic StaticWatch) bool {
+    #if OS == "linux"
+    if !isset(watch) : return false
+    if atomic_load(watch.disabled) != 0 {
+        if file_cache_watch_id == watch.id {
+            file_cache_clear()
+            file_cache_watch_id = 0
+            file_cache_watch_gen = 0
+        }
+        return false
+    }
+    let gen = atomic_load(watch.gen)
+    if file_cache_watch_id != watch.id || file_cache_watch_gen != gen {
+        file_cache_clear()
+        file_cache_watch_id = watch.id
+        file_cache_watch_gen = gen
+    }
+    return true
+    #else
+    return false
+    #end
+}
 
 fn file_cache_hash(path: local &[u8]) uint $inline {
     let h: uint = 14695981039346656037
@@ -85,6 +278,7 @@ fn cached_file(path: String, info: fs.FileInfo) ?CachedFile {
     }
     let made = CachedFile {
         meta: file_meta(info.size, info.modified_time)
+        info: info
         changed: info.changed_time
         inode: info.inode
         path: path
@@ -153,8 +347,11 @@ fn file_cache_reserve(entry: CachedFile, bytes: uint) bool {
             entry.gzipped = null
             entry.zstded = null
             entry.zst.data = null
+            entry.zst.state = SIDECAR_UNKNOWN
             entry.br.data = null
+            entry.br.state = SIDECAR_UNKNOWN
             entry.gz.data = null
+            entry.gz.state = SIDECAR_UNKNOWN
             kept = 0
         }
         cache.set(entry.path, entry)
@@ -236,14 +433,27 @@ fn file_cache_clear_sidecar(entry: CachedFile, sidecar: CachedSidecar, data: ?St
 }
 
 // The sidecar's bytes, or null when there is no such regular file or it is too big to keep
-fn cached_sidecar_data(entry: CachedFile, sidecar: CachedSidecar) ?String {
+fn cached_sidecar_data(entry: CachedFile, sidecar: CachedSidecar, watched: bool (false)) ?String {
+    if watched {
+        if sidecar.state == SIDECAR_MISSING || sidecar.state == SIDECAR_TOO_LARGE : return null
+        if sidecar.state == SIDECAR_CACHED : return sidecar.data
+    }
     let data = sidecar.data
     let info = fs.stat(sidecar.path) !? null
-    if !isset(info) || info.kind != fs.FileKind.file || info.size > FILE_CACHE_MAX_FILE {
+    if !isset(info) || info.kind != fs.FileKind.file {
         file_cache_clear_sidecar(entry, sidecar, data)
+        sidecar.state = SIDECAR_MISSING
         return null
     }
-    if isset(data) && file_cache_same(sidecar.size, sidecar.modified, sidecar.changed, sidecar.inode, info) : return data
+    if info.size > FILE_CACHE_MAX_FILE {
+        file_cache_clear_sidecar(entry, sidecar, data)
+        sidecar.state = SIDECAR_TOO_LARGE
+        return null
+    }
+    if isset(data) && file_cache_same(sidecar.size, sidecar.modified, sidecar.changed, sidecar.inode, info) {
+        sidecar.state = SIDECAR_CACHED
+        return data
+    }
     file_cache_clear_sidecar(entry, sidecar, data)
     let read = file_cache_read(sidecar.path, info.size) ! return null
     if read.bytes != info.size : return null
@@ -253,21 +463,24 @@ fn cached_sidecar_data(entry: CachedFile, sidecar: CachedSidecar) ?String {
         sidecar.modified = info.modified_time
         sidecar.changed = info.changed_time
         sidecar.inode = info.inode
+        sidecar.state = SIDECAR_CACHED
         sidecar.data = read
+    } else {
+        sidecar.state = SIDECAR_EXISTS_UNLOADED
     }
     return read
 }
 
 // Picks a `.zst`, `.br` or `.gz` sidecar the client accepts, as `open_precompressed_sidecar` does,
 // and returns its bytes
-fn cached_precompressed(entry: CachedFile, content_type: String, compress: bool, accept_encoding: local &[u8], plan: local mut &FilePlan) ?String {
+fn cached_precompressed(entry: CachedFile, content_type: String, compress: bool, accept_encoding: local &[u8], plan: local mut &FilePlan, watched: bool (false)) ?String {
     if !compress || plan.status != 200 || !response_gzip_type(content_type) : return null
     let checked_zst = false
     let checked_br = false
     let checked_gz = false
     if request_accepts_zstd(accept_encoding) {
         checked_zst = true
-        let data = cached_sidecar_data(entry, entry.zst)
+        let data = cached_sidecar_data(entry, entry.zst, watched)
         if isset(data) {
             plan.zstd = false
             plan.gzip = false
@@ -280,7 +493,7 @@ fn cached_precompressed(entry: CachedFile, content_type: String, compress: bool,
     }
     if request_accepts_br(accept_encoding) {
         checked_br = true
-        let data = cached_sidecar_data(entry, entry.br)
+        let data = cached_sidecar_data(entry, entry.br, watched)
         if isset(data) {
             plan.zstd = false
             plan.gzip = false
@@ -293,7 +506,7 @@ fn cached_precompressed(entry: CachedFile, content_type: String, compress: bool,
     }
     if request_accepts_gzip(accept_encoding) {
         checked_gz = true
-        let data = cached_sidecar_data(entry, entry.gz)
+        let data = cached_sidecar_data(entry, entry.gz, watched)
         if isset(data) {
             plan.zstd = false
             plan.gzip = false
@@ -304,24 +517,28 @@ fn cached_precompressed(entry: CachedFile, content_type: String, compress: bool,
             return data
         }
     }
-    if !plan.vary && ((!checked_zst && cached_sidecar_exists(entry.zst)) || (!checked_br && cached_sidecar_exists(entry.br)) || (!checked_gz && cached_sidecar_exists(entry.gz))) {
+    if !plan.vary && ((!checked_zst && cached_sidecar_exists(entry.zst, watched)) || (!checked_br && cached_sidecar_exists(entry.br, watched)) || (!checked_gz && cached_sidecar_exists(entry.gz, watched))) {
         plan.vary = true
     }
     return null
 }
 
-fn cached_sidecar_exists(sidecar: CachedSidecar) bool {
-    return fs.is_file(sidecar.path)
+fn cached_sidecar_exists(sidecar: CachedSidecar, watched: bool (false)) bool {
+    if watched && sidecar.state != SIDECAR_UNKNOWN : return sidecar.state != SIDECAR_MISSING
+    let exists = fs.is_file(sidecar.path)
+    if !exists : sidecar.state = SIDECAR_MISSING
+    else if sidecar.state == SIDECAR_UNKNOWN || sidecar.state == SIDECAR_MISSING : sidecar.state = SIDECAR_EXISTS_UNLOADED
+    return exists
 }
 
 #if TEST
 /// Test hook: clears the current thread's static file cache.
 + fn file_cache_clear_for_test() {
-    let cache = file_cache
-    if isset(cache) : cache.clear()
-    let by_hash = file_cache_by_hash
-    if isset(by_hash) : by_hash.clear()
-    file_cache_bytes = 0
+    file_cache_clear()
+    #if OS == "linux"
+    file_cache_watch_id = 0
+    file_cache_watch_gen = 0
+    #end
 }
 
 /// Test hook: returns whether the current thread's tracked cache bytes match its entries.

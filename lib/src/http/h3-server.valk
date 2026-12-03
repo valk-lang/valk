@@ -80,6 +80,10 @@ class H3ServerConn {
     has_peer_control: bool (false)
     has_peer_qpack_enc: bool (false)
     has_peer_qpack_dec: bool (false)
+    has_max_push_id: bool (false)
+    max_push_id: u64 (0)
+    has_peer_goaway: bool (false)
+    peer_goaway_id: u64 (0)
     uni_streams: HashMap[u64, H3ServerUniStream] (.new(4))
     bidi_streams: HashMap[u64, H3ServerStream] (.new(16))
     next_goaway_id: u64 (0)
@@ -245,20 +249,12 @@ class H3ServerConn {
                     return false
                 }
                 this.has_peer_qpack_enc = true
-                let dropped = buf.length
-                buf.clear()
-                qst.on_recv_consumed(dropped)
-                return true
             } else if stype == H3_STREAM_QPACK_DECODER {
                 if this.has_peer_qpack_dec {
                     this.close_with_error(H3_ERR_STREAM_CREATION_ERROR)
                     return false
                 }
                 this.has_peer_qpack_dec = true
-                let dropped = buf.length
-                buf.clear()
-                qst.on_recv_consumed(dropped)
-                return true
             } else if stype == H3_STREAM_PUSH {
                 this.close_with_error(H3_ERR_STREAM_CREATION_ERROR)
                 return false
@@ -268,6 +264,62 @@ class H3ServerConn {
                 qst.on_recv_consumed(dropped)
                 return true
             }
+        }
+        if u.stream_type == H3_STREAM_QPACK_ENCODER {
+            // Server advertises QPACK max table capacity 0: only Set Capacity(0) is valid (RFC 9204 §4.3)
+            while pos < view.length {
+                let b = view[pos]
+                if (b & 0xe0) == 0x20 {
+                    let st_code, cap, next = qpack_try_read_prefixed_int(view, pos, 5)
+                    if st_code == 0 : break
+                    if st_code < 0 || cap > 0 {
+                        this.close_with_error(H3_ERR_QPACK_ENCODER_STREAM_ERROR)
+                        return false
+                    }
+                    pos = next
+                } else {
+                    this.close_with_error(H3_ERR_QPACK_ENCODER_STREAM_ERROR)
+                    return false
+                }
+            }
+            if pos > 0 {
+                if pos == buf.length : buf.clear()
+                else : buf.clear_range(0, pos)
+                qst.on_recv_consumed(pos)
+            }
+            return true
+        }
+        if u.stream_type == H3_STREAM_QPACK_DECODER {
+            // Server encoder Insert Count is always 0 (RFC 9204 §4.4)
+            while pos < view.length {
+                let b = view[pos]
+                if (b & 0xc0) == 0x40 {
+                    // Stream Cancellation (01xxxxxx)
+                    let st_code, _, next = qpack_try_read_prefixed_int(view, pos, 6)
+                    if st_code == 0 : break
+                    if st_code < 0 {
+                        this.close_with_error(H3_ERR_QPACK_DECODER_STREAM_ERROR)
+                        return false
+                    }
+                    pos = next
+                } else if (b & 0xc0) == 0x00 {
+                    // Insert Count Increment (00xxxxxx): 0 or > insert_count (0) is illegal
+                    let st_code, _, _ = qpack_try_read_prefixed_int(view, pos, 6)
+                    if st_code == 0 : break
+                    this.close_with_error(H3_ERR_QPACK_DECODER_STREAM_ERROR)
+                    return false
+                } else {
+                    // Section Acknowledgment (1xxxxxxx) with no dynamic field sections sent
+                    this.close_with_error(H3_ERR_QPACK_DECODER_STREAM_ERROR)
+                    return false
+                }
+            }
+            if pos > 0 {
+                if pos == buf.length : buf.clear()
+                else : buf.clear_range(0, pos)
+                qst.on_recv_consumed(pos)
+            }
+            return true
         }
         if u.stream_type != H3_STREAM_CONTROL {
             let dropped = buf.length
@@ -311,7 +363,40 @@ class H3ServerConn {
                 u.got_settings = true
                 if !this.parse_settings(payload) : return false
             } else if u.frame_type == H3_FRAME_GOAWAY {
+                let ok, gid, next = h3_varint_try_read(payload, 0)
+                if !ok || next != payload.length {
+                    this.close_with_error(H3_ERR_FRAME_ERROR)
+                    return false
+                }
+                if this.has_peer_goaway && gid > this.peer_goaway_id {
+                    this.close_with_error(H3_ERR_ID_ERROR)
+                    return false
+                }
+                this.has_peer_goaway = true
+                this.peer_goaway_id = gid
                 this.draining = true
+            } else if u.frame_type == H3_FRAME_MAX_PUSH_ID {
+                let ok, pid, next = h3_varint_try_read(payload, 0)
+                if !ok || next != payload.length {
+                    this.close_with_error(H3_ERR_FRAME_ERROR)
+                    return false
+                }
+                if this.has_max_push_id && pid < this.max_push_id {
+                    this.close_with_error(H3_ERR_ID_ERROR)
+                    return false
+                }
+                this.has_max_push_id = true
+                this.max_push_id = pid
+            } else if u.frame_type == H3_FRAME_CANCEL_PUSH {
+                let ok, pid, next = h3_varint_try_read(payload, 0)
+                if !ok || next != payload.length {
+                    this.close_with_error(H3_ERR_FRAME_ERROR)
+                    return false
+                }
+                if !this.has_max_push_id || pid > this.max_push_id {
+                    this.close_with_error(H3_ERR_ID_ERROR)
+                    return false
+                }
             }
         }
         if pos > 0 {
@@ -368,7 +453,7 @@ class H3ServerConn {
                 }
                 if ftype == H3_FRAME_HEADERS {
                     if st.got_trailers {
-                        st.reset(H3_ERR_FRAME_UNEXPECTED)
+                        this.close_with_error(H3_ERR_FRAME_UNEXPECTED)
                         return
                     }
                     if flen > header_limit {
@@ -377,7 +462,7 @@ class H3ServerConn {
                     }
                 } else if ftype == H3_FRAME_DATA {
                     if !st.got_headers || st.got_trailers {
-                        st.reset(H3_ERR_FRAME_UNEXPECTED)
+                        this.close_with_error(H3_ERR_FRAME_UNEXPECTED)
                         return
                     }
                 }
@@ -565,10 +650,11 @@ class H3ServerConn {
         let response: ?Response = null
         let static_info: ?fs.FileInfo = null
         let static_cached: ?CachedFile = null
+        let static_watched = false
         let path_str: ?String = null
         let query_str: ?String = null
         if method != "CONNECT" && isset(server.static_dirs) && static_dirs_may_match(server.static_dirs, path_view) {
-            let found = static_file_view(server.static_dirs, path_view)
+            let found = static_file_view(server.static_dirs, path_view, server.static_watch)
             if isset(found) {
                 if found.redirect {
                     let p = has_query ? target.range(0, qpos) : target
@@ -580,6 +666,7 @@ class H3ServerConn {
                     response = Response.file(found.path)
                     static_info = found.info
                     static_cached = found.cached
+                    static_watched = found.watched
                 }
             }
         }
@@ -632,7 +719,7 @@ class H3ServerConn {
             }
         }
         if !isset(response) || st.cancelled || this.closed : return
-        this.send_response(st, &req_view, response, static_info, static_cached) ! {
+        this.send_response(st, &req_view, response, static_info, static_cached, static_watched) ! {
             st.reset(H3_ERR_INTERNAL_ERROR)
         }
     }
@@ -709,7 +796,7 @@ class H3ServerConn {
         if isset(trailers) : h3_queue_trailers(qst, trailers)
     }
 
-    fn send_response(st: H3ServerStream, request: &RequestView, response: Response, known_info: ?fs.FileInfo, known_cached: ?CachedFile (null)) !H2Error {
+    fn send_response(st: H3ServerStream, request: &RequestView, response: Response, known_info: ?fs.FileInfo, known_cached: ?CachedFile (null), known_watched: bool (false)) !H2Error {
         let source = response.stream_reader
         let file: ?fs.FileStream = null
         let body = response.body
@@ -744,7 +831,7 @@ class H3ServerConn {
                 let in_memory = cached
                 if isset(in_memory) && !(has_plan && (plan.status == 304 || plan.status == 416)) {
                     let sidecar: ?String = null
-                    if has_plan : sidecar = cached_precompressed(in_memory, content_type, this.worker.server.compress, fh.accept_encoding, &plan)
+                    if has_plan : sidecar = cached_precompressed(in_memory, content_type, this.worker.server.compress, fh.accept_encoding, &plan, known_watched)
                     if isset(sidecar) {
                         body = sidecar
                     } else {
@@ -1042,10 +1129,17 @@ class H3Worker {
     watcher_armed: bool (false)
     watcher_timeout_ms: uint (25)
     in_dispatch: bool (false)
+    idle_waiting: bool (false)
     stopped: bool (false)
 
     fn wake() {
         this.waker.wake()
+    }
+
+    fn wake_if_idle() {
+        if this.idle_waiting && this.conns.length == 0 {
+            io.interrupt_fd(this.endpoint.fd)
+        }
     }
 
     fn take_h3_stream(conn: H3ServerConn, qst: net.QuicStream) H3ServerStream {
@@ -1176,6 +1270,7 @@ class H3Worker {
         while true {
             if !draining && this.server.stopping != 0 {
                 draining = true
+                if this.conns.length == 0 : break
                 each this.conns as c : c.send_goaway()
             }
 
@@ -1294,6 +1389,15 @@ class H3Worker {
             }
 
             if this.total_active_handlers == 0 && !this.watcher_armed {
+                #if OS == "linux"
+                if !draining && this.conns.length == 0 {
+                    if this.server.stopping != 0 : continue
+                    this.idle_waiting = true
+                    net.quic_await_fd(ep.fd, true, false, 0)
+                    this.idle_waiting = false
+                    continue
+                }
+                #end
                 net.quic_await_fd(ep.fd, true, false, wait_ms)
                 continue
             }
@@ -1326,8 +1430,7 @@ fn h3_worker_on_yield(arg: ptr) {
     worker.runner_yielded()
 }
 
-fn h3_worker_run(server: atomic ServerWorkerData, listener: atomic net.QuicListener) {
+fn h3_worker_new(server: atomic ServerWorkerData, listener: atomic net.QuicListener) H3Worker {
     let ep = net.QuicEndpoint.new(listener, server.max_connections)
-    let w = H3Worker { server: server, endpoint: ep }
-    w.run()
+    return H3Worker { server: server, endpoint: ep }
 }

@@ -903,3 +903,148 @@ test "HTTPS server: TLS certificate hot reload (manual and automatic)" {
     assert(restored)
     keepalive.close()
 }
+
+test "TLS 1.3 default cipher suites support AES-128, AES-256 and ChaCha20" {
+    let context: atomic net.SslServerContext = net.SslServerContext.new(tls_cert_path(), tls_key_path()) !!
+    let listener = net.tcp_server("127.0.0.1", 0) !!
+    defer listener.close() _
+    let port = (listener.local_address() !!).port
+
+    let suites = Array[String]{ "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256" }
+    let accept_task = co fn(l: atomic net.TcpServer, ctx: atomic net.SslServerContext, n: uint) {
+        each 0 .. n {
+            let con = l.accept(3000 * TIME_SCALE) ! return
+            con.ssl_accept(ctx, 3000 * TIME_SCALE) ! {
+                con.close() _
+                return
+            }
+            let buf = [u8]{ 0 x 16 }
+            let got = con.read(buf) !? 0
+            if got > 0 : con.write(buf.view(0, got)) _
+            con.close() _
+        }
+    }(listener, context, suites.length)
+
+    each suites as suite {
+        let cli = net.tcp_client("127.0.0.1", port) !!
+        let ssl = net.Ssl.new()
+        ssl.set_ca_cert(tls_cert_path()) !!
+        ssl.set_min_version(net.TlsVersion.tls_1_3) !!
+        ssl.set_cipher_suites(suite) !!
+        cli.ssl_connect(ssl, 3000 * TIME_SCALE) !!
+        cli.write("ping") !!
+        let reply = [u8]{ 0 x 16 }
+        let n = cli.read(reply) !!
+        assert(reply.view(0, n).to_string() == "ping")
+        cli.close() _
+    }
+    await accept_task
+}
+
+test "Multi-listener HTTP/1.1 + idle HTTP/3 enforces secondary timeout and shuts down cleanly" {
+    let server = http.Server.new("127.0.0.1", 19731, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send("ok " + req.path.to_string(), 200, "text/plain")
+    })
+    server.header_timeout_ms = 250 * TIME_SCALE
+    server.reuse_port = true
+    let sec = server.add_listener("127.0.0.1", 19732)
+    sec.tls(tls_cert_path(), tls_key_path()) !!
+    sec.http3 = true
+
+    let running = co server.start(2)
+    let stopped = false
+    defer {
+        if !stopped {
+            server.request_shutdown(1000 * TIME_SCALE)
+            await running _
+        }
+    }
+
+    // Wait for secondary listener to accept while primary (19731) and H3 stay idle:
+    // normal request succeeds, and stalled header still hits header_timeout_ms.
+    let opts = http.Options { verify_tls_cert: false, timeout_ms: 2000 * TIME_SCALE }
+    let r: ?http.ClientResponse = null
+    each 0 .. 40 {
+        let got = http.get("https://127.0.0.1:19732/sec", opts) !? null
+        if isset(got) {
+            r = got
+            break
+        }
+        time.sleep_ms(50)
+    }
+    assert(isset(r))
+    if isset(r) : assert(r.status == 200 && r.body == "ok /sec")
+
+    let slow = net.tcp_client("127.0.0.1", 19732) !!
+    let ssl = net.Ssl.new()
+    ssl.set_ca_cert(tls_cert_path()) !!
+    slow.ssl_connect(ssl, 2000 * TIME_SCALE) !!
+    slow.write("GET /slow HTTP/1.1\r\n") !!
+    slow.read_timeout_ms = 2000 * TIME_SCALE
+    let buf = [u8]{ 0 x 64 }
+    let n = slow.read(buf) !? 0
+    assert(n == 0)
+    slow.close() _
+
+    // Idle HTTP/3 workers must shut down cleanly without hanging.
+    let t0 = time.mono_ms()
+    stopped = true
+    assert(server.shutdown(2000 * TIME_SCALE))
+    await running !!
+    assert(time.mono_ms() - t0 < 500 * TIME_SCALE)
+}
+
+test "HTTPS server: coalesced TLS static responses across record sizes and multi-record POST body" {
+    let dir = fs.create_temp_dir("valk-tls-coalesce-") !!
+    defer fs.delete_all(dir) _
+    let small = "S".repeat(3_500)
+    let boundary = "B".repeat(16_100)
+    let medium = "M".repeat(22_000)
+    let large = "L".repeat(96_000)
+    fs.write(fs.add(dir, "small.txt"), small) !!
+    fs.write(fs.add(dir, "boundary.txt"), boundary) !!
+    fs.write(fs.add(dir, "medium.txt"), medium) !!
+    fs.write(fs.add(dir, "large.txt"), large) !!
+
+    let server = http.Server.new("127.0.0.1", 19737, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if req.method.equals("POST") {
+            res.send("" + req.body.length, 200, "text/plain")
+            return
+        }
+        res.send("fallback", 200, "text/plain")
+    })
+    server.tls(tls_cert_path(), tls_key_path()) !!
+    server.add_static_dir("/static", dir) !!
+    let running = co server.start(1)
+    defer {
+        server.request_shutdown(1000 * TIME_SCALE)
+        await running _
+    }
+    time.sleep_ms(30 * TIME_SCALE)
+
+    let client = http.Client.new()
+    defer client.close()
+    let opts = http.Options { verify_tls_cert: false, timeout_ms: 5000 * TIME_SCALE }
+    let base = "https://127.0.0.1:19737"
+
+    // Reuse one keep-alive TLS connection across all 4 static sizes (coalesced single-record,
+    // header+first-record split, and multi-record) plus a 100 KB POST body (multi-record read_ready).
+    let r1 = client.get(base + "/static/small.txt", opts) !!
+    assert(r1.status == 200 && r1.body == small)
+    let r2 = client.get(base + "/static/boundary.txt", opts) !!
+    assert(r2.status == 200 && r2.body == boundary)
+    let r3 = client.get(base + "/static/medium.txt", opts) !!
+    assert(r3.status == 200 && r3.body == medium)
+    let r4 = client.get(base + "/static/large.txt", opts) !!
+    assert(r4.status == 200 && r4.body == large)
+
+    // Second pass hits the watched in-memory file cache
+    let r5 = client.get(base + "/static/small.txt", opts) !!
+    assert(r5.status == 200 && r5.body == small)
+    let r6 = client.get(base + "/static/medium.txt", opts) !!
+    assert(r6.status == 200 && r6.body == medium)
+
+    let payload = "0123456789abcdef".repeat(6400) // 102,400 bytes across >6 TLS records
+    let post = client.post(base + "/upload", payload, opts) !!
+    assert(post.status == 200 && post.body == "102400")
+}

@@ -1016,3 +1016,62 @@ test "HTTP2: per-path max_request_body_size raises and lowers limits per stream"
     server.request_shutdown(1000)
     await running !!
 }
+
+test "HTTP2: h2c-only listener rejects invalid preface and caps server-initiated reset floods" {
+    let handler: atomic fn(http.Request)(http.Response) = fn(req: http.Request) http.Response {
+        return http.Response.text("ok")
+    }
+    let server = http.Server.new("127.0.0.1", 19197, handler)
+    let h2c = server.add_listener("127.0.0.1", 19198)
+    h2c.http1 = false
+    h2c.http2 = true
+    let running = co server.start(1)
+    defer stop_http_test_server(server, running)
+
+    // Invalid HTTP/2 preface on h2c-only listener closes without returning HTTP/1.1 response
+    let bad = net.tcp_client("127.0.0.1", 19198) !!
+    bad.read_timeout_ms = 2000 * TIME_SCALE
+    bad.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") !!
+    let rbuf = [u8]{ 0 x 256 }
+    let n = bad.read(rbuf) !? 0
+    assert(n == 0 || !rbuf.view(0, n).to_string().starts_with("HTTP/1.1"))
+    bad.close() _
+
+    // CVE-2025-8671 (MadeYouReset): >200 HEADERS + WINDOW_UPDATE(0) stream resets triggers GOAWAY(ENHANCE_YOUR_CALM)
+    let sock = net.tcp_client("127.0.0.1", 19198) !!
+    sock.read_timeout_ms = 2000 * TIME_SCALE
+    sock.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    sock.write(http.H2Frame { kind: 4, flags: 0, stream: 0, payload: "" }.encode() !!) !!
+    let fields = Array[http.HpackField] {
+        .{ name: ":method", value: "GET" },
+        .{ name: ":scheme", value: "http" },
+        .{ name: ":path", value: "/" },
+        .{ name: ":authority", value: "localhost" }
+    }
+    let hblock = http.hpack_encode(fields) !!
+    let bad_wu = "\x00\x00\x00\x00"
+    let batch = ByteBuffer.new(8192)
+    let sid: u32 = 1
+    each 0 .. 220 {
+        batch.write(http.H2Frame { kind: 1, flags: 5, stream: sid, payload: hblock }.encode() !!)
+        batch.write(http.H2Frame { kind: 8, flags: 0, stream: sid, payload: bad_wu }.encode() !!)
+        sid += 2
+    }
+    sock.write(batch) ! {}
+
+    let input = ByteBuffer.new(4096)
+    let got_enhance = false
+    let tries: uint = 0
+    while !got_enhance && tries < 400 {
+        tries++
+        let frame = h2_tls_frame(sock, input, "madeyoureset goaway")
+        if frame.kind == 7 && frame.payload.bytes >= 8 {
+            let r = ByteReader.new(frame.payload)
+            let _ = r.read_u32_be()
+            let code = r.read_u32_be()
+            if code == 11 : got_enhance = true
+        }
+    }
+    assert(got_enhance)
+    sock.close() _
+}

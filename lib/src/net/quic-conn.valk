@@ -39,11 +39,13 @@ class QuicServerContext {
             ERR_clear_error()
             throw .ssl
         }
-        if isset(cipher_suites) && SSL_CTX_set_ciphersuites(ctx, cipher_suites.data_cstring) != 1 {
+        let suites = cipher_suites ?? TLS1_3_DEFAULT_CIPHERSUITES
+        if SSL_CTX_set_ciphersuites(ctx, suites.data_cstring) != 1 {
             SSL_CTX_free(ctx)
             ERR_clear_error()
             throw .ssl
         }
+        SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE)
         SSL_CTX_set_alpn_select_cb(ctx, h3_alpn_select, null)
         ERR_clear_error()
         let secret_buf: [u8 x 32] = { 0... }
@@ -100,13 +102,16 @@ class QuicCryptoRx {
     buf: ByteBuffer (.new(512))
     read_off: uint (0)
     contig_end: u64 (0)
+    ooo_bytes: uint (0)
     ooo: ?Array[QuicOooChunk] (null)
 
     fn push(off: u64, src: ptr, len: uint) bool {
         @unsafe
         if len == 0 : return true
+        if off > (1.to(u64) << 62) - len.to(u64) : return false
         let end = off + len.to(u64)
         if end <= this.contig_end : return true
+        if end - this.contig_end > 65_536 : return false
         if off <= this.contig_end {
             let skip = (this.contig_end - off).to(uint)
             let take = len - skip
@@ -121,10 +126,11 @@ class QuicCryptoRx {
             this.ooo = a
             return a
         }
-        if list.length >= QUIC_MAX_CRYPTO_OOO : return false
+        if list.length >= QUIC_MAX_CRYPTO_OOO || this.ooo_bytes + len > 65_536 : return false
         let copy = ByteBuffer.new(len)
         copy.write_bytes(src, len)
         list.append(QuicOooChunk { off: off, data: copy })
+        this.ooo_bytes += len
         return true
     }
 
@@ -137,17 +143,20 @@ class QuicCryptoRx {
             let i: uint = 0
             while i < list.length {
                 let c = list[i]
-                let cend = c.off + c.data.length.to(u64)
+                let clen = c.data.length
+                let cend = c.off + clen.to(u64)
                 if cend <= this.contig_end {
+                    this.ooo_bytes = this.ooo_bytes >= clen ? this.ooo_bytes - clen : 0
                     list.swap_remove(i)
                     progressed = true
                     continue
                 }
                 if c.off <= this.contig_end {
                     let skip = (this.contig_end - c.off).to(uint)
-                    let take = c.data.length - skip
+                    let take = clen - skip
                     this.buf.write_bytes(c.data.data.@offset(skip), take)
                     this.contig_end += take.to(u64)
+                    this.ooo_bytes = this.ooo_bytes >= clen ? this.ooo_bytes - clen : 0
                     list.swap_remove(i)
                     progressed = true
                     continue
@@ -754,6 +763,10 @@ class QuicStream {
 fn quic_tls_cb_crypto_send(ssl: OSSL, buf: ptr, buf_len: uint, consumed: *uint, arg: ptr) i32 $entrance {
     @unsafe
     let conn = arg.@cast(QuicConn)
+    if !conn.got_peer_params {
+        conn.close_with_error(QUIC_ERR_CRYPTO_BASE + 109, false)
+        return 0
+    }
     let lvl = conn.tls_write_level
     if lvl > QUIC_LVL_APP : return 0
     conn.crypto_tx[lvl].append(buf, buf_len)
@@ -785,6 +798,10 @@ fn quic_tls_cb_crypto_release_rcd(ssl: OSSL, bytes_read: uint, arg: ptr) i32 $en
 
 fn quic_tls_cb_yield_secret(ssl: OSSL, prot_level: u32, direction: i32, secret: ptr, secret_len: uint, arg: ptr) i32 $entrance {
     let conn = arg.@cast(QuicConn)
+    if !conn.got_peer_params {
+        conn.close_with_error(QUIC_ERR_CRYPTO_BASE + 109, false)
+        return 0
+    }
     let lvl: uint = 0
     if prot_level == OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE {
         lvl = QUIC_LVL_HANDSHAKE
@@ -1150,6 +1167,10 @@ class QuicConn {
             ERR_clear_error()
             let r = SSL_do_handshake(this.ssl)
             if r == 1 {
+                if !this.got_peer_params {
+                    this.close_with_error(QUIC_ERR_CRYPTO_BASE + 109, false)
+                    return
+                }
                 this.handshake_done = true
                 this.addr_validated = true
                 this.need_handshake_done = true
@@ -1288,6 +1309,11 @@ class QuicConn {
             // Once client sends a valid Handshake packet, we can discard Initial keys (RFC 9001 §4.9.1)
             this.discard_level(QUIC_LVL_INITIAL)
         }
+        // RFC 9000 §17.2: reserved bits in Long Header must be zero after header/packet unprotection
+        if (@ptrv(pkt, u8, 0) & 0x0c) != 0 {
+            this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
+            return total
+        }
         this.process_frames(lvl, pn, pkt.@offset(pn_off + pn_len), pt_len, now_us)
         return total
     }
@@ -1350,12 +1376,21 @@ class QuicConn {
             this.odcid_mapped = false
             this.endpoint.remove_odcid(this)
         }
+        // RFC 9000 §17.3.1: reserved bits in Short Header must be zero after header/packet unprotection
+        if (@ptrv(pkt, u8, 0) & 0x18) != 0 {
+            this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
+            return
+        }
         this.process_frames(QUIC_LVL_APP, pn, pkt.@offset(pn_off + pn_len), pt_len, now_us)
     }
 
     fn process_frames(lvl: uint, pn: u64, data: ptr, len: uint, now_us: u64) {
         let sp = this.spaces[lvl]
         if sp.ack.is_dup(pn) : return
+        if len == 0 {
+            this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
+            return
+        }
         let ack_eliciting = false
         let got_crypto = false
         let off: uint = 0
@@ -1374,7 +1409,7 @@ class QuicConn {
             if ftype == QUIC_FRAME_ACK || ftype == QUIC_FRAME_ACK_ECN {
                 let ok, next = this.parse_ack_frame(lvl, data, off + 1, len, ftype == QUIC_FRAME_ACK_ECN, now_us)
                 if !ok {
-                    this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
+                    if !this.closing : this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
                 }
                 off = next
@@ -1415,6 +1450,20 @@ class QuicConn {
                 off = p2 + clen
                 continue
             }
+            if ftype == QUIC_FRAME_CONNECTION_CLOSE {
+                // Peer closed connection: enter draining state for 3*PTO (RFC 9000 §10.2.2)
+                this.enter_draining(now_us)
+                return
+            }
+            // RFC 9000 §12.4: only PADDING, PING, ACK, CRYPTO, CONNECTION_CLOSE (0x1c) allowed in Initial/Handshake
+            if lvl != QUIC_LVL_APP {
+                if ftype <= 0x1e {
+                    this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
+                } else {
+                    this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
+                }
+                return
+            }
             if ftype == QUIC_FRAME_MAX_DATA {
                 ack_eliciting = true
                 let ok, val, p1 = quic_get_varint(data, off + 1, len)
@@ -1437,6 +1486,15 @@ class QuicConn {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
                 }
+                let kind = sid & 0x03
+                if kind == 2 || kind == 1 || (kind == 3 && sid >= this.next_server_uni_id) {
+                    this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
+                    return
+                }
+                if kind == 0 && (sid >> 2) + 1 > this.local_max_streams_bidi {
+                    this.close_with_error(QUIC_ERR_STREAM_LIMIT_ERROR, false)
+                    return
+                }
                 let st = this.streams.get(sid) !? null
                 if isset(st) && val > st.send_max_data {
                     st.send_max_data = val
@@ -1448,7 +1506,7 @@ class QuicConn {
             if ftype == QUIC_FRAME_MAX_STREAMS_BIDI || ftype == QUIC_FRAME_MAX_STREAMS_UNI {
                 ack_eliciting = true
                 let ok, val, p1 = quic_get_varint(data, off + 1, len)
-                if !ok {
+                if !ok || val > (1.to(u64) << 60) {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
                 }
@@ -1464,6 +1522,11 @@ class QuicConn {
                 let ok3, _, p3 = quic_get_varint(data, p2, len)
                 if !ok1 || !ok2 || !ok3 {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
+                    return
+                }
+                if (sid & 0x01) != 0 {
+                    // Send-only server-uni (3) or unopened server-bidi (1)
+                    this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
                     return
                 }
                 let st = this.streams.get(sid) !? null
@@ -1482,6 +1545,15 @@ class QuicConn {
                 let ok2, err_code, p2 = quic_get_varint(data, p1, len)
                 if !ok1 || !ok2 {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
+                    return
+                }
+                let kind = sid & 0x03
+                if kind == 2 || kind == 1 || (kind == 3 && sid >= this.next_server_uni_id) {
+                    this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
+                    return
+                }
+                if kind == 0 && (sid >> 2) + 1 > this.local_max_streams_bidi {
+                    this.close_with_error(QUIC_ERR_STREAM_LIMIT_ERROR, false)
                     return
                 }
                 let st = this.streams.get(sid) !? null
@@ -1503,10 +1575,14 @@ class QuicConn {
             }
             if ftype == QUIC_FRAME_STREAM_DATA_BLOCKED {
                 ack_eliciting = true
-                let ok1, _, p1 = quic_get_varint(data, off + 1, len)
+                let ok1, sid, p1 = quic_get_varint(data, off + 1, len)
                 let ok2, _, p2 = quic_get_varint(data, p1, len)
                 if !ok1 || !ok2 {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
+                    return
+                }
+                if (sid & 0x01) != 0 {
+                    this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
                     return
                 }
                 off = p2
@@ -1514,8 +1590,8 @@ class QuicConn {
             }
             if ftype == QUIC_FRAME_STREAMS_BLOCKED_BIDI || ftype == QUIC_FRAME_STREAMS_BLOCKED_UNI {
                 ack_eliciting = true
-                let ok, _, p1 = quic_get_varint(data, off + 1, len)
-                if !ok {
+                let ok, val, p1 = quic_get_varint(data, off + 1, len)
+                if !ok || val > (1.to(u64) << 60) {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
                 }
@@ -1530,15 +1606,19 @@ class QuicConn {
             }
             if ftype == QUIC_FRAME_NEW_CONNECTION_ID {
                 ack_eliciting = true
-                let ok1, _, p1 = quic_get_varint(data, off + 1, len)
-                let ok2, _, p2 = quic_get_varint(data, p1, len)
-                if !ok1 || !ok2 || p2 >= len {
+                let ok1, seq, p1 = quic_get_varint(data, off + 1, len)
+                let ok2, retire_prior_to, p2 = quic_get_varint(data, p1, len)
+                if !ok1 || !ok2 || p2 >= len || retire_prior_to > seq {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
                 }
                 let clen = @ptrv(data, u8, p2).to(uint)
-                if p2 + 1 + clen + 16 > len {
+                if clen == 0 || clen > 20 || p2 + 1 + clen + 16 > len {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
+                    return
+                }
+                if this.peer_cid_len == 0 {
+                    this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
                     return
                 }
                 off = p2 + 1 + clen + 16
@@ -1546,13 +1626,14 @@ class QuicConn {
             }
             if ftype == QUIC_FRAME_RETIRE_CONNECTION_ID {
                 ack_eliciting = true
-                let ok, _, p1 = quic_get_varint(data, off + 1, len)
+                let ok, _, _ = quic_get_varint(data, off + 1, len)
                 if !ok {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
                 }
-                off = p1
-                continue
+                // Server only issues CID seq 0 (the active packet DCID); retiring seq 0 or unissued >=1 is PROTOCOL_VIOLATION
+                this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
+                return
             }
             if ftype == QUIC_FRAME_PATH_CHALLENGE {
                 ack_eliciting = true
@@ -1575,22 +1656,15 @@ class QuicConn {
                 off += 9
                 continue
             }
-            if ftype == QUIC_FRAME_CONNECTION_CLOSE || ftype == QUIC_FRAME_CONNECTION_CLOSE_APP {
-                // Peer closed connection: enter draining state for 3*PTO (RFC 9000 §10.2.2)
+            if ftype == QUIC_FRAME_CONNECTION_CLOSE_APP {
                 this.enter_draining(now_us)
                 return
             }
-            if ftype == QUIC_FRAME_NEW_TOKEN {
-                ack_eliciting = true
-                let ok, tlen, p1 = quic_get_varint(data, off + 1, len)
-                if !ok || tlen > (len - p1).to(u64) {
-                    this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
-                    return
-                }
-                off = p1 + tlen.to(uint)
-                continue
+            if ftype == QUIC_FRAME_NEW_TOKEN || ftype == QUIC_FRAME_HANDSHAKE_DONE {
+                this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
+                return
             }
-            // Unknown or disallowed frame type (e.g. HANDSHAKE_DONE from client)
+            // Unknown frame type
             this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
             return
         }
@@ -1624,12 +1698,16 @@ class QuicConn {
             slen = v.to(uint)
             p = p3
         }
-        // Only client-initiated streams (bit 0 == 0) may be opened by client
+        // RFC 9000 §19.8: STREAM on send-only (server uni) or unopened server-initiated stream is STREAM_STATE_ERROR
+        if (sid & 0x03) == 3 {
+            this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
+            return (false, off)
+        }
         let st = this.streams.get(sid) !? null
         if !isset(st) {
             if (sid & 0x01) != 0 {
-                // Stream frame on server-initiated stream we don't know
-                return (true, p + slen)
+                this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
+                return (false, off)
             }
             let is_uni = (sid & 0x02) != 0
             let seq = (sid >> 2) + 1
@@ -1684,6 +1762,10 @@ class QuicConn {
         if first_range > largest : return (false, off)
 
         let sp = this.spaces[lvl]
+        if largest >= sp.next_pn {
+            this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
+            return (false, off)
+        }
         let prev_largest_acked = sp.largest_acked
         let had_acked = sp.has_acked
         let newly_acked_largest = false
@@ -2076,10 +2158,11 @@ class QuicConn {
         let sp = this.spaces[lvl]
         if sp.discarded || !this.tx_cipher[lvl].ready : return (0, false)
         let ctx = this.crypto_tx[lvl]
-        let send_ack = sp.ack.should_send(now_us)
-        let send_crypto = ctx.has_pending()
-        let send_probe = this.pto_probes[lvl] > 0
-        let send_close = this.closing && !this.close_sent && !this.tx_cipher[QUIC_LVL_APP].ready && lvl == this.tls_write_level
+        let send_ack = !this.closing && sp.ack.should_send(now_us)
+        let send_crypto = !this.closing && ctx.has_pending()
+        let send_probe = !this.closing && this.pto_probes[lvl] > 0
+        let send_close = this.closing && !this.close_sent && !this.close_is_app
+            && (lvl == QUIC_LVL_HANDSHAKE || !this.tx_cipher[QUIC_LVL_HANDSHAKE].ready)
         if !send_ack && !send_crypto && !send_probe && !send_close : return (0, false)
 
         // Header layout: flags(1) + ver(4) + dcid_len(1) + dcid + scid_len(1) + scid + [tok_len(1)] + length(2) + pn(2)
@@ -2114,14 +2197,12 @@ class QuicConn {
             let ok, p2 = sp.ack.write_ack(dst, p, payload_end, now_us, QUIC_LOCAL_ACK_DELAY_EXP)
             if ok : p = p2
         }
-        if send_close && p + 6 <= payload_end {
+        if send_close && p + 12 <= payload_end {
             @ptrv(dst, u8, p) = QUIC_FRAME_CONNECTION_CLOSE
             p++
             p = quic_put_varint(dst, p, this.close_err_code)
             p = quic_put_varint(dst, p, 0)
             p = quic_put_varint(dst, p, 0)
-            this.close_sent = true
-            this.last_close_tx_us = now_us
         }
         if send_crypto && !this.closing {
             // Retransmit lost crypto range first, otherwise fresh bytes
@@ -2234,7 +2315,7 @@ class QuicConn {
 
         // 1. CONNECTION_CLOSE
         if this.closing && !this.close_sent {
-            if p + 8 <= payload_end {
+            if p + 12 <= payload_end {
                 @ptrv(dst, u8, p) = this.close_is_app ? QUIC_FRAME_CONNECTION_CLOSE_APP : QUIC_FRAME_CONNECTION_CLOSE
                 p++
                 p = quic_put_varint(dst, p, this.close_err_code)
@@ -2245,12 +2326,12 @@ class QuicConn {
             }
         }
         // 2. ACK
-        if sp.ack.should_send(now_us) {
+        if !this.closing && sp.ack.should_send(now_us) {
             let ok, p2 = sp.ack.write_ack(dst, p, payload_end, now_us, QUIC_LOCAL_ACK_DELAY_EXP)
             if ok : p = p2
         }
         // 3. HANDSHAKE_DONE
-        if this.need_handshake_done && p < payload_end {
+        if !this.closing && this.need_handshake_done && p < payload_end {
             @ptrv(dst, u8, p) = QUIC_FRAME_HANDSHAKE_DONE
             p++
             this.need_handshake_done = false
@@ -2258,7 +2339,7 @@ class QuicConn {
             flags = flags | QSP_HANDSHAKE_DONE
         }
         // 4. PATH_RESPONSE
-        if this.need_path_response && p + 9 <= payload_end {
+        if !this.closing && this.need_path_response && p + 9 <= payload_end {
             @ptrv(dst, u8, p) = QUIC_FRAME_PATH_RESPONSE
             mem.copy_bytes(@ref(this.path_challenge_data).@cast(ptr), dst.@offset(p + 1), 8)
             p += 9
@@ -2266,7 +2347,7 @@ class QuicConn {
             ae = true
         }
         // 5. Connection flow control & stream credit
-        if this.need_max_data && p + 9 <= payload_end {
+        if !this.closing && this.need_max_data && p + 9 <= payload_end {
             @ptrv(dst, u8, p) = QUIC_FRAME_MAX_DATA
             p++
             p = quic_put_varint(dst, p, this.recv_max_data)
@@ -2274,7 +2355,7 @@ class QuicConn {
             ae = true
             flags = flags | QSP_MAX_DATA
         }
-        if this.need_max_streams_bidi && p + 9 <= payload_end {
+        if !this.closing && this.need_max_streams_bidi && p + 9 <= payload_end {
             @ptrv(dst, u8, p) = QUIC_FRAME_MAX_STREAMS_BIDI
             p++
             p = quic_put_varint(dst, p, this.local_max_streams_bidi)
@@ -2420,7 +2501,7 @@ class QuicConn {
         }
 
         // 7. PTO probe PING if needed
-        if this.pto_probes[QUIC_LVL_APP] > 0 {
+        if !this.closing && this.pto_probes[QUIC_LVL_APP] > 0 {
             this.pto_probes[QUIC_LVL_APP]--
             if !ae && p < payload_end {
                 @ptrv(dst, u8, p) = QUIC_FRAME_PING
@@ -2509,6 +2590,7 @@ class QuicConn {
             let dst = @ref(buf).@cast(ptr)
             let off: uint = 0
             let has_ae_initial = false
+            let sending_close = this.closing && !this.close_sent
             if !this.spaces[QUIC_LVL_INITIAL].discarded {
                 let n, ae = this.build_long_packet(QUIC_LVL_INITIAL, dst, 1200, now_us)
                 off += n
@@ -2523,6 +2605,10 @@ class QuicConn {
                 off += n
             }
             if off == 0 : break
+            if sending_close {
+                this.close_sent = true
+                this.last_close_tx_us = now_us
+            }
             // Pad datagrams carrying ack-eliciting Initial packets to 1200 bytes (RFC 9000 §14.1)
             if has_ae_initial && off < 1200 {
                 mem.clear_bytes(dst.@offset(off), 1200 - off)

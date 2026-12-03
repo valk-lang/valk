@@ -1,5 +1,6 @@
 
 use core
+use fs
 use time
 use net
 use io
@@ -11,8 +12,10 @@ use coro
 
 // Sleep between drain passes over the open connections
 value DRAIN_POLL_MS (10)
-// How often read deadlines are checked; a read past its deadline is interrupted
+// How often read deadlines are checked when sub-second timeouts are configured
 value SWEEP_MS (25)
+// How often read deadlines are checked with standard >=1s timeouts
+value SWEEP_NORMAL_MS (250)
 // How often the idle deadlines of parked connections are checked
 value PARKED_SWEEP_MS (1000)
 // How long the watcher of parked connections waits before it checks whether the worker ended
@@ -35,6 +38,7 @@ value SERVE_POOL_MAX (1024)
 value SERVE_IDLE_MAX (64)
 value SERVE_ACTIVE_MAX (4096)
 value H2_SERVE_POOL_MAX (32)
+value H2_SERVE_ACTIVE_MAX (256)
 value SPARE_CONNECTIONS (64)
 // How often a worker checks whether it went idle. It is idle when it allocated less than
 // IDLE_ALLOCATED since the last check; it then gives back memory when it held IDLE_RELEASE more
@@ -46,10 +50,17 @@ value IDLE_RELEASE (16 * 1024 * 1024)
 value IDLE_RETRY_MAX_MS (60_000)
 // A worker collects once dropped request bodies add up to this: they are garbage from then on,
 // and a burst of them would otherwise wait for the next collection on top of the new ones
-value BODY_GARBAGE_MAX (64 * 1024 * 1024)
-value LARGE_BODY_SIZE (1024 * 1024)
+value BODY_GARBAGE_MAX (32 * 1024 * 1024)
+value LARGE_BODY_SIZE (64 * 1024)
 // Above `max_memory`, how often a worker tries to free memory before it refuses requests
-value MEMORY_RELEASE_MS (250)
+value MEMORY_RELEASE_MS (1000)
+// Maximum concurrent io_uring direct-accept helper coroutines spawned during connection bursts
+value ACCEPT_BURST_HELPERS (15)
+
+#if OS == "linux"
+// Epoll tag reserved for the server's shared inotify fd (below uint.$max used by watch_efd)
+value STATIC_WATCH_SLOT (uint.$max - 1)
+#end
 
 #if URING
 // Side-event payloads of parked polls: the slot plus one, then its generation.
@@ -95,6 +106,12 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
         server: server
         now: time.mono_ms()
     }
+    refresh_date_header()
+    cached_date_managed = true
+    defer { cached_date_managed = false }
+    #if OS == "linux"
+    worker.cgroup_mem_fd = open_cgroup_memory_fd()
+    #end
     #if URING
     // Plain connections live in this thread's io_uring table when `direct` is enabled;
     // even without `direct`, plain WebSockets use io_uring multishot recv + async send
@@ -126,17 +143,20 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     #end
     #if OS == "linux"
     if !worker.direct : worker.parking = true
+    if isset(server.static_watch) : worker.ensure_epoll()
     #end
 
     let accept_tasks = Array[co()].new()
     let h3_tasks = Array[co()].new()
+    let h3_workers = Array[H3Worker].new()
     let l: ?atomic ServerListenerData = server.listeners
     let is_first = true
     while isset(l) {
         let ql = listener_worker_quic(l, worker_id)
         if isset(ql) {
-            let quic_l = ql
-            h3_tasks.append(co h3_worker_run(server, quic_l))
+            let h3w = h3_worker_new(server, ql)
+            h3_workers.append(h3w)
+            h3_tasks.append(co h3w.run())
         }
         if !is_first {
             let extra_l = l
@@ -154,6 +174,7 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     worker.accept_loop(server.listeners, worker_id)
     each accept_tasks as task : await task
     if isset(reload_task) : await reload_task
+    each h3_workers as h3w : h3w.wake_if_idle()
     worker.drain()
     each h3_tasks as task : await task
     worker.return_body_room()
@@ -163,6 +184,10 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
         waker.wake()
     }
     #if OS == "linux"
+    if worker.cgroup_mem_fd >= 0 {
+        ext.close(worker.cgroup_mem_fd)
+        worker.cgroup_mem_fd = -1
+    }
     if worker.watch_efd >= 0 {
         @unsafe
         let one: u64 = 1
@@ -245,6 +270,10 @@ class Worker {
     // The clock reading of the last `over_memory` check and its answer
     memory_checked_at: uint (uint.$max)
     memory_over: bool (false)
+    memory_body_over: bool (false)
+    cgroup_mem_fd: i32 (-1)
+    cgroup_mem_at: uint (uint.$max)
+    cgroup_mem_cached: uint (0)
     // Wakes of parked connections in the current rate window, when it started, and wakes per
     // second over the last one
     wake_window_count: uint (0)
@@ -290,6 +319,7 @@ class Worker {
     epoll_fd: i32 (-1)
     watch_efd: i32 (-1)
     sweeping_clients: bool (false)
+    sweep_armed: bool (false)
     // Connections are direct descriptors of this thread's io_uring, parked on polls there whose
     // completions come through `side`
     direct: bool (false)
@@ -299,6 +329,14 @@ class Worker {
     side: ?coro.SideChannel (null)
     ws_sends: Array[WsSendSlot] (.{})
     free_ws_sends: Array[uint] (.{})
+    watch_gen: uint (0)
+    pending_side: Array[coro.SideEvent] (.{})
+    inline_ws_conn: ?Connection (null)
+    inline_ws_buf: ?ptr (null)
+    inline_ws_len: uint (0)
+    inline_ws_pos: uint (0)
+    inline_events: ?Array[coro.SideEvent] (null)
+    inline_event_idx: uint (0)
     #end
     // Connections can wait for their next request without a coroutine
     parking: bool (false)
@@ -329,17 +367,46 @@ class Worker {
     h2_idle_servers: Array[sync.Waker] (.{})
     h2_active_conn: ?H2Connection (null)
     h2_servers: uint (0)
+    h2_overflow_servers: uint (0)
     h2_runners: uint (0)
     h2_waking: uint (0)
+    accept_helpers: uint (0)
     // Set once the worker drained: the watcher of parked connections ends
     ended: bool (false)
 
+    fn sweep_interval_ms() uint {
+        let s = this.server
+        let h = s.header_timeout_ms
+        let b = s.body_timeout_ms
+        let i = s.idle_timeout_ms
+        if (h > 0 && h < 1000) || (b > 0 && b < 1000) || (i > 0 && i < 1000) : return SWEEP_MS
+        return SWEEP_NORMAL_MS
+    }
+
+    fn needs_fast_parked_sweep() bool {
+        let s = this.server
+        let h = s.header_timeout_ms
+        let b = s.body_timeout_ms
+        let i = s.idle_timeout_ms
+        return (h > 0 && h < 2000) || (b > 0 && b < 2000) || (i > 0 && i < 2000)
+    }
+
     fn accept_timeout_ms() uint {
-        if this.clients.length > 0 : return SWEEP_MS
+        if this.clients.length > 0 : return this.sweep_interval_ms()
         if this.parked_list.length == 0 && !this.has_idle_memory() : return 0
         let idle = this.server.idle_timeout_ms
         if idle > 0 && idle < PARKED_SWEEP_MS : return SWEEP_MS
         return PARKED_SWEEP_MS
+    }
+
+    fn sweep_active() {
+        let interval = this.sweep_interval_ms()
+        while !this.ended && this.clients.length > 0 {
+            time.sleep_ms(interval)
+            if this.ended : break
+            this.tick()
+        }
+        this.sweeping_clients = false
     }
 
     fn has_idle_memory() bool {
@@ -354,13 +421,24 @@ class Worker {
         let sock = listener_worker_socket(listener, worker_id)
         let shared_listener = !isset(listener.extra_sockets)
         let use_direct = this.direct && !isset(listener.tls_context)
+        let burst: uint = 0
         while server.stopping == 0 {
-            this.tick()
+            let want_sweep = !this.sweep_armed
+            if want_sweep : this.tick()
             if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) {
+                burst = 0
                 time.sleep_ms(1)
                 continue
             }
-            let netcon = this.accept(sock, use_direct) ! {
+            let before = this.now
+            let timeout_ms: uint = 0
+            if want_sweep {
+                timeout_ms = this.accept_timeout_ms()
+                if timeout_ms > 0 : this.sweep_armed = true
+            }
+            let netcon = this.accept(sock, use_direct, timeout_ms) ! {
+                if timeout_ms > 0 : this.sweep_armed = false
+                burst = 0
                 if server.stopping != 0 || E == .io(.closed) : break
                 if E == .io(.timeout) : continue
                 if E == .max_connections {
@@ -378,15 +456,56 @@ class Worker {
                 continue
                 #end
             }
+            if timeout_ms > 0 : this.sweep_armed = false
             this.handle(netcon, listener)
+            if use_direct && this.now - before <= 1 {
+                burst++
+                if burst >= 4 && this.accept_helpers < ACCEPT_BURST_HELPERS && server.stopping == 0 {
+                    this.accept_helpers++
+                    ++server.acceptors
+                    co this.accept_burst_helper(listener, sock, shared_listener)
+                }
+            } else {
+                burst = 0
+            }
         }
         if --server.acceptors == 0 {
             close_all_listeners(server.listeners)
         }
     }
 
-    fn accept(sock: atomic net.TcpServer, use_direct: bool) net.TcpConnection !net.NetError {
-        let timeout_ms = this.accept_timeout_ms()
+    fn accept_burst_helper(listener: atomic ServerListenerData, sock: atomic net.TcpServer, shared_listener: bool) {
+        let server = this.server
+        while server.stopping == 0 {
+            if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) : break
+            let netcon = this.accept_burst(sock) ! break
+            this.handle(netcon, listener)
+        }
+        this.accept_helpers--
+        if --server.acceptors == 0 {
+            close_all_listeners(server.listeners)
+        }
+    }
+
+    fn accept_burst(sock: atomic net.TcpServer) net.TcpConnection !net.NetError {
+        #if URING
+        let ring = this.accept_ring()
+        let accepted = sock.accept_direct(100, ring) ! {
+            if E != .max_connections : throw E
+            while this.ring_connections.length <= ring : this.ring_connections.append(0)
+            this.ring_connections.set(ring, uint.$max / 2) _
+            throw E
+        }
+        if isset(accepted) {
+            while this.ring_connections.length <= ring : this.ring_connections.append(0)
+            this.ring_connections.set(ring, (this.ring_connections.get(ring) !? 0) + 1) _
+            return accepted
+        }
+        #end
+        return sock.accept(100) !>
+    }
+
+    fn accept(sock: atomic net.TcpServer, use_direct: bool, timeout_ms: uint) net.TcpConnection !net.NetError {
         #if URING
         if use_direct {
             let ring = this.accept_ring()
@@ -526,6 +645,13 @@ class Worker {
         #end
         this.add_client(http_con)
 
+        // Under high concurrency, park plain HTTP/1.1 connections directly into io_uring/epoll
+        // instead of spawning thousands of per-connection coroutine stacks
+        if this.parking && this.clients.length >= SERVE_POOL_MAX && !rejected && !isset(listener.tls_context) && listener.http1 {
+            http_con.init_plain()
+            if http_con.park() : return
+        }
+
         // The TLS handshake happens inside the coroutine, so a slow client
         // never stalls the acceptor
         co http_con.handle()
@@ -536,8 +662,9 @@ class Worker {
     fn tick() {
         let now = time.mono_ms()
         this.now = now
-        if now - this.last_sweep < SWEEP_MS : return
+        if now - this.last_sweep < this.sweep_interval_ms() : return
         this.last_sweep = now
+        refresh_date_header()
         each this.clients as connection {
             let deadline = connection.deadline_ms
             if deadline > 0 && now >= deadline : connection.netcon.interrupt()
@@ -624,22 +751,59 @@ class Worker {
         this.idle_collections = gc.gc.collect_count
     }
 
+    // Process memory: higher of the GC heap and (inside a memory-capped Linux container)
+    // the cgroup's `memory.current`, which also accounts for kernel socket buffers.
+    fn used_memory(force: bool (false)) uint {
+        let used = gc.mem_usage_shared
+        #if OS == "linux"
+        if this.cgroup_mem_fd >= 0 {
+            if force || this.cgroup_mem_at == uint.$max || this.now - this.cgroup_mem_at >= SWEEP_MS {
+                this.cgroup_mem_at = this.now
+                this.cgroup_mem_cached = read_cgroup_memory(this.cgroup_mem_fd)
+            }
+            if this.cgroup_mem_cached > used : used = this.cgroup_mem_cached
+        }
+        #end
+        return used
+    }
+
     // See `Server.max_memory`. The process-wide count every thread updates is read once per
     // tick of the worker's clock
     fn over_memory() bool {
         let limit = this.server.max_memory
         if limit == 0 : return false
         if this.now == this.memory_checked_at : return this.memory_over
+        this.refresh_memory_state(limit)
+        return this.memory_over
+    }
+
+    // Lower watermark (3/4 of `max_memory`) used before reserving large request/response/WS
+    // buffers so small GETs keep answering 200 while body floods shed load well before OOM.
+    fn over_memory_body() bool {
+        let limit = this.server.max_memory
+        if limit == 0 : return false
+        if this.now == this.memory_checked_at : return this.memory_body_over
+        this.refresh_memory_state(limit)
+        return this.memory_body_over
+    }
+
+    fn refresh_memory_state(limit: uint) {
         this.memory_checked_at = this.now
-        this.memory_over = false
-        if gc.mem_usage_shared < limit : return false
+        let soft = limit / 4 * 3
+        let used = this.used_memory(false)
+        if used < soft {
+            this.memory_over = false
+            this.memory_body_over = false
+            return
+        }
         let now = time.mono_ms()
         if now - this.last_memory_release >= MEMORY_RELEASE_MS {
             this.last_memory_release = now
             gc.release_memory()
+            used = this.used_memory(true)
         }
-        this.memory_over = gc.mem_usage_shared >= limit
-        return this.memory_over
+        this.memory_over = used >= limit
+        this.memory_body_over = used >= soft
     }
 
     // A request's input storage of `size` bytes was dropped
@@ -648,6 +812,15 @@ class Worker {
         this.body_garbage += size
         if this.body_garbage < BODY_GARBAGE_MAX : return
         this.body_garbage = 0
+        let limit = this.server.max_memory
+        if limit > 0 && this.used_memory(false) >= limit / 2 {
+            let now = time.mono_ms()
+            if now - this.last_memory_release >= MEMORY_RELEASE_MS {
+                this.last_memory_release = now
+                gc.release_memory()
+                return
+            }
+        }
         gc.collect()
     }
 
@@ -710,6 +883,28 @@ class Worker {
     }
 
     #if OS == "linux"
+    fn ensure_epoll() bool {
+        if this.epoll_fd >= 0 : return true
+        this.epoll_fd = ext.epoll_create1(io.EPOLL_CLOEXEC)
+        if this.epoll_fd < 0 {
+            this.parking = false
+            return false
+        }
+        this.watch_efd = ext.eventfd(0, io.EPOLL_CLOEXEC | 0x800)
+        if this.watch_efd >= 0 {
+            if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, this.watch_efd, io.EPOLLIN, uint.$max) != 0 {
+                ext.close(this.watch_efd)
+                this.watch_efd = -1
+            }
+        }
+        let sw = this.server.static_watch
+        if isset(sw) && sw.fd >= 0 {
+            io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, sw.fd, io.EPOLLIN, STATIC_WATCH_SLOT)
+        }
+        co this.watch_parked()
+        return true
+    }
+
     // Parks a connection in the epoll set; false when it has input already or epoll refuses it.
     // A connection is registered once, edge-triggered, so parking again needs no system call:
     // input that arrives while it is busy shows up as `input_signaled` instead
@@ -747,21 +942,7 @@ class Worker {
             return true
         }
         #end
-        if this.epoll_fd < 0 {
-            this.epoll_fd = ext.epoll_create1(io.EPOLL_CLOEXEC)
-            if this.epoll_fd < 0 {
-                this.parking = false
-                return false
-            }
-            this.watch_efd = ext.eventfd(0, io.EPOLL_CLOEXEC | 0x800)
-            if this.watch_efd >= 0 {
-                if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, this.watch_efd, io.EPOLLIN, uint.$max) != 0 {
-                    ext.close(this.watch_efd)
-                    this.watch_efd = -1
-                }
-            }
-            co this.watch_parked()
-        }
+        if !this.ensure_epoll() : return false
         if connection.input_signaled || isset(connection.netcon.ssl) {
             connection.input_signaled = false
             let entry = ext.libc_pollfd { fd: fd, events: ext.POLLIN.to(i16), revents: 0 }
@@ -792,8 +973,9 @@ class Worker {
             if ready.is_timeout() : continue
             if !ready.is_readable() : continue
             let count = ext.epoll_wait(this.epoll_fd, base, WATCH_BATCH, 0)
-            let now = time.mono_ms()
+            let now: uint = 0
             let i = 0
+            let woken: uint = 0
             let ws_woke: uint = 0
             while i < count {
                 // Both Linux targets are little-endian; packed event data may be unaligned
@@ -802,6 +984,11 @@ class Worker {
                 let slot = (event + io.EPOLL_DATA_OFFSET).read_uint_le()
                 i++
                 if slot == uint.$max : continue
+                if slot == STATIC_WATCH_SLOT {
+                    let sw = this.server.static_watch
+                    if isset(sw) : sw.drain()
+                    continue
+                }
                 let connection = (this.parked.get(slot) !? null) ?! continue
                 if connection.uring_polled : continue
                 // The client's end gets no later edge, and a read of its last request stops before it
@@ -811,11 +998,15 @@ class Worker {
                     connection.input_signaled = true
                     continue
                 }
+                if now == 0 : now = time.mono_ms()
                 if isset(connection.ws) : ws_woke++
+                woken++
                 this.wake(connection, now)
             }
-            this.dispatch_ready()
-            if ws_woke == 0 : this.batch_wait(count > 0 ? count.to(uint) : 0, now)
+            if woken > 0 {
+                this.dispatch_ready()
+                if ws_woke == 0 : this.batch_wait(woken, now)
+            }
         }
         if this.watch_efd >= 0 {
             io.close(this.watch_efd) ! {}
@@ -928,11 +1119,13 @@ class Worker {
             ws_give_buf(buf)
             this.free_ws_sends.append(send_id)
             ws.writing = false
+            ws.notify_write_done()
             ws.finish()
             return
         }
         let sent = res.to(uint)
-        if sent < expected && !ws.closed {
+        let can_drain = !ws.closed || isset(ws.finish_waker)
+        if sent < expected && can_drain {
             let tail = expected - sent
             if ws.queue.length == 0 {
                 buf.clear_until(sent)
@@ -948,51 +1141,111 @@ class Worker {
             ws_give_buf(buf)
             this.free_ws_sends.append(send_id)
             ws.writing = false
-            ws.flush_pending() ! ws.finish()
+            ws.flush_pending(true) ! ws.finish()
+            if !ws.writing : ws.notify_write_done()
             return
         }
         buf.clear()
         if buf.size > 4096 || this.free_ws_sends.length >= 2048 : ws_give_buf(buf)
         this.free_ws_sends.append(send_id)
         ws.writing = false
-        if ws.queue.length > 0 && !ws.closed {
-            ws.flush_pending() ! ws.finish()
+        if ws.queue.length > 0 && can_drain {
+            ws.flush_pending(true) ! ws.finish()
         }
+        if !ws.writing : ws.notify_write_done()
+    }
+
+    // Called synchronously by the scheduler when an inline WebSocket callback yields inside
+    // `watch_direct`: flushes any unconsumed tail of the ring buffer into `ws.input` before
+    // any subsequent multishot CQE can arrive, hands off remaining events, and spawns a
+    // replacement watcher coroutine so other connections never stall.
+    fn watch_direct_yielded() {
+        @unsafe
+        let conn = this.inline_ws_conn
+        let buf = this.inline_ws_buf
+        this.inline_ws_conn = null
+        this.inline_ws_buf = null
+        if isset(conn) {
+            let ws = conn.ws
+            if isset(ws) {
+                ws.inline_yielded = true
+                ws.inline_more = false
+                if isset(buf) && this.inline_ws_pos < this.inline_ws_len {
+                    let tail = this.inline_ws_len - this.inline_ws_pos
+                    ws.append_received_raw(buf.@offset(this.inline_ws_pos), tail)
+                    conn.recv_bytes += tail
+                    this.inline_ws_pos = this.inline_ws_len
+                }
+            }
+        }
+        let events = this.inline_events
+        let next_idx = this.inline_event_idx + 1
+        this.inline_events = null
+        if isset(events) {
+            let i = next_idx
+            while i < events.length {
+                let ev = events.get(i) ! break
+                this.pending_side.append(ev)
+                i++
+            }
+            events.clear()
+        }
+        io.grow_recv_buffers()
+        if this.ready.length > 0 : this.dispatch_ready()
+        this.watch_gen++
+        let gen = this.watch_gen
+        co this.watch_direct(gen)
     }
 
     // Like `watch_parked`, for direct descriptors: the receives armed for them complete as side
     // events of the thread's rings, with the data
-    fn watch_direct() {
+    fn watch_direct(my_gen: uint (0)) {
         let side = this.side ?! return
-        while !this.ended {
-            side.wait()
+        let self_coro = coro.current_coro.@cast(coro.Coro)
+        let local_batch: Array[coro.SideEvent] = .{}
+        while !this.ended && my_gen == this.watch_gen {
             let events = side.events
+            if this.pending_side.length > 0 {
+                local_batch.clear()
+                each this.pending_side as ev : local_batch.append(ev)
+                this.pending_side.clear()
+                events = local_batch
+            } else {
+                side.wait()
+                if this.ended || my_gen != this.watch_gen : break
+                events = side.events
+            }
             if events.length == 0 : continue
-            let count: uint = 0
+            let woken: uint = 0
             let ws_woke: uint = 0
-            let now = time.mono_ms()
-            each events as event {
+            let now: uint = 0
+            let idx: uint = 0
+            while idx < events.length {
+                let event = events.get(idx) ! break
                 if event.data & WS_SEND_BIT != 0 {
                     this.finish_ws_send(event.data & WS_SEND_MASK, event.res)
+                    idx++
                     continue
                 }
-                count++
                 let buffered = event.flags & io.IORING_CQE_F_BUFFER.to(u32) != 0
                 let bid = (event.flags >> 16).to(uint)
                 if buffered : io.took_recv_buffer(event.ring, bid)
                 let index = event.data & ((1 << SLOT_BITS) - 1)
                 if index == 0 {
                     if buffered : io.give_recv_buffer(event.ring, bid)
+                    idx++
                     continue
                 }
                 let slot = index - 1
                 let gen = event.data >> SLOT_BITS
                 let connection = (this.parked.get(slot) !? null) ?! {
                     if buffered : io.give_recv_buffer(event.ring, bid)
+                    idx++
                     continue
                 }
                 if (this.slot_gens.get(slot) !? 0) & SLOT_GEN_MASK != gen || !connection.polled {
                     if buffered : io.give_recv_buffer(event.ring, bid)
+                    idx++
                     continue
                 }
                 let more = (event.flags & io.IORING_CQE_F_MORE.to(u32)) != 0
@@ -1000,32 +1253,132 @@ class Worker {
                     connection.polled = false
                     connection.uring_polled = false
                 }
+                if buffered && event.res > 0 && connection.parked && this.server.stopping == 0 {
+                    let ws = connection.ws
+                    let on_msg = connection.ws_on_message
+                    if isset(ws) && isset(on_msg) && ws.can_dispatch_inline() {
+                        @unsafe
+                        let data = io.recv_buffer_data(event.ring, bid)
+                        if isset(data) {
+                            let bytes = event.res.to(uint)
+                            let fast = false
+                            if bytes >= 2 {
+                                let b0 = @ptrv(data, u8, 0)
+                                let b1 = @ptrv(data, u8, 1)
+                                let op = (b0 & 0x0f).to(uint)
+                                fast = (b0 & 0xf0) == 0x80 && (op == WS_OP_TEXT || op == WS_OP_BINARY) && (b1 & 0x80) != 0
+                            }
+                            if fast {
+                                connection.parked = false
+                                connection.active = true
+                                this.inline_ws_conn = connection
+                                this.inline_ws_buf = data
+                                this.inline_ws_len = bytes
+                                this.inline_ws_pos = 0
+                                this.inline_events = events
+                                this.inline_event_idx = idx
+                                self_coro.on_yield_fn = worker_watch_direct_on_yield
+                                self_coro.on_yield_arg = this.@cast(ptr)
+                                let inline_err = false
+                                let consumed: uint = 0
+                                let res_consumed = ws.dispatch_inline_buf(data, bytes, on_msg, this) !? uint.$max
+                                if res_consumed == uint.$max {
+                                    inline_err = true
+                                } else {
+                                    consumed = res_consumed
+                                    if consumed > 0 && !ws.closed && my_gen == this.watch_gen {
+                                        ws.flush_pending() ! {
+                                            inline_err = true
+                                        }
+                                    }
+                                }
+                                if inline_err && !ws.closed : ws.finish()
+                                if my_gen != this.watch_gen {
+                                    io.give_recv_buffer(event.ring, bid)
+                                    connection.active = false
+                                    if consumed > 0 : connection.served = true
+                                    if !more && bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
+                                    if !inline_err && !ws.closed : ws.flush_pending() ! ws.finish()
+                                    connection.serve_ws()
+                                    return
+                                }
+                                self_coro.on_yield_fn = null
+                                self_coro.on_yield_arg = null
+                                this.inline_ws_conn = null
+                                this.inline_ws_buf = null
+                                this.inline_events = null
+                                connection.active = false
+                                if !inline_err && consumed > 0 : connection.served = true
+                                if !inline_err && !ws.closed && consumed == bytes && this.server.stopping == 0 {
+                                    io.give_recv_buffer(event.ring, bid)
+                                    if !more && bytes == io.RECV_BUFFER_SIZE {
+                                        connection.input_signaled = true
+                                        if now == 0 : now = time.mono_ms()
+                                        ws_woke++
+                                        woken++
+                                        this.wake(connection, now)
+                                    } else if connection.polled && !connection.input_signaled {
+                                        connection.parked = true
+                                    } else if !connection.park_ws() {
+                                        if now == 0 : now = time.mono_ms()
+                                        ws_woke++
+                                        woken++
+                                        this.wake(connection, now)
+                                    }
+                                } else {
+                                    if !inline_err && !ws.closed && consumed < bytes {
+                                        let tail = bytes - consumed
+                                        ws.append_received_raw(data.@offset(consumed), tail)
+                                        connection.recv_bytes += tail
+                                        if !more && bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
+                                    }
+                                    io.give_recv_buffer(event.ring, bid)
+                                    if now == 0 : now = time.mono_ms()
+                                    ws_woke++
+                                    woken++
+                                    this.wake(connection, now)
+                                }
+                                idx++
+                                continue
+                            }
+                        }
+                    }
+                }
                 if buffered {
                     if event.res > 0 : this.take_received(connection, event.ring, bid, event.res.to(uint), more)
                     io.give_recv_buffer(event.ring, bid)
                 }
                 // A cancelled receive got nothing
-                if event.res == 0 - ext.ECANCELED : continue
+                if event.res == 0 - ext.ECANCELED {
+                    idx++
+                    continue
+                }
                 if event.res == 0 - ext.ENOBUFS : io.recv_buffer_missed(event.ring)
                 if !connection.parked {
                     // Multishot delivered more data or EOF while the connection is already active/queued
                     if event.res <= 0 : connection.input_signaled = true
+                    idx++
                     continue
                 }
                 // Without data (the end, no free buffer, an error) its coroutine reads
+                if now == 0 : now = time.mono_ms()
                 if isset(connection.ws) : ws_woke++
+                woken++
                 this.wake(connection, now)
+                idx++
             }
             events.clear()
             io.grow_recv_buffers()
-            if count > 0 {
+            if woken > 0 {
                 this.dispatch_ready()
-                if ws_woke == 0 : this.batch_wait(count, now)
+                if ws_woke == 0 : this.batch_wait(woken, now)
             }
         }
-        while true {
-            let waker = this.idle_servers.pop_last() ! break
-            waker.wake()
+        if my_gen == this.watch_gen {
+            while true {
+                let waker = this.idle_servers.pop_last() ! break
+                waker.wake()
+            }
         }
     }
 
@@ -1085,21 +1438,17 @@ class Worker {
             this.link(connection, false)
             if connection.served : connection.last_gap_ms = now - connection.idle_since
             connection.idle_since = 0
-            if !this.sweeping_clients {
+            if now - this.last_sweep >= this.sweep_interval_ms() : refresh_date_header()
+            if !this.sweeping_clients && this.needs_fast_parked_sweep() {
                 this.sweeping_clients = true
                 co this.sweep_active()
             }
         }
-        this.ready.push_back(connection)
-    }
-
-    fn sweep_active() {
-        while !this.ended && this.clients.length > 0 {
-            time.sleep_ms(SWEEP_MS)
-            if this.ended : break
-            this.tick()
+        if this.ready.length >= 64 && !connection.served && !isset(connection.ws) && connection.recv_bytes > 0 && connection.recv_bytes < 1024 {
+            this.ready.push_front(connection)
+        } else {
+            this.ready.push_back(connection)
         }
-        this.sweeping_clients = false
     }
 
     // Serving coroutines that wait get the woken connections; one runner drains a synchronous
@@ -1293,7 +1642,7 @@ class Worker {
     }
 
     fn dispatch_h2(conn: H2Connection) {
-        if conn.ready_streams.length == 0 : return
+        if conn.ready_streams.length == 0 || conn.stalled_streams >= 4 : return
         this.enqueue_h2(conn)
         if this.h2_runners == 0 && this.h2_waking == 0 {
             this.wake_one_h2()
@@ -1317,6 +1666,8 @@ class Worker {
                 return
             }
         }
+        if this.h2_overflow_servers >= H2_SERVE_ACTIVE_MAX : return
+        this.h2_overflow_servers++
         this.h2_waking++
         co this.h2_serve_overflow()
     }
@@ -1336,13 +1687,17 @@ class Worker {
     fn h2_serve_overflow() {
         this.h2_waking--
         this.h2_serve_ready()
+        this.h2_overflow_servers--
+        if this.h2_ready.length > 0 && this.h2_runners == 0 && this.h2_waking == 0 {
+            this.wake_one_h2()
+        }
     }
 
     fn h2_runner_yielded() {
         this.h2_runners--
         let conn = this.h2_active_conn
         this.h2_active_conn = null
-        if isset(conn) : this.enqueue_h2_any(conn)
+        if isset(conn) && conn.stalled_streams < 4 : this.enqueue_h2_any(conn)
         if this.h2_ready.length > 0 && this.h2_runners == 0 && this.h2_waking == 0 {
             this.wake_one_h2()
         }
@@ -1354,7 +1709,7 @@ class Worker {
         while true {
             let conn = this.h2_ready.pop_front() ! break
             conn.in_h2_queue = false
-            while true {
+            while conn.stalled_streams < 4 {
                 let stream = conn.ready_streams.pop_front() ! break
                 this.h2_active_conn = conn
                 self_coro.on_yield_fn = worker_h2_on_yield
@@ -1368,7 +1723,7 @@ class Worker {
                 self_coro.on_yield_fn = null
                 self_coro.on_yield_arg = null
                 if conn.session.out_len() >= H2_WRITE_BATCH {
-                    if conn.ready_streams.length > 0 : this.h2_active_conn = conn
+                    if conn.ready_streams.length > 0 && conn.stalled_streams < 4 : this.h2_active_conn = conn
                     self_coro.on_yield_fn = worker_h2_on_yield
                     self_coro.on_yield_arg = this.@cast(ptr)
                     conn.flush()
@@ -1381,7 +1736,7 @@ class Worker {
                     self_coro.on_yield_arg = null
                 }
             }
-            if conn.ready_streams.length > 0 : this.enqueue_h2(conn)
+            if conn.ready_streams.length > 0 && conn.stalled_streams < 4 : this.enqueue_h2(conn)
             if conn.session.has_output() {
                 self_coro.on_yield_fn = worker_h2_on_yield
                 self_coro.on_yield_arg = this.@cast(ptr)
@@ -1519,6 +1874,65 @@ fn worker_h2_on_yield(arg: ptr) {
 fn worker_serve_on_yield(arg: ptr) {
     let worker = arg.@cast(Worker)
     worker.serve_runner_yielded()
+}
+
+#if URING
+fn worker_watch_direct_on_yield(arg: ptr) {
+    let worker = arg.@cast(Worker)
+    worker.watch_direct_yielded()
+}
+#end
+
+// Opens the cgroup memory usage file when this process runs inside a memory-capped cgroup,
+// or returns -1 when no numeric cgroup limit applies.
+fn open_cgroup_memory_fd() i32 {
+    let best_limit: uint = uint.$max
+    let best_path = ""
+    let groups = fs.read("/proc/self/cgroup") !? ""
+    if groups.bytes > 0 {
+        each groups.split("\n") as line {
+            if !line.starts_with("0::") : continue
+            let path = line.range(3, line.bytes - 3).trim()
+            while true {
+                let max_text = fs.read("/sys/fs/cgroup" + path + "/memory.max") !? ""
+                let lim = max_text.trim().to_uint() !? uint.$max
+                if lim < best_limit {
+                    best_limit = lim
+                    best_path = "/sys/fs/cgroup" + path + "/memory.current"
+                }
+                let slash = path.last_index_of("/") ! break
+                if slash == 0 && path.bytes <= 1 : break
+                path = path.range(0, slash)
+            }
+        }
+    }
+    if best_path.bytes == 0 {
+        let v1_lim = (fs.read("/sys/fs/cgroup/memory/memory.limit_in_bytes") !? "").trim().to_uint() !? uint.$max
+        let total = core.memory_limit()
+        if v1_lim < uint.$max && total > 0 && v1_lim <= total {
+            best_path = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
+        }
+    }
+    if best_path.bytes == 0 : return -1
+    @unsafe
+    return ext.open(best_path.data_cstring, 0)
+}
+
+fn read_cgroup_memory(fd: i32) uint {
+    @unsafe
+    let buf: [u8 x 32] = @undefined
+    let n = ext.pread(fd, @ref(buf).@cast(ptr), 32, 0)
+    if n <= 0 : return 0
+    let val: uint = 0
+    let i: uint = 0
+    let len = n.to(uint)
+    while i < len {
+        let ch = buf[i]
+        if ch < '0' || ch > '9' : break
+        val = val * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return val
 }
 #end
 
