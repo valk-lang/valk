@@ -134,6 +134,75 @@ use coro
         #end
     }
 
+    #if URING
+    // Accepts up to `max_count` (capped at 64) already-queued connections into `ring`'s
+    // direct-descriptor table in one non-blocking io_uring batch (`IORING_ACCEPT_DONTWAIT`).
+    // Returns `(accepted, status)` where `status` is 0 if all slots accepted, 1 if the queue
+    // drained (`EAGAIN`) or the server is closing, -1 if the direct table is full, or -2 if
+    // the kernel does not support `IORING_ACCEPT_DONTWAIT`.
+    fn accept_direct_batch(ring: uint, max_count: uint, side: coro.SideChannel, out: Array[TcpConnection]) (uint, i32) {
+        if !io.uring_accept_dontwait || io.use_epoll_backend() || io.uring_files() == 0 : return (0, -2)
+        let count = max_count > 64 ? 64 : max_count
+        if count == 0 : return (0, 1)
+        atomic(this.accepting + 1)
+        if this.closed != 0 {
+            this.accept_done()
+            return (0, 1)
+        }
+        @unsafe
+        let addrs = [u8 x (64 * 128)]{ 0... }
+        let lens = [u32 x 64]{ 128... }
+        let base = @ref(addrs[0]).@cast(ptr)
+        let submitted: uint = 0
+        while submitted < count {
+            let payload = side.payload(submitted)
+            if !io.accept_direct_dontwait(ring, this.fd, base + submitted * 128, @ref(lens[submitted]), payload) : break
+            submitted++
+        }
+        if submitted == 0 {
+            this.accept_done()
+            return (0, 1)
+        }
+        // Wait for every submitted SQE so `addrs` and `lens` remain live until all complete
+        let received: uint = 0
+        let accepted: uint = 0
+        let status: i32 = 0
+        while received < submitted {
+            side.wait()
+            let events = side.events
+            let i: uint = 0
+            while i < events.length {
+                let ev = events.get(i) ! break
+                i++
+                received++
+                let res = ev.res
+                if res >= 0 {
+                    let idx = ev.data
+                    let peer = SocketAddress {}
+                    if idx < submitted {
+                        peer = SocketAddress.from_sockaddr(base + idx * 128, lens[idx].to(uint)) !? SocketAddress {}
+                    }
+                    out.append(TcpConnection.wrap_direct(res.to(Fd), ring, peer))
+                    accepted++
+                } else if res == 0 - ext.EAGAIN {
+                    if status == 0 : status = 1
+                } else if res == 0 - ext.EINVAL {
+                    io.uring_accept_dontwait = false
+                    status = -2
+                } else if res == 0 - ext.EMFILE || res == 0 - ext.ENFILE {
+                    if status >= 0 : status = -1
+                } else {
+                    if status == 0 : status = 1
+                }
+            }
+            events.clear()
+            if this.closed != 0 && status == 0 : status = 1
+        }
+        this.accept_done()
+        return (accepted, status)
+    }
+    #end
+
     #if TEST
     /// Test hook: counts an accept in flight and, while `close` shuts the socket down, ends it.
     + fn accept_ending_in_close_for_test() @threadsafe {

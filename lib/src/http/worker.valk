@@ -422,6 +422,13 @@ class Worker {
         let shared_listener = !isset(listener.extra_sockets)
         let use_direct = this.direct && !isset(listener.tls_context)
         let burst: uint = 0
+        #if URING
+        let accept_side: ?coro.SideChannel = null
+        let accept_batch = Array[net.TcpConnection].new()
+        defer {
+            if isset(accept_side) : accept_side.close()
+        }
+        #end
         while server.stopping == 0 {
             let want_sweep = !this.sweep_armed
             if want_sweep : this.tick()
@@ -460,7 +467,19 @@ class Worker {
             this.handle(netcon, listener)
             if use_direct && (time.mono_ms() - before <= 25 || this.clients.length >= 32) {
                 burst++
-                if burst >= 2 && this.accept_helpers < ACCEPT_BURST_HELPERS && server.stopping == 0 {
+                let drained_batch = false
+                #if URING
+                if io.uring_accept_dontwait && server.stopping == 0 {
+                    if !isset(accept_side) : accept_side = coro.side_channel()
+                    let side = accept_side
+                    if isset(side) {
+                        let start_batch: uint = this.clients.length >= 32 ? 32 : 8
+                        this.drain_direct_accepts(listener, sock, shared_listener, side, accept_batch, start_batch)
+                        drained_batch = io.uring_accept_dontwait
+                    }
+                }
+                #end
+                if !drained_batch && burst >= 2 && this.accept_helpers < ACCEPT_BURST_HELPERS && server.stopping == 0 {
                     let add: uint = 2
                     while add > 0 && this.accept_helpers < ACCEPT_BURST_HELPERS {
                         this.accept_helpers++
@@ -478,6 +497,48 @@ class Worker {
         }
     }
 
+    #if URING
+    fn drain_direct_accepts(listener: atomic ServerListenerData, sock: atomic net.TcpServer, shared_listener: bool, side: coro.SideChannel, batch_out: Array[net.TcpConnection], initial: uint) uint {
+        let server = this.server
+        let max_total: uint = shared_listener ? 64 : 512
+        let drained: uint = 0
+        let req = initial
+        while server.stopping == 0 && drained < max_total {
+            if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) : break
+            let ring = this.accept_ring()
+            let size = io.uring_files()
+            let held = this.ring_connections.get(ring) !? 0
+            let room: uint = held + RING_ROOM < size ? size - held - RING_ROOM : 1
+            let want = req < room ? req : room
+            if max_total - drained < want : want = max_total - drained
+            batch_out.clear()
+            let accepted, status = sock.accept_direct_batch(ring, want, side, batch_out)
+            if accepted > 0 {
+                while this.ring_connections.length <= ring : this.ring_connections.append(0)
+                let cur = this.ring_connections.get(ring) !? 0
+                if cur < uint.$max / 2 : this.ring_connections.set(ring, cur + accepted) _
+                each batch_out as c {
+                    this.handle(c, listener)
+                }
+                batch_out.clear()
+                drained += accepted
+            }
+            if status == -1 {
+                while this.ring_connections.length <= ring : this.ring_connections.append(0)
+                this.ring_connections.set(ring, uint.$max / 2) _
+                if this.evict_idle() : continue
+                break
+            }
+            if status != 0 : break
+            if req < 64 {
+                req *= 2
+                if req > 64 : req = 64
+            }
+        }
+        return drained
+    }
+    #end
+
     fn accept_burst_helper(listener: atomic ServerListenerData, sock: atomic net.TcpServer, shared_listener: bool) {
         let server = this.server
         while server.stopping == 0 {
@@ -494,7 +555,7 @@ class Worker {
     fn accept_burst(sock: atomic net.TcpServer) net.TcpConnection !net.NetError {
         #if URING
         let ring = this.accept_ring()
-        let accepted = sock.accept_direct(100, ring) ! {
+        let accepted = sock.accept_direct(1000, ring) ! {
             if E != .max_connections : throw E
             while this.ring_connections.length <= ring : this.ring_connections.append(0)
             this.ring_connections.set(ring, uint.$max / 2) _
@@ -506,7 +567,7 @@ class Worker {
             return accepted
         }
         #end
-        return sock.accept(100) !>
+        return sock.accept(1000) !>
     }
 
     fn accept(sock: atomic net.TcpServer, use_direct: bool, timeout_ms: uint) net.TcpConnection !net.NetError {
@@ -1448,7 +1509,7 @@ class Worker {
                 co this.sweep_active()
             }
         }
-        if this.ready.length >= 64 && !connection.served && !isset(connection.ws) && connection.recv_bytes > 0 && connection.recv_bytes < 1024 {
+        if this.ready.length >= 64 && !connection.served && !isset(connection.ws) && connection.recv_bytes < 1024 {
             this.ready.push_front(connection)
         } else {
             this.ready.push_back(connection)
@@ -1463,6 +1524,10 @@ class Worker {
         if avail == 0 : return
         this.serve_dispatches++
         this.serve_trim_to = SERVE_POOL_MAX
+        if this.serve_runners == 0 && this.serve_waking == 0 {
+            this.wake_one_server()
+        }
+        if coro.runnable_count() >= 64 : return
         let want = this.serve_burst
         if want > avail : want = avail
         let active = this.serve_runners + this.serve_waking
@@ -1471,9 +1536,6 @@ class Worker {
             this.serve_waking++
             active++
             idle.wake()
-        }
-        if this.serve_runners == 0 && this.serve_waking == 0 {
-            this.wake_one_server()
         }
     }
 
@@ -1507,6 +1569,13 @@ class Worker {
         this.serve_runners--
         let avail = this.ready.length
         if avail == 0 : return
+        // When the scheduler already has plenty of runnable coroutines for this thread,
+        // avoid waking hundreds more serving coroutines: that only stretches event-loop
+        // turns and starves accept/liveness without increasing throughput.
+        if coro.runnable_count() >= 64 {
+            if this.serve_runners == 0 && this.serve_waking == 0 : this.wake_one_server()
+            return
+        }
         if this.serve_burst < WATCH_BATCH {
             this.serve_burst *= 2
             if this.serve_burst > WATCH_BATCH : this.serve_burst = WATCH_BATCH
@@ -1543,6 +1612,7 @@ class Worker {
     fn serve_ready() {
         let self_coro = coro.current_coro.@cast(coro.Coro)
         this.serve_runners++
+        let sync_budget: uint = 64
         while true {
             let connection = this.ready.pop_front() ! break
             self_coro.on_yield_fn = worker_serve_on_yield
@@ -1551,10 +1621,17 @@ class Worker {
             else : connection.serve()
             if !isset(self_coro.on_yield_fn) {
                 this.serve_runners++
+                sync_budget = 64
             } else {
                 self_coro.on_yield_fn = null
                 self_coro.on_yield_arg = null
                 if this.serve_burst > 1 : this.serve_burst = this.serve_burst >> 1
+                if --sync_budget == 0 && this.ready.length > 0 {
+                    sync_budget = 64
+                    this.serve_runners--
+                    self_coro.await_last()
+                    this.serve_runners++
+                }
             }
         }
         this.serve_runners--
