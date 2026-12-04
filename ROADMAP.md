@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.7
+
 + Release 0.10.6
 + Resilience & performance (`http`, `net`, `io`, `compress`): batched non-blocking `io_uring` direct accepts (`IORING_ACCEPT_DONTWAIT`), 16384-entry default `io_uring` CQ, runnable-coroutine burst throttling, `-ENOBUFS` fast-lane queueing for new connections, and synchronous `serve_ready` turn budgeting to prevent accept/liveness starvation under high-concurrency floods; zero-copy HTTP/1.1 chunk-size parsing with per-request chunk-count cap (`413`), faster large-header read sizing, memory-pressure guard on deep pipelined floods, and capped upfront pre-allocation in `compress.decompress` when `max_size` is set
 
