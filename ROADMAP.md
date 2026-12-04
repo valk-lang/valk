@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.6
+
 + Release 0.10.5
 + Standard library (`http`, `net`, `json`): hardened HTTP/1.1, HTTP/2, HTTP/3/QUIC, WebSocket, and JSON compliance and resilience — strict HTTP/1.1 method/chunked/CRLF validation and cached `Date` header; `Listener.http1` for cleartext h2c-only listeners, 16 KiB default `max_request_header_size`, HTTP/2 reset rate-limiting (CVE-2025-8671), self-dependent priority rejection, and overflow/stalled-stream caps; QUIC/HTTP/3 transport-parameter, CRYPTO gap, frame/stream, and QPACK validation; Linux cgroup `memory.current` tracking, WebSocket fragment limits, bounded form parsing, and fast rejection of oversized JSON numbers
 + Performance (`http`, `net`): optimized HTTP request parsing, TLS 1.3 defaults and write coalescing, inline WebSocket event dispatch and hot-path framing, `inotify`-backed static file cache invalidation, worker-tick `Date` header caching, and idle connection sweeps (default `batch_delay_ms = 0`)
