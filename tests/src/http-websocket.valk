@@ -1713,3 +1713,68 @@ test "WebSocket: inline event dispatch handles yielding callbacks, mixed control
     await running !!
     assert(counts.closed >= 4)
 }
+
+test "WebSocket: large fragmented message across multiple recv buffers echoes cleanly" {
+    let server = http.Server.new("127.0.0.1", 19737)
+    server.handle(fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send_websocket_events(req, fn(ws: http.WebSocket, msg: &http.WebSocketMessageView) {
+            if msg.is_text : ws.write(msg.data) ! return
+            else : ws.write_binary(msg.data) ! return
+        })
+    })
+    let running = co server.start(1)
+    wait_http_test_server(19737)
+
+    // Warm the WS buffer pool first so ws_take_buf has a pooled buffer available when growing `input`
+    let warm = http.WebSocket.connect("ws://127.0.0.1:19737/ws") !!
+    warm.write("warmup") !!
+    assert((warm.read() !!).data == "warmup")
+    warm.close(1000, "done") !!
+
+    // Send a 65536-byte text message split into 1300-byte frames in a single burst (Autobahn 10.1.1)
+    let raw = ws_raw_client(19737, "/ws")
+    let total_len: uint = 65536
+    let frag_size: uint = 1300
+    let payload_buf = ByteBuffer.new(total_len)
+    each 0 .. total_len as i : payload_buf.write_byte('*')
+    let expected_payload = payload_buf.to_string()
+
+    let burst = ByteBuffer.new(total_len + 1024)
+    let off: uint = 0
+    while off < total_len {
+        let take = total_len - off
+        if take > frag_size : take = frag_size
+        let is_first = off == 0
+        let is_last = off + take == total_len
+        let op: u8 = is_first ? 1 : 0
+        burst.write(ws_frame(op, expected_payload.range(off, take), true, is_last))
+        off += take
+    }
+    raw.write(burst) !!
+
+    // Server replies with a single 65536-byte unmasked text frame (10-byte 64-bit length header)
+    let hdr = [u8]{ 0 x 10 }
+    raw.read_timeout_ms = 2000 * TIME_SCALE
+    let got_hdr: uint = 0
+    while got_hdr < 10 {
+        let n = raw.read(hdr.view(got_hdr, 10 - got_hdr)) !!
+        assert(n > 0)
+        got_hdr += n
+    }
+    assert(hdr[0] == 0x81)
+    assert(hdr[1] == 127)
+    let echoed = ByteBuffer.new(total_len)
+    let chunk = [u8]{ 0 x 4096 }
+    while echoed.length < total_len {
+        let rem = total_len - echoed.length
+        let ask = rem < 4096 ? rem : 4096
+        let n = raw.read(chunk.view(0, ask)) !!
+        assert(n > 0)
+        echoed.write(chunk.view(0, n))
+    }
+    assert(echoed.to_string() == expected_payload)
+    raw.close() _
+
+    assert(server.shutdown(2000 * TIME_SCALE))
+    await running !!
+}
