@@ -355,6 +355,7 @@ class Worker {
     overflow_servers: uint (0)
     serve_runners: uint (0)
     serve_waking: uint (0)
+    read_waiters: uint (0)
     // Adaptive wake burst for parked connections: 1 for synchronous handlers, ramps up
     // exponentially when handlers suspend so async batches start in parallel without
     // one-connection-per-event-loop-turn stalls
@@ -710,9 +711,9 @@ class Worker {
         #end
         this.add_client(http_con)
 
-        // Under high concurrency, park plain HTTP/1.1 connections directly into io_uring/epoll
-        // instead of spawning thousands of per-connection coroutine stacks
-        if this.parking && this.clients.length >= SERVE_POOL_MAX && !rejected && !isset(listener.tls_context) && listener.http1 {
+        // Under high concurrency or scheduler backlog, park plain HTTP/1.1 connections directly
+        // into io_uring/epoll instead of spawning per-connection coroutine stacks and yielding accept_loop
+        if this.parking && (this.clients.length >= SERVE_POOL_MAX || coro.runnable_count() >= 32) && !rejected && !isset(listener.tls_context) && listener.http1 {
             http_con.init_plain()
             if http_con.park() : return
         }
@@ -1509,11 +1510,21 @@ class Worker {
                 co this.sweep_active()
             }
         }
-        if this.ready.length >= 64 && !connection.served && !isset(connection.ws) && connection.recv_bytes < 1024 {
+        if this.ready.length >= 64 && !connection.served && !isset(connection.ws) && connection.recv_bytes > 0 && connection.recv_bytes < 1024 {
             this.ready.push_front(connection)
         } else {
             this.ready.push_back(connection)
         }
+    }
+
+    // True when in-flight request/WS bodies already use a significant share of the body budget
+    // or process memory is past the soft watermark. Used to stop ramping serving coroutines
+    // exponentially during body/fragment floods while keeping at least one runner alive.
+    fn body_pressure() bool {
+        if this.read_waiters >= 64 : return true
+        let limit = this.server.max_server_wide_body_size
+        if limit > 0 && this.server.counters.active_body_size >= limit / 8 : return true
+        return this.over_memory_body()
     }
 
     // Serving coroutines that wait get the woken connections; one runner drains a synchronous
@@ -1527,7 +1538,7 @@ class Worker {
         if this.serve_runners == 0 && this.serve_waking == 0 {
             this.wake_one_server()
         }
-        if coro.runnable_count() >= 64 : return
+        if coro.runnable_count() >= 64 || this.body_pressure() : return
         let want = this.serve_burst
         if want > avail : want = avail
         let active = this.serve_runners + this.serve_waking
@@ -1572,7 +1583,7 @@ class Worker {
         // When the scheduler already has plenty of runnable coroutines for this thread,
         // avoid waking hundreds more serving coroutines: that only stretches event-loop
         // turns and starves accept/liveness without increasing throughput.
-        if coro.runnable_count() >= 64 {
+        if coro.runnable_count() >= 64 || this.body_pressure() {
             if this.serve_runners == 0 && this.serve_waking == 0 : this.wake_one_server()
             return
         }
@@ -1619,19 +1630,26 @@ class Worker {
             self_coro.on_yield_arg = this.@cast(ptr)
             if isset(connection.ws) : connection.serve_ws()
             else : connection.serve()
+            let should_yield = false
             if !isset(self_coro.on_yield_fn) {
                 this.serve_runners++
                 sync_budget = 64
+                should_yield = connection.body_window_bytes >= 16384 && coro.runnable_count() > 0 && this.ready.length > 0
             } else {
                 self_coro.on_yield_fn = null
                 self_coro.on_yield_arg = null
                 if this.serve_burst > 1 : this.serve_burst = this.serve_burst >> 1
-                if --sync_budget == 0 && this.ready.length > 0 {
+                if (--sync_budget == 0 || (connection.body_window_bytes >= 16384 && coro.runnable_count() > 0)) && this.ready.length > 0 {
+                    should_yield = true
+                } else if sync_budget == 0 {
                     sync_budget = 64
-                    this.serve_runners--
-                    self_coro.await_last()
-                    this.serve_runners++
                 }
+            }
+            if should_yield {
+                sync_budget = 64
+                this.serve_runners--
+                self_coro.await_last()
+                this.serve_runners++
             }
         }
         this.serve_runners--

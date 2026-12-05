@@ -5,6 +5,7 @@
 
 ```
 - Release 0.10.7
++ Resilience (`http`, WebSockets): park plain HTTP/1.1 accepts immediately under scheduler backlog (`coro.runnable_count() >= 32`) to prevent rapid-reap accept starvation; keep `-ENOBUFS` misses out of the small-request fast lane (`recv_bytes > 0`); throttle serve-pool burst expansion under body/read-wait pressure and yield `serve_ready` after heavy-body requests; skip full percent-decoding on non-matching static-dir prefixes; bound per-turn WebSocket control-frame dispatch and coalesce redundant auto-PONGs under write backpressure (RFC 6455 §5.5.3)
 
 + Release 0.10.6
 + Resilience & performance (`http`, `net`, `io`, `compress`): batched non-blocking `io_uring` direct accepts (`IORING_ACCEPT_DONTWAIT`), 16384-entry default `io_uring` CQ, runnable-coroutine burst throttling, `-ENOBUFS` fast-lane queueing for new connections, and synchronous `serve_ready` turn budgeting to prevent accept/liveness starvation under high-concurrency floods; zero-copy HTTP/1.1 chunk-size parsing with per-request chunk-count cap (`413`), faster large-header read sizing, memory-pressure guard on deep pipelined floods, and capped upfront pre-allocation in `compress.decompress` when `max_size` is set
