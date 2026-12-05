@@ -5,6 +5,7 @@
 
 ```
 - Release 0.10.8
++ Resilience (`http`, WebSockets): apply WebSocket read-budget yielding only to control frames (preventing fragment-bomb re-queueing) and tighten auto-PONG coalescing queue cap to 4 KiB; refresh worker `over_memory_body()` clock periodically during allocation bursts, collapse excess `serve_ready` coroutines under scheduler saturation, narrow `body_waiters` tracking to body reads, and cap tiny (< 64-byte) HTTP/1.1 chunks at 512 per request under high concurrency (`>= 1024` connections/worker)
 
 + Release 0.10.7
 + Resilience (`http`, WebSockets): park plain HTTP/1.1 accepts immediately under scheduler backlog (`coro.runnable_count() >= 32`) to prevent rapid-reap accept starvation; keep `-ENOBUFS` misses out of the small-request fast lane (`recv_bytes > 0`); throttle serve-pool burst expansion under body/read-wait pressure and yield `serve_ready` after heavy-body requests; skip full percent-decoding on non-matching static-dir prefixes; bound per-turn WebSocket control-frame dispatch and coalesce redundant auto-PONGs under write backpressure (RFC 6455 §5.5.3)

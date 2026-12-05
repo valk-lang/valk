@@ -355,7 +355,9 @@ class Worker {
     overflow_servers: uint (0)
     serve_runners: uint (0)
     serve_waking: uint (0)
-    read_waiters: uint (0)
+    serve_yielding: uint (0)
+    body_waiters: uint (0)
+    mem_check_ticks: uint (0)
     // Adaptive wake burst for parked connections: 1 for synchronous handlers, ramps up
     // exponentially when handlers suspend so async batches start in parallel without
     // one-connection-per-event-loop-turn stalls
@@ -848,6 +850,7 @@ class Worker {
     fn over_memory_body() bool {
         let limit = this.server.max_memory
         if limit == 0 : return false
+        if (++this.mem_check_ticks & 63) == 0 : this.now = time.mono_ms()
         if this.now == this.memory_checked_at : return this.memory_body_over
         this.refresh_memory_state(limit)
         return this.memory_body_over
@@ -1521,7 +1524,7 @@ class Worker {
     // or process memory is past the soft watermark. Used to stop ramping serving coroutines
     // exponentially during body/fragment floods while keeping at least one runner alive.
     fn body_pressure() bool {
-        if this.read_waiters >= 64 : return true
+        if this.body_waiters >= 64 : return true
         let limit = this.server.max_server_wide_body_size
         if limit > 0 && this.server.counters.active_body_size >= limit / 8 : return true
         return this.over_memory_body()
@@ -1584,7 +1587,7 @@ class Worker {
         // avoid waking hundreds more serving coroutines: that only stretches event-loop
         // turns and starves accept/liveness without increasing throughput.
         if coro.runnable_count() >= 64 || this.body_pressure() {
-            if this.serve_runners == 0 && this.serve_waking == 0 : this.wake_one_server()
+            if this.serve_runners == 0 && this.serve_waking == 0 && this.serve_yielding == 0 : this.wake_one_server()
             return
         }
         if this.serve_burst < WATCH_BATCH {
@@ -1628,27 +1631,34 @@ class Worker {
             let connection = this.ready.pop_front() ! break
             self_coro.on_yield_fn = worker_serve_on_yield
             self_coro.on_yield_arg = this.@cast(ptr)
-            if isset(connection.ws) : connection.serve_ws()
+            let ws = connection.ws
+            if isset(ws) : connection.serve_ws()
             else : connection.serve()
+            let heavy = connection.body_window_bytes >= 16384 || (isset(ws) && (ws.fragment_count > 0 || ws.closed))
             let should_yield = false
             if !isset(self_coro.on_yield_fn) {
                 this.serve_runners++
                 sync_budget = 64
-                should_yield = connection.body_window_bytes >= 16384 && coro.runnable_count() > 0 && this.ready.length > 0
+                should_yield = heavy && coro.runnable_count() > 0 && this.ready.length > 0
             } else {
                 self_coro.on_yield_fn = null
                 self_coro.on_yield_arg = null
                 if this.serve_burst > 1 : this.serve_burst = this.serve_burst >> 1
-                if (--sync_budget == 0 || (connection.body_window_bytes >= 16384 && coro.runnable_count() > 0)) && this.ready.length > 0 {
+                if (--sync_budget == 0 || (heavy && coro.runnable_count() > 0)) && this.ready.length > 0 {
                     should_yield = true
                 } else if sync_budget == 0 {
                     sync_budget = 64
                 }
             }
             if should_yield {
+                // Collapse excess serving coroutines when the scheduler is already saturated
+                // and other serving coroutines are yielded ready to drain `this.ready`.
+                if coro.runnable_count() >= 32 && this.serve_yielding >= 4 : break
                 sync_budget = 64
                 this.serve_runners--
+                this.serve_yielding++
                 self_coro.await_last()
+                this.serve_yielding--
                 this.serve_runners++
             }
         }
