@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.8
+
 + Release 0.10.7
 + Resilience (`http`, WebSockets): park plain HTTP/1.1 accepts immediately under scheduler backlog (`coro.runnable_count() >= 32`) to prevent rapid-reap accept starvation; keep `-ENOBUFS` misses out of the small-request fast lane (`recv_bytes > 0`); throttle serve-pool burst expansion under body/read-wait pressure and yield `serve_ready` after heavy-body requests; skip full percent-decoding on non-matching static-dir prefixes; bound per-turn WebSocket control-frame dispatch and coalesce redundant auto-PONGs under write backpressure (RFC 6455 §5.5.3)
 
