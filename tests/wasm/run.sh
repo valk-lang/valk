@@ -73,9 +73,40 @@ else
     failed=1
 fi
 
-echo "> Building and running wasm suite (--release)"
-if "$VALK" build "$DIR/suite.valk" --target wasm-wasm64 --release --no-warn -o "$workdir/suite-release.wasm" > "$workdir/release.log" 2>&1; then
-    run_wasm "suite (--release)" "$workdir/suite-release.wasm" "WASM_SUITE_OK"
+echo "> Checking --sandbox blocks #embed, #embed_dir, and link"
+printf 'fn main() { let s = #embed("/etc/hostname"); println(s) }\n' > "$workdir/bad-embed.valk"
+if "$VALK" build "$workdir/bad-embed.valk" --target wasm-wasm64 --sandbox --ir -o "$workdir/bad-embed.ll" > "$workdir/bad-embed.log" 2>&1; then
+    echo "FAIL: --sandbox allowed #embed"
+    failed=1
+elif ! grep -q "#embed is disabled in --sandbox mode" "$workdir/bad-embed.log"; then
+    echo "FAIL: --sandbox gave wrong error for #embed"
+    cat "$workdir/bad-embed.log"
+    failed=1
+fi
+
+printf 'fn main() { let m = #embed_dir("."); println(m.length) }\n' > "$workdir/bad-embed-dir.valk"
+if "$VALK" build "$workdir/bad-embed-dir.valk" --target wasm-wasm64 --sandbox --ir -o "$workdir/bad-embed-dir.ll" > "$workdir/bad-embed-dir.log" 2>&1; then
+    echo "FAIL: --sandbox allowed #embed_dir"
+    failed=1
+elif ! grep -q "#embed_dir is disabled in --sandbox mode" "$workdir/bad-embed-dir.log"; then
+    echo "FAIL: --sandbox gave wrong error for #embed_dir"
+    cat "$workdir/bad-embed-dir.log"
+    failed=1
+fi
+
+printf 'link "c"\nfn main() {}\n' > "$workdir/bad-link.valk"
+if "$VALK" build "$workdir/bad-link.valk" --target wasm-wasm64 --sandbox --ir -o "$workdir/bad-link.ll" > "$workdir/bad-link.log" 2>&1; then
+    echo "FAIL: --sandbox allowed link"
+    failed=1
+elif ! grep -q "'link' is disabled in --sandbox mode" "$workdir/bad-link.log"; then
+    echo "FAIL: --sandbox gave wrong error for link"
+    cat "$workdir/bad-link.log"
+    failed=1
+fi
+
+echo "> Building and running wasm suite (--release --sandbox)"
+if "$VALK" build "$DIR/suite.valk" --target wasm-wasm64 --release --sandbox --no-warn -o "$workdir/suite-release.wasm" > "$workdir/release.log" 2>&1; then
+    run_wasm "suite (--release --sandbox)" "$workdir/suite-release.wasm" "WASM_SUITE_OK"
 else
     echo "FAIL: wasm release build failed"
     cat "$workdir/release.log"
