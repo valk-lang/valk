@@ -24,6 +24,10 @@ value TLS_REC_ALERT (0x15)
 value TLS_REC_HANDSHAKE (0x16)
 value TLS_REC_APPDATA (0x17)
 
+// RFC 8446 §5.5 per-key AEAD record limits before rotating traffic keys
+value TLS13_AEAD_LIMIT_AES_GCM (1 << 24)
+value TLS13_AEAD_LIMIT_CHACHA20 (1 << 48)
+
 struct Tls13Capture {
     has_client: bool (false)
     has_server: bool (false)
@@ -251,6 +255,8 @@ class Tls13 {
     secret_len: u8
     rx_eof: bool (false)
     rx_error: bool (false)
+    rx_app_started: bool (false)
+    rx_ccs_seen: bool (false)
     close_sent: bool (false)
     rx_key: [u8 x 32] ({ 0... })
     tx_key: [u8 x 32] ({ 0... })
@@ -268,6 +274,9 @@ class Tls13 {
     rx_plain: ?ByteBuffer (null)
     rx_plain_pos: uint (0)
     rx_hs: ?ByteBuffer (null)
+    #if TEST
+    aead_limit_override: u64 (0)
+    #end
 
     static fn from_secrets(cipher_id: u32, rx_sec: ptr, rx_len: uint, tx_sec: ptr, tx_len: uint, tx_seq_init: u64) ?Tls13 {
         @unsafe
@@ -347,6 +356,51 @@ class Tls13 {
         }
     }
 
+    fn cleanse_keys() {
+        @unsafe
+        crypto.OPENSSL_cleanse(@ref(this.rx_key).@cast(ptr), 32)
+        crypto.OPENSSL_cleanse(@ref(this.tx_key).@cast(ptr), 32)
+        crypto.OPENSSL_cleanse(@ref(this.rx_iv).@cast(ptr), 12)
+        crypto.OPENSSL_cleanse(@ref(this.tx_iv).@cast(ptr), 12)
+        crypto.OPENSSL_cleanse(@ref(this.rx_secret).@cast(ptr), 48)
+        crypto.OPENSSL_cleanse(@ref(this.tx_secret).@cast(ptr), 48)
+        this.rx_key_gen = 0
+        this.tx_key_gen = 0
+    }
+
+    fn gc_free() {
+        this.cleanse_keys()
+    }
+
+    #if TEST
+    fn keys_zeroed_for_test() bool {
+        @unsafe
+        let i: uint = 0
+        while i < 32 {
+            if this.rx_key[i] != 0 || this.tx_key[i] != 0 : return false
+            i++
+        }
+        i = 0
+        while i < 12 {
+            if this.rx_iv[i] != 0 || this.tx_iv[i] != 0 : return false
+            i++
+        }
+        i = 0
+        while i < 48 {
+            if this.rx_secret[i] != 0 || this.tx_secret[i] != 0 : return false
+            i++
+        }
+        return true
+    }
+    #end
+
+    fn aead_record_limit() u64 $inline {
+        #if TEST
+        if this.aead_limit_override > 0 : return this.aead_limit_override
+        #end
+        return this.cipher == QUIC_CIPHER_CHACHA20 ? TLS13_AEAD_LIMIT_CHACHA20 : TLS13_AEAD_LIMIT_AES_GCM
+    }
+
     // Decrypts complete TLS 1.3 AppData records from an io_uring recv buffer directly into `out`.
     // Partial records, alerts, KeyUpdate messages, or errors are stashed for the normal read path.
     fn feed_raw_into(raw_ptr: ptr, raw_len: uint, out: ByteBuffer) uint {
@@ -415,6 +469,7 @@ class Tls13 {
         let slen = this.secret_len.to(uint)
         let klen = quic_cipher_key_len(this.cipher)
         let next: [u8 x 48] = @undefined
+        defer crypto.OPENSSL_cleanse(@ref(next).@cast(ptr), 48)
         if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "traffic upd", @ref(next).@cast(ptr), slen) : return false
         mem.copy_bytes(@ref(next).@cast(ptr), @ref(this.rx_secret).@cast(ptr), slen)
         if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "key", @ref(this.rx_key).@cast(ptr), klen) : return false
@@ -430,6 +485,7 @@ class Tls13 {
         let slen = this.secret_len.to(uint)
         let klen = quic_cipher_key_len(this.cipher)
         let next: [u8 x 48] = @undefined
+        defer crypto.OPENSSL_cleanse(@ref(next).@cast(ptr), 48)
         if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "traffic upd", @ref(next).@cast(ptr), slen) : return false
         mem.copy_bytes(@ref(next).@cast(ptr), @ref(this.tx_secret).@cast(ptr), slen)
         if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "key", @ref(this.tx_key).@cast(ptr), klen) : return false
@@ -442,7 +498,7 @@ class Tls13 {
     // Encrypts one TLS 1.3 record (plain.length <= TLS13_MAX_PLAINTEXT) and appends it to `out`
     fn encrypt_record_into(plain: ptr, plain_len: uint, content_type: u8, out: ByteBuffer) bool {
         @unsafe
-        if plain_len > TLS13_MAX_PLAINTEXT : return false
+        if plain_len > TLS13_MAX_PLAINTEXT || this.tx_seq == u64.$max : return false
         let ctx, cur_gen = tls13_get_enc_ctx(this.cipher, this.tx_key_gen)
         if !isset(ctx) : return false
 
@@ -494,8 +550,16 @@ class Tls13 {
         let total = data.length
         let n_recs = (total + TLS13_MAX_PLAINTEXT - 1) / TLS13_MAX_PLAINTEXT
         if n_recs == 0 : n_recs = 1
-        out.reserve(total + n_recs * (TLS13_HDR_LEN + 1 + TLS13_TAG_LEN))
+        let limit = this.aead_record_limit()
+        let ku_extra: uint = this.tx_seq >= limit || limit - this.tx_seq <= n_recs.to(u64) ? 32 : 0
+        out.reserve(total + n_recs * (TLS13_HDR_LEN + 1 + TLS13_TAG_LEN) + ku_extra)
         while off < total {
+            if this.tx_seq >= limit {
+                // Auto-rotate TX key via KeyUpdate(update_not_requested=0) before AEAD limit
+                let ku: [u8 x 5] = { 24, 0, 0, 1, 0 }
+                if !this.encrypt_record_into(@ref(ku).@cast(ptr), 5, TLS_REC_HANDSHAKE, out) : return false
+                if !this.update_tx_keys() : return false
+            }
             let chunk = total - off
             if chunk > TLS13_MAX_PLAINTEXT : chunk = TLS13_MAX_PLAINTEXT
             if !this.encrypt_record_into(data.data.@offset(off), chunk, TLS_REC_APPDATA, out) : return false
@@ -509,6 +573,8 @@ class Tls13 {
     fn decrypt_record(hdr: ptr, ct: ptr, ct_len: uint, out: ptr) (i32, u8) {
         @unsafe
         if ct_len < 1 + TLS13_TAG_LEN || ct_len > TLS13_MAX_CIPHERTEXT : return (-1, 0)
+        let limit = this.aead_record_limit()
+        if this.rx_seq == u64.$max || this.rx_seq > limit : return (-1, 0)
         let ctx, cur_gen = tls13_get_dec_ctx(this.cipher, this.rx_key_gen)
         if !isset(ctx) : return (-1, 0)
 
@@ -535,6 +601,7 @@ class Tls13 {
             return (-1, 0)
         }
 
+        let seq_used = this.rx_seq
         this.rx_seq++
         let total = (n1 + n2).to(uint)
         // Strip trailing zero padding to locate the inner content type byte
@@ -543,6 +610,9 @@ class Tls13 {
         let inner_type = @ptrv(out, u8, total - 1)
         let plen = total - 1
         if plen > TLS13_MAX_PLAINTEXT : return (-1, 0)
+        // At the AEAD limit, only a KeyUpdate handshake record is allowed before rotating keys
+        if seq_used == limit && inner_type != TLS_REC_HANDSHAKE : return (-1, 0)
+        this.rx_app_started = true
         return (plen.to(i32), inner_type)
     }
 
@@ -651,11 +721,12 @@ class Tls13 {
             let v_min = @ptrv(raw_ptr, u8, pos + 2)
             let rlen = (@ptrv(raw_ptr, u8, pos + 3).to(uint) << 8) | @ptrv(raw_ptr, u8, pos + 4).to(uint)
 
-            // Middlebox compatibility ChangeCipherSpec (RFC 8446 §5)
+            // Middlebox compatibility ChangeCipherSpec (RFC 8446 §5): reject once app data started
             if rtype == TLS_REC_CCS {
-                if rlen != 1 : throw .ssl
+                if this.rx_app_started || this.rx_ccs_seen || rlen != 1 : throw .ssl
                 if pos + TLS13_HDR_LEN + 1 > raw_len : break
                 if @ptrv(raw_ptr, u8, pos + TLS13_HDR_LEN) != 1 : throw .ssl
+                this.rx_ccs_seen = true
                 pos += TLS13_HDR_LEN + 1
                 continue
             }

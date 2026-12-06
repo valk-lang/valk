@@ -1120,3 +1120,112 @@ test "TLS 1.3: lightweight record layer handles ciphers, pipelining, close_notif
     assert(out12.to_string().contains("ok:/v12"))
     con12.close() _
 }
+
+test "TLS 1.3: key zeroization, AEAD auto-KeyUpdate / seq limits, and mid-stream CCS rejection" {
+    let context: atomic net.SslServerContext = net.SslServerContext.new(tls_cert_path(), tls_key_path()) !!
+
+    // 1. Key zeroization + auto-KeyUpdate interop with OpenSSL client + u64.max wrap guard
+    let srv1 = net.tcp_server("127.0.0.1", 19741) !!
+    defer srv1.close() _
+    let task1 = co fn(s: atomic net.TcpServer, ctx: atomic net.SslServerContext) bool {
+        let con = s.accept(3000 * TIME_SCALE) ! return false
+        con.ssl_accept(ctx, 3000 * TIME_SCALE) ! return false
+        let ssl = con.ssl ?! return false
+        // Keys must be populated while active
+        if ssl.tls13_keys_zeroed_for_test() : return false
+        let rbuf = [u8]{ 0 x 64 }
+        let n = con.read(rbuf) ! return false
+        if rbuf.view(0, n).to_string() != "ping1" : return false
+        // Trigger auto-KeyUpdate right before the next TX record
+        let cur_tx = ssl.tls13_tx_seq_for_test()
+        ssl.tls13_set_aead_limit_for_test(cur_tx + 1)
+        con.write("pong1") ! return false
+        // Next write exceeds the limit -> auto-KeyUpdate(0), rotate TX keys, reset tx_seq to 1
+        con.write("pong2-after-ku") ! return false
+        if ssl.tls13_tx_seq_for_test() != 1 : return false
+        // Hard guard: u64.$max must refuse to encrypt / wrap
+        ssl.tls13_set_aead_limit_for_test(0)
+        ssl.tls13_set_seq_for_test(0, u64.$max)
+        let wrapped = false
+        con.write("must-fail") ! { wrapped = true }
+        if !wrapped : return false
+        // Restore tx_seq so close_notify works, then verify close() zeroizes all key material
+        ssl.tls13_set_seq_for_test(0, 1)
+        con.close() _
+        return ssl.tls13_keys_zeroed_for_test()
+    }(srv1, context)
+
+    let cli1 = net.tcp_client("127.0.0.1", 19741) !!
+    let cssl1 = net.Ssl.new()
+    cssl1.set_ca_cert(tls_cert_path()) !!
+    cssl1.set_min_version(net.TlsVersion.tls_1_3) !!
+    cli1.ssl_connect(cssl1, 3000 * TIME_SCALE) !!
+    cli1.write("ping1") !!
+    let got1 = ByteBuffer.new(64)
+    let cbuf = [u8]{ 0 x 64 }
+    while got1.length < 19 {
+        let n = cli1.read(cbuf) !!
+        got1.write(cbuf.view(0, n))
+    }
+    assert(got1.to_string() == "pong1pong2-after-ku")
+    cli1.close() _
+    assert(await task1)
+
+    // 2. RX AEAD limit rejection and mid-stream plaintext CCS (0x14) rejection
+    let srv2 = net.tcp_server("127.0.0.1", 19742) !!
+    defer srv2.close() _
+    let task2 = co fn(s: atomic net.TcpServer, ctx: atomic net.SslServerContext) bool {
+        let con = s.accept(3000 * TIME_SCALE) ! return false
+        con.ssl_accept(ctx, 3000 * TIME_SCALE) ! return false
+        let rbuf = [u8]{ 0 x 64 }
+        // First valid app record sets rx_app_started = true
+        let n = con.read(rbuf) ! return false
+        if rbuf.view(0, n).to_string() != "hello" : return false
+        con.write("ack") ! return false
+        // Next raw bytes on wire are a mid-stream plaintext CCS (0x14) -> must fail with read error
+        let rejected = false
+        con.read(rbuf) ! { rejected = E == .read }
+        con.close() _
+        return rejected
+    }(srv2, context)
+
+    let cli2 = net.tcp_client("127.0.0.1", 19742) !!
+    let cssl2 = net.Ssl.new()
+    cssl2.set_ca_cert(tls_cert_path()) !!
+    cssl2.set_min_version(net.TlsVersion.tls_1_3) !!
+    cli2.ssl_connect(cssl2, 3000 * TIME_SCALE) !!
+    cli2.write("hello") !!
+    let ack_buf = [u8]{ 0 x 16 }
+    let ack_n = cli2.read(ack_buf) !!
+    assert(ack_buf.view(0, ack_n).to_string() == "ack")
+    // Inject a raw plaintext 1-byte ChangeCipherSpec record directly onto the underlying TCP socket
+    let ccs: [u8 x 6] = { 0x14, 0x03, 0x03, 0x00, 0x01, 0x01 }
+    let sent = net.write(cli2.fd, ccs, 3000 * TIME_SCALE) !!
+    assert(sent == 6)
+    assert(await task2)
+    cli2.close() _
+
+    // 3. RX sequence past AEAD limit is rejected
+    let srv3 = net.tcp_server("127.0.0.1", 19743) !!
+    defer srv3.close() _
+    let task3 = co fn(s: atomic net.TcpServer, ctx: atomic net.SslServerContext) bool {
+        let con = s.accept(3000 * TIME_SCALE) ! return false
+        con.ssl_accept(ctx, 3000 * TIME_SCALE) ! return false
+        let ssl = con.ssl ?! return false
+        ssl.tls13_set_seq_for_test((1 << 24) + 1, 0)
+        let rbuf = [u8]{ 0 x 64 }
+        let rejected = false
+        con.read(rbuf) ! { rejected = E == .read }
+        con.close() _
+        return rejected
+    }(srv3, context)
+
+    let cli3 = net.tcp_client("127.0.0.1", 19743) !!
+    let cssl3 = net.Ssl.new()
+    cssl3.set_ca_cert(tls_cert_path()) !!
+    cssl3.set_min_version(net.TlsVersion.tls_1_3) !!
+    cli3.ssl_connect(cssl3, 3000 * TIME_SCALE) !!
+    cli3.write("past-limit") _
+    assert(await task3)
+    cli3.close() _
+}
