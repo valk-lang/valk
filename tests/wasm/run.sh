@@ -38,7 +38,56 @@ elif ! grep -q "shadow_stack_top" "$workdir/wasm.ll" || ! grep -q "valk_wasm_asy
     failed=1
 fi
 
-if ! command -v wasm-opt >/dev/null 2>&1; then
+echo "> Checking unsupported-target errors on wasm-wasm64"
+check_wasm_err() {
+    local name="$1"
+    local code="$2"
+    local expect="$3"
+    printf '%s\n' "$code" > "$workdir/err-$name.valk"
+    if "$VALK" build "$workdir/err-$name.valk" --target wasm-wasm64 --ir --no-warn -o "$workdir/err-$name.ll" > "$workdir/err-$name.log" 2>&1; then
+        echo "FAIL: $name unexpectedly succeeded on wasm-wasm64"
+        failed=1
+    elif ! grep -qF "$expect" "$workdir/err-$name.log"; then
+        echo "FAIL: $name gave wrong error (expected '$expect')"
+        cat "$workdir/err-$name.log"
+        failed=1
+    else
+        echo "  OK: unsupported error ($name)"
+    fi
+}
+
+check_wasm_err fs 'use valk.fs
+fn main() {}' 'valk.fs is not supported on wasm'
+check_wasm_err net 'use valk.net
+fn main() {}' 'valk.net is not supported on wasm'
+check_wasm_err http 'use valk.http
+fn main() {}' 'valk.http is not supported on wasm'
+check_wasm_err signal 'use valk.signal
+fn main() {}' 'valk.signal is not supported on wasm'
+check_wasm_err thread 'use valk.thread
+fn main() {}' 'valk.thread is not supported on wasm'
+check_wasm_err log-file 'use valk.log
+fn main() { log.to_file("a.log") ! return }' 'log.to_file is not supported on wasm'
+check_wasm_err crypto-enc 'use valk.crypto
+fn main() { let _ = crypto.encrypt("hi", crypto.Cipher.aes_256_gcm, "k".repeat(32), "n".repeat(12)) ! return }' 'not supported on wasm'
+check_wasm_err core-exec 'use valk.core
+fn main() { let _, _ = core.exec("echo hi") }' 'core.exec is not supported on wasm'
+
+echo "> Checking missing wasm-opt produces a clear error"
+mkdir -p "$workdir/empty-home"
+printf 'fn main() { println("hi") }\n' > "$workdir/no-opt.valk"
+if env PATH=/nonexistent VALK_WASM_OPT="" HOME="$workdir/empty-home" "$VALK" build "$workdir/no-opt.valk" --target wasm-wasm64 --no-warn -o "$workdir/no-opt.wasm" > "$workdir/no-opt.log" 2>&1; then
+    echo "FAIL: build succeeded without wasm-opt"
+    failed=1
+elif ! grep -q "Could not find 'wasm-opt'" "$workdir/no-opt.log"; then
+    echo "FAIL: missing wasm-opt gave wrong error"
+    cat "$workdir/no-opt.log"
+    failed=1
+else
+    echo "  OK: missing wasm-opt error"
+fi
+
+if ! command -v wasm-opt >/dev/null 2>&1 && [ ! -x "${VALK_WASM_OPT:-}" ]; then
     echo "SKIP: wasm-opt not found on PATH; skipping wasm link + runtime tests"
     exit "$failed"
 fi

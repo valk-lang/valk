@@ -199,7 +199,7 @@ test-http2: $(TEST_COMPILER)
 test-http3: $(TEST_COMPILER)
 	@VALK=$(TEST_COMPILER) bash ./tests/http3-interop/run.sh
 
-test-all: test test-regions test-http-direct test-epoll test-compile-errors test-diagnostics test-exit-code test-cli test-lsp test-fmt test-fmt-corpus test-codegen test-deps test-library test-extend-access test-doc test-examples test-http2 test-http3 test-api-compat test-probe
+test-all: test test-regions test-http-direct test-epoll test-compile-errors test-diagnostics test-exit-code test-cli test-lsp test-fmt test-fmt-corpus test-codegen test-wasm test-deps test-library test-extend-access test-doc test-examples test-http2 test-http3 test-api-compat test-probe
 
 # The suites whose outcome depends on the host: the runtime, the linker and
 # the CLI's path handling. The front-end suites (compile errors, formatting,

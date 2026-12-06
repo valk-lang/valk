@@ -21,8 +21,8 @@ if [ ! -f "$LIN_X64/usr/include/stdio.h" ]; then
 	rm "linux-amd64.tar.gz"
 fi
 
-# Older downloads have no lld
-if [ ! -f "$LLVM_LIN_X64/lib/libvalk-lld.a" ]; then
+# Older downloads have no lld or WebAssembly target
+if [ ! -f "$LLVM_LIN_X64/lib/libLLVMWebAssemblyCodeGen.a" ]; then
 	echo "Download LLVM linux x64"
 	rm -rf "$LLVM_LIN_X64"
 	cd $LIB_DIR

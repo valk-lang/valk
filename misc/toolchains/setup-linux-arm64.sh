@@ -17,8 +17,8 @@ if [ ! -d "$LIN_ARM64" ]; then
 	rm "linux-arm64.tar.gz"
 fi
 
-# Older downloads have no lld
-if [ ! -f "$LLVM_LIN_ARM64/lib/libvalk-lld.a" ]; then
+# Older downloads have no lld or WebAssembly target
+if [ ! -f "$LLVM_LIN_ARM64/lib/libLLVMWebAssemblyCodeGen.a" ]; then
 	echo "Download LLVM linux arm64"
 	rm -rf "$LLVM_LIN_ARM64"
 	cd $LIB_DIR
