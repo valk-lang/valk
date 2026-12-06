@@ -143,6 +143,9 @@ test-fmt-corpus: $(TEST_COMPILER)
 test-codegen: $(TEST_COMPILER)
 	@VALK=$(TEST_COMPILER) ./tests/codegen/run.sh
 
+test-wasm: $(TEST_COMPILER)
+	@VALK=$(TEST_COMPILER) bash ./tests/wasm/run.sh
+
 test-deps: $(TEST_COMPILER)
 	@VALK=$(TEST_COMPILER) ./tests/deps/run.sh
 

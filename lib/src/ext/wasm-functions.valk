@@ -1,0 +1,232 @@
+#if OS == "wasm"
+
+@unsafe
+
+// Minimal host imports (env module)
+extern fn valk_wasm_write(fd: i32, buf: ptr, len: uint) int;
+extern fn valk_wasm_exit(code: i32) void;
+extern fn valk_wasm_time_ns() u64;
+extern fn valk_wasm_random(buf: ptr, len: uint) void;
+
+// Compiler-provided Wasm intrinsics (see src/build/ir-wasm.valk)
+extern fn valk_wasm_asyncify_start_unwind(data: ptr) void;
+extern fn valk_wasm_asyncify_stop_unwind() void;
+extern fn valk_wasm_asyncify_start_rewind(data: ptr) void;
+extern fn valk_wasm_asyncify_stop_rewind() void;
+extern fn valk_wasm_get_sp() uint;
+extern fn valk_wasm_set_sp(sp: uint) void;
+extern fn valk_wasm_memory_size() uint;
+extern fn valk_wasm_memory_grow(pages: uint) int;
+
+// GC entry points implemented in lib/src/gc/api.valk
+extern fn valk_gc_collect() void;
+extern fn valk_gc_collect_shared() void;
+
+value EINTR (4)
+value WASM_PAGE_SIZE (65536)
+value WASM_ALLOC_BUCKETS (28)
+
+// Segregated power-of-two free-list allocator over linear memory
+global wasm_heap_cur: uint
+global wasm_heap_end: uint
+global wasm_free_lists: [?ptr x WASM_ALLOC_BUCKETS]
+
+fn wasm_alloc_bucket(size: uint) (uint, uint) {
+    let bucket: uint = 0
+    let cap: uint = 16
+    while cap < size && bucket + 1 < WASM_ALLOC_BUCKETS {
+        cap = cap << 1
+        bucket++
+    }
+    return (bucket, cap)
+}
+
+fn wasm_heap_bump(total: uint) ptr {
+    let aligned = (total + 15) & (~15).to(uint)
+    if wasm_heap_cur + aligned > wasm_heap_end {
+        let need = (wasm_heap_cur + aligned) - wasm_heap_end
+        let pages = (need + WASM_PAGE_SIZE - 1) / WASM_PAGE_SIZE
+        if pages < 16 : pages = 16
+        let old_pages = valk_wasm_memory_grow(pages)
+        if old_pages < 0 : return null.@cast(ptr)
+        let base = old_pages.to(uint) * WASM_PAGE_SIZE
+        if wasm_heap_end == 0 || wasm_heap_end != base {
+            wasm_heap_cur = base
+            wasm_heap_end = base + pages * WASM_PAGE_SIZE
+        } else {
+            wasm_heap_end += pages * WASM_PAGE_SIZE
+        }
+    }
+    let result = wasm_heap_cur.@cast(ptr)
+    wasm_heap_cur += aligned
+    return result
+}
+
+fn malloc(size: uint) ptr {
+    let req = size < 16 ? 16 : size
+    let bucket, cap = wasm_alloc_bucket(req)
+    if cap >= req {
+        let head = wasm_free_lists[bucket]
+        if isset(head) {
+            wasm_free_lists[bucket] = @ptrv(head, ?ptr, 1)
+            @ptrv(head, uint, 0) = cap | 1
+            return head.$offset(16)
+        }
+        let chunk = wasm_heap_bump(cap + 16)
+        if chunk.@cast(uint) == 0 : return chunk
+        @ptrv(chunk, uint, 0) = cap | 1
+        @ptrv(chunk, ?ptr, 1) = null
+        return chunk.$offset(16)
+    }
+    // Very large allocation (> 2 GiB)
+    let rounded = (req + 15) & (~15).to(uint)
+    let chunk = wasm_heap_bump(rounded + 16)
+    if chunk.@cast(uint) == 0 : return chunk
+    @ptrv(chunk, uint, 0) = rounded | 1
+    @ptrv(chunk, ?ptr, 1) = null
+    return chunk.$offset(16)
+}
+
+fn free(p: ptr) void {
+    if p.@cast(uint) == 0 : return
+    let chunk = p.$offset(-16)
+    let header = @ptrv(chunk, uint, 0)
+    if (header & 1) == 0 : return
+    let cap = header & (~1).to(uint)
+    @ptrv(chunk, uint, 0) = cap
+    let bucket, bcap = wasm_alloc_bucket(cap)
+    if bcap == cap {
+        @ptrv(chunk, ?ptr, 1) = wasm_free_lists[bucket]
+        wasm_free_lists[bucket] = chunk
+    }
+}
+
+fn calloc(n: uint, size: uint) ptr {
+    let total = n * size
+    let p = malloc(total)
+    if p.@cast(uint) != 0 && total > 0 {
+        memset(p, 0, total)
+    }
+    return p
+}
+
+fn realloc(p: ptr, new_size: uint) ptr {
+    if p.@cast(uint) == 0 : return malloc(new_size)
+    if new_size == 0 {
+        free(p)
+        return null.@cast(ptr)
+    }
+    let chunk = p.$offset(-16)
+    let old_cap = @ptrv(chunk, uint, 0) & (~1).to(uint)
+    if new_size <= old_cap : return p
+    let next = malloc(new_size)
+    if next.@cast(uint) == 0 : return next
+    @memcpy(p, next, old_cap)
+    free(p)
+    return next
+}
+
+fn memset(dst: ptr, val: i32, len: uint) ptr {
+    let b = val.to(u8)
+    let i: uint = 0
+    while i < len {
+        @ptrv(dst, u8, i) = b
+        i++
+    }
+    return dst
+}
+
+fn memcpy(dst: ptr, src: ptr, len: uint) ptr {
+    if len > 0 : @memcpy(src, dst, len)
+    return dst
+}
+
+fn memmove(dst: ptr, src: ptr, len: uint) ptr {
+    let d: uint = dst
+    let s: uint = src
+    if d == s || len == 0 : return dst
+    if d < s || d >= s + len {
+        let i: uint = 0
+        while i < len {
+            @ptrv(dst, u8, i) = @ptrv(src, u8, i)
+            i++
+        }
+    } else {
+        let i = len
+        while i > 0 {
+            i--
+            @ptrv(dst, u8, i) = @ptrv(src, u8, i)
+        }
+    }
+    return dst
+}
+
+fn memcmp(a: ptr, b: ptr, len: uint) i32 {
+    let i: uint = 0
+    while i < len {
+        let av = @ptrv(a, u8, i).to(i32)
+        let bv = @ptrv(b, u8, i).to(i32)
+        if av != bv : return av - bv
+        i++
+    }
+    return 0
+}
+
+fn strlen(s: ptr) uint {
+    let i: uint = 0
+    while @ptrv(s, u8, i) != 0 : i++
+    return i
+}
+
+fn write(fd: i32, buf: ptr, len: uint) int {
+    return valk_wasm_write(fd, buf, len)
+}
+
+fn get_errno() i32 {
+    return 0
+}
+
+fn isatty(fd: i32) i32 {
+    return 0
+}
+
+fn getenv(name: cstring) ?cstring {
+    return null
+}
+
+fn setenv(name: cstring, value: cstring, overwrite: i32) i32 {
+    return -1
+}
+
+fn unsetenv(name: cstring) i32 {
+    return -1
+}
+
+fn exit(code: i32) $exit {
+    valk_wasm_exit(code)
+    while true {}
+}
+
+fn _exit(code: i32) $exit {
+    valk_wasm_exit(code)
+    while true {}
+}
+
+// Compiler-rt 128-bit multiply helper for LLVM-synthesized i128 multiplies on wasm64
+export fn __multi3(sret: ptr, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) $noinline {
+    let al: u64 = a_lo & 0xFFFF_FFFF
+    let ah: u64 = a_lo >> 32
+    let bl: u64 = b_lo & 0xFFFF_FFFF
+    let bh: u64 = b_lo >> 32
+    let p0 = al * bl
+    let p1 = al * bh
+    let p2 = ah * bl
+    let p3 = ah * bh
+    let mid = (p0 >> 32) + (p1 & 0xFFFF_FFFF) + (p2 & 0xFFFF_FFFF)
+    let lo = (p0 & 0xFFFF_FFFF) | (mid << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32) + a_lo * b_hi + a_hi * b_lo
+    @ptrv(sret, u64, 0) = lo
+    @ptrv(sret, u64, 1) = hi
+}
+
+#end
