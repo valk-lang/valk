@@ -1,0 +1,280 @@
+use valk.gc
+use valk.coro
+use valk.sync
+use valk.time
+use valk.json
+use valk.math
+use valk.regex
+use valk.crypto
+use valk.compress
+use valk.html
+use valk.markdown
+use valk.template
+use valk.url
+use valk.validate
+use valk.random
+use valk.log
+
+global freed_count: int (0)
+
+class Tracked {
+    id: int
+    label: String
+    child: ?Tracked (null)
+
+    fn gc_free() {
+        freed_count++
+    }
+}
+
+interface Runner {
+    fn run(x: Tracked) Tracked;
+}
+
+class YieldRunner is Runner {
+    prefix: String
+
+    fn run(x: Tracked) Tracked {
+        let local_obj = Tracked { id: x.id + 1, label: this.prefix + ":" + x.label, child: x }
+        coro.await_last()
+        gc.collect()
+        return local_obj
+    }
+}
+
+union MaybeBox {
+    none
+    some(Tracked)
+}
+
+union TestErr {
+    boom(String)
+}
+
+fn make_tracked(id: int) Tracked {
+    let trash = Tracked { id: -id, label: "trash-" + id }
+    let _ = trash.id
+    gc.collect()
+    return Tracked { id: id, label: "obj-" + id }
+}
+
+fn combine_three(a: Tracked, b: Tracked, c: Tracked) String {
+    gc.collect()
+    return a.label + "|" + b.label + "|" + c.label
+}
+
+fn recursive_yield(depth: int, acc: Tracked) Tracked {
+    let cur = Tracked { id: depth, label: "d" + depth, child: acc }
+    if depth == 0 {
+        coro.await_last()
+        gc.collect()
+        return cur
+    }
+    coro.await_last()
+    let sub = recursive_yield(depth - 1, cur)
+    gc.collect()
+    return Tracked { id: cur.id + sub.id, label: cur.label + ">" + sub.label, child: sub }
+}
+
+fn fallible_coro(fail: bool) (Tracked, Tracked) !TestErr {
+    let a = Tracked { id: 10, label: "first" }
+    coro.await_last()
+    gc.collect()
+    if fail : throw .boom("expected-error-" + a.label)
+    let b = Tracked { id: 20, label: "second" }
+    coro.await_last()
+    return (a, b)
+}
+
+fn run_closure(cb: fn(Tracked)(Tracked), x: Tracked) Tracked {
+    let hold = Tracked { id: 99, label: "hold" }
+    let res = cb(x)
+    gc.collect()
+    return Tracked { id: res.id + hold.id, label: res.label + "+" + hold.label, child: res }
+}
+
+fn allocate_garbage(count: int) {
+    let i = 0
+    while i < count {
+        let t = Tracked { id: i, label: "garbage-" + i }
+        let _ = t.id
+        i++
+    }
+}
+
+fn worker_chain(id: int, steps: int) int {
+    let head = Tracked { id: id, label: "w" + id }
+    let i = 0
+    while i < steps {
+        head = Tracked { id: id * 100 + i, label: "n" + i, child: head }
+        coro.await_last()
+        gc.collect()
+        i++
+    }
+    let sum = 0
+    let cur: ?Tracked = head
+    while isset(cur) {
+        sum += cur.id
+        cur = cur.child
+    }
+    return sum
+}
+
+fn main() int {
+    // 1. Unnamed SSA temporaries rooted across allocating/GC calls
+    let combined = combine_three(make_tracked(1), make_tracked(2), make_tracked(3))
+    if combined != "obj-1|obj-2|obj-3" : panic("temp root failed: " + combined)
+
+    // 2. Unreachable garbage is reclaimed (shadow stack pops cleanly)
+    freed_count = 0
+    allocate_garbage(200)
+    gc.collect()
+    gc.collect()
+    if freed_count < 190 : panic("GC did not collect garbage, freed=" + freed_count)
+
+    // 3. Interleaved coroutines keeping GC chains alive across yield + collect
+    let c1 = co worker_chain(1, 6)
+    let c2 = co worker_chain(2, 6)
+    let s1 = await c1
+    let s2 = await c2
+    if s1 != 616 || s2 != 1217 : panic("worker sums wrong: " + s1 + " " + s2)
+
+    // 4. Closures and interfaces suspending + collecting
+    let captured = Tracked { id: 7, label: "cap" }
+    let closure_res = await co run_closure(fn(t: Tracked) Tracked {
+        coro.await_last()
+        gc.collect()
+        return Tracked { id: t.id + captured.id, label: t.label + "/" + captured.label }
+    }, Tracked { id: 5, label: "in" })
+    if closure_res.id != 111 || closure_res.label != "in/cap+hold" {
+        panic("closure failed: " + closure_res.id + " " + closure_res.label)
+    }
+
+    let runner: Runner = YieldRunner { prefix: "if" }
+    let iface_res = await co runner.run(Tracked { id: 41, label: "val" })
+    if iface_res.id != 42 || iface_res.label != "if:val" {
+        panic("interface failed: " + iface_res.id + " " + iface_res.label)
+    }
+
+    // 5. Recursive suspending coroutine + unions + nullables
+    let rec = await co recursive_yield(8, Tracked { id: 0, label: "base" })
+    let u: MaybeBox = .some(rec)
+    coro.await_last()
+    gc.collect()
+    match u {
+        .some(v) => {
+            if v.id != 36 : panic("recursive sum wrong: " + v.id)
+        }
+        .none => panic("union lost value")
+    }
+
+    // 6. Fallible coroutine returning GC tuple + error payload
+    let c_ok = co fallible_coro(false)
+    let f1, f2 = await c_ok ! panic("should succeed")
+    gc.collect()
+    if f1.label != "first" || f2.label != "second" : panic("tuple return failed")
+
+    let err_msg = ""
+    let c_err = co fallible_coro(true)
+    await c_err ! {
+        match E {
+            .boom(msg) => err_msg = msg
+        }
+    }
+    if err_msg != "expected-error-first" : panic("error payload failed: " + err_msg)
+
+    // 7. Channels + WaitGroup with backpressure across coroutines
+    let ch = sync.Channel[String].new(2) !!
+    let wg = sync.WaitGroup.new() !!
+    let producer = fn(name: String, n: int) {
+        wg.add(1)
+        co fn() {
+            defer wg.done()
+            let i = 0
+            while i < n {
+                ch.send(name + "-" + i) ! break
+                if i % 2 == 0 : gc.collect()
+                i++
+            }
+        }()
+    }
+    producer("A", 10)
+    producer("B", 10)
+    co fn() {
+        wg.wait() !!
+        ch.close()
+    }()
+    let received = 0
+    while true {
+        let msg = ch.recv() ! break
+        if !msg.starts_with("A-") && !msg.starts_with("B-") : panic("bad channel msg: " + msg)
+        received++
+    }
+    if received != 20 : panic("channel count wrong: " + received)
+
+    // 8. Timed sleep + JSON + random
+    let t0 = time.mono_ms()
+    time.sleep_ms(10)
+    if time.mono_ms() - t0 < 5 : panic("sleep too short")
+
+    let parsed = json.decode("{\"ok\": true, \"nums\": [10, 20, 30]}") ! panic("json decode failed")
+    if parsed.get("nums").get(1).int != 20 : panic("json value mismatch")
+    if String.random(8).length != 8 : panic("random length mismatch")
+
+    // 9. Expanded stdlib on wasm: math, regex, crypto, compress, html, markdown, template, url, validate, random, log
+    let eps = 1e-12
+    if math.abs(math.sin(math.PI / 2.0) - 1.0) >= eps : panic("sin")
+    if math.abs(math.cos(math.PI) + 1.0) >= eps : panic("cos")
+    if math.abs(math.tan(math.PI / 4.0) - 1.0) >= eps : panic("tan")
+    if math.abs(math.asin(0.5) - math.PI / 6.0) >= eps : panic("asin")
+    if math.abs(math.acos(0.5) - math.PI / 3.0) >= eps : panic("acos")
+    if math.abs(math.atan(1.0) - math.PI / 4.0) >= eps : panic("atan")
+    if math.abs(math.atan2(-1.0, -1.0) + 3.0 * math.PI / 4.0) >= eps : panic("atan2")
+    if math.abs(math.exp(1.0) - math.E) >= eps : panic("exp")
+    if math.abs(math.exp2(10.0) - 1024.0) >= eps : panic("exp2")
+    if math.abs(math.log(math.E) - 1.0) >= eps : panic("log")
+    if math.abs(math.log2(1024.0) - 10.0) >= eps : panic("log2")
+    if math.abs(math.log10(1000.0) - 3.0) >= eps : panic("log10")
+    if math.abs(math.pow(2.0, 10.0) - 1024.0) >= eps : panic("pow")
+    if math.abs(math.sqrt(9.0) - 3.0) >= eps : panic("sqrt")
+    if math.abs(math.cbrt(-27.0) + 3.0) >= eps : panic("cbrt")
+    if math.abs(math.hypot(3.0, 4.0) - 5.0) >= eps : panic("hypot")
+    if math.floor(-1.2) != -2.0 || math.ceil(1.2) != 2.0 || math.trunc(-1.9) != -1.0 : panic("round/trunc")
+    if math.round(2.5) != 3.0 || math.round(-2.5) != -3.0 : panic("round")
+    if math.abs(math.mod(5.5, 2.0) - 1.5) >= eps || math.abs((5.5 % 2.0) - 1.5) >= eps : panic("fmod")
+
+    let re = regex.Regex.new("([a-z]+)=([0-9]+)") ! panic("regex compile")
+    let rm = re.find("x=1 foo=42") ?? panic("regex find")
+    if (rm.get(1) ?? "") != "x" || (rm.get(2) ?? "") != "1" : panic("regex capture")
+
+    let b64 = crypto.base64_encode("valk-wasm")
+    let b64_back = crypto.base64_decode(b64) ! panic("base64")
+    if b64_back != "valk-wasm" : panic("base64 roundtrip")
+    if !crypto.sha256_hex("hello").starts_with("2cf24dba") : panic("sha256")
+    let dk = crypto.argon2id("pass", "somesalt1234", memory_kib: 64, iterations: 1, parallelism: 1, length: 16) ! panic("argon2")
+    if dk.bytes != 16 : panic("argon2 len")
+
+    let raw_gz = "hello wasm ".repeat(16)
+    let gz = compress.gzip(raw_gz)
+    let ungz = compress.gunzip(gz) ! panic("gunzip")
+    if ungz != raw_gz : panic("gzip roundtrip")
+
+    if html.escape("<b>&</b>") != "&lt;b&gt;&amp;&lt;/b&gt;" : panic("html")
+    if !markdown.to_html("# Hi").contains("<h1>Hi</h1>") : panic("markdown")
+    let tpl = template.Engine.new()
+    tpl.set("g", "Hi {{ who }}")
+    let rendered = tpl.render("g", Map[String]{ "who" => "Wasm" }) ! panic("template")
+    if rendered != "Hi Wasm" : panic("template out")
+    if url.parse("https://valk-lang.dev/docs").host != "valk-lang.dev" : panic("url")
+    if !validate.email("a@b.com") : panic("validate")
+    let rng = random.Rng.new(42)
+    let rv = rng.between(1, 10)
+    if rv < 1 || rv > 10 : panic("random")
+    let log_buf = ByteBuffer.new(64)
+    let logger = log.Logger.new(log_buf, log.Level.info, log.Format.json)
+    logger.info("ok", Map[log.Field]{ "n" => 1 })
+    if !log_buf.to_string().contains("\"msg\":\"ok\"") : panic("log")
+
+    println("WASM_SUITE_OK")
+    return 0
+}

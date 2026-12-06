@@ -7,6 +7,10 @@ use valk.time
 fn link_unit_objects(build: Build) !Error {
     let start = time.mono_us()
     let target = build.options.target
+    if target.os == "wasm" {
+        link_wasm_objects(build, start) !>
+        return
+    }
     let is_shared = build.options.mode == BUILDTYPE.lib
 
     let output = ""
@@ -312,6 +316,7 @@ fn link_output_path(build: Build) String !Error {
 
     // Windows will not execute an extension-less image.
     if build.options.target.os == "win" && !output.ends_with(".exe") : output += ".exe"
+    if build.options.target.os == "wasm" && !output.ends_with(".wasm") : output += ".wasm"
     create_output_dir(build, output) !>
     build.options.path_out = output
     return output
@@ -412,16 +417,125 @@ fn run_archiver(build: Build, args: Array[String]) (i32, String) {
 }
 
 fn target_lld(target: Target) String {
+    if target.os == "wasm" : return "wasm-ld"
     if target.os == "win" : return "lld-link"
     if target.os == "macos" : return "ld64.lld"
     return "ld.lld"
 }
 
 fn target_linker(target: Target) String {
+    if target.os == "wasm" : return "wasm-ld"
     if target.os == "win" : return "lld-link"
     if target.os == "linux" && !target.host_is_target() : return "ld.lld"
     if target.os == "macos" && !target.host_is_target() : return "ld64.lld"
     return "ld"
+}
+
+fn link_wasm_objects(build: Build, start: uint) !Error {
+    let target = build.options.target
+    let is_shared = build.options.mode == BUILDTYPE.lib
+    let output = is_shared ? (shared_library_output_path(build) !>) : (link_output_path(build) !>)
+    let obj_dir = object_output_dir(build) !>
+    let raw_output = helper.add(obj_dir, "out.raw.wasm")
+
+    let args = ByteBuffer.new(8192)
+    args.append_text("-mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=1048576 ")
+    if !is_shared : args.append_text("--export-if-defined=main ")
+    each build.lists.units as unit {
+        each unit.functions as func {
+            if !func.is_export || !func.info_used : continue
+            args.append_text("--export=\"")
+            args.append_text(func.name)
+            args.append_text("\" ")
+        }
+    }
+    args.append_text("-o \"")
+    args.append_text(linker_response_path(raw_output, target))
+    args.append_text("\" ")
+
+    each build.options.link_args as arg {
+        args.append_text(arg)
+        args.append_text(" ")
+    }
+    each build.lists.units as unit {
+        each unit_object_paths(unit) as path {
+            args.append_text("\"")
+            args.append_text(linker_response_path(path, target))
+            args.append_text("\" ")
+        }
+    }
+    each build.options.link_args_append as arg {
+        args.append_text(arg)
+        args.append_text(" ")
+    }
+
+    let argfile = helper.add(obj_dir, "link-args.rsp")
+    let text = args.to_string()
+    fs.write(argfile, text) ! build.error("Failed to write linker response file: " + argfile)
+
+    build.print_verbose(3, "# Full link command: wasm-ld " + text)
+    let code, result = run_linker(build, target, argfile)
+    if code != 0 {
+        build.error("Failed to link wasm module\n# Exit code: " + code + "\n# Output: " + result)
+    }
+
+    let onlylist_path = helper.add(obj_dir, "asyncify-onlylist.txt")
+    wasm_write_asyncify_onlylist(build, onlylist_path) !>
+
+    let opt_args = Array[String]{
+        "--enable-memory64",
+        "--enable-bulk-memory",
+        "--enable-bulk-memory-opt",
+        "--enable-sign-ext",
+        "--enable-nontrapping-float-to-int",
+        "--enable-multivalue",
+        "--enable-mutable-globals",
+        "--enable-reference-types",
+        "--asyncify",
+        "--pass-arg=asyncify-ignore-imports",
+        "--pass-arg=asyncify-onlylist@@" + onlylist_path,
+    }
+    if build.options.optimize : opt_args.append("-O2")
+    if build.options.strip : opt_args.append("--strip-debug")
+    opt_args.append(raw_output)
+    opt_args.append("-o")
+    opt_args.append(output)
+
+    let wasm_opt = find_wasm_opt()
+    build.print_verbose(2, "⚡ Asyncify command: " + wasm_opt + " " + opt_args.join(" "))
+    let opt_code, opt_out = run_tool(wasm_opt, opt_args)
+    if opt_code == -1 || opt_code == 127 {
+        build.error("Could not find 'wasm-opt' (Binaryen), required to link wasm-wasm64 modules.\nInstall Binaryen so 'wasm-opt' is on PATH (or set VALK_WASM_OPT / place it in ~/.valk/tools/):\n  macOS:   brew install binaryen\n  Linux:   https://github.com/WebAssembly/binaryen/releases\n  Windows: https://github.com/WebAssembly/binaryen/releases")
+    }
+    if opt_code != 0 {
+        build.error("Failed to run wasm-opt (--asyncify)\n# Exit code: " + opt_code + "\n# Output: " + opt_out)
+    }
+    build.stats.link_us = time.mono_us() - start
+}
+
+fn find_wasm_opt() String {
+    let env_path = core.getenv("VALK_WASM_OPT") !? ""
+    if env_path.length > 0 && fs.exists(env_path) : return env_path
+
+    #if OS == "win"
+    let exe_name = "wasm-opt.exe"
+    #else
+    let exe_name = "wasm-opt"
+    #end
+
+    let exe_dir = fs.exe_dir() !? ""
+    if exe_dir.length > 0 {
+        let beside = helper.add(exe_dir, exe_name)
+        if fs.exists(beside) : return beside
+    }
+
+    let home = fs.home_dir() !? ""
+    if home.length > 0 {
+        let cached = helper.add(helper.add(helper.add(home, ".valk"), "tools"), exe_name)
+        if fs.exists(cached) : return cached
+    }
+
+    return exe_name
 }
 
 fn target_sysroot(build: Build) String {

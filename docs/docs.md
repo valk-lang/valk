@@ -151,10 +151,11 @@ valk run ./src -- alice bob                 # Compile and run; program arguments
 valk bench ./src                            # Build with --opt and run bench blocks
 valk build ./src --test --coverage --run    # Run tests and print line/function coverage
 valk build ./src -o ./app --run --watch     # Rebuild and restart when a file changes
-valk build ./src -o ./app --target win-x64  # Cross compile: linux-x64, linux-arm64, macos-x64, macos-arm64, win-x64
+valk build ./src -o ./app --target win-x64  # Cross compile: linux-x64, linux-arm64, macos-x64, macos-arm64, win-x64, wasm-wasm64
 valk build ./src -o ./app --release --cpu native  # Use this machine's CPU features (AVX2, ...); or a name like x86-64-v3
 valk build ./src -o ./app --release --stack-traces # Optimized build with line tables and panic stack traces
 valk build ./src -o ./app --io epoll        # Linux: use epoll instead of io_uring, for systems that block io_uring
+valk build ./src -o ./app --sandbox         # Disable #embed, #embed_dir, and link in user code
 valk build ./src --lint                     # Check without building
 valk build ./src --lint --deny-warnings     # Fail on any warning (alias: -Werror)
 valk fmt ./src                              # Format in place and list the changed files
@@ -169,6 +170,11 @@ Cross compiling needs nothing extra, except OpenSSL: a release ships it for its 
 A program that uses `valk.net`, `valk.http` or `valk.crypto` and targets another platform adds that platform's OpenSSL
 as a dependency, for example `vman install github.com/valk-lang/openssl-win-x64 --libs`; the
 other packages are `openssl-linux-x64`, `openssl-linux-arm64`, `openssl-macos-x64` and `openssl-macos-arm64`.
+
+Targeting WebAssembly (`--target wasm-wasm64`) produces a `.wasm` module using 64-bit linear memory
+and requires Binaryen's `wasm-opt` on `PATH` (or via `VALK_WASM_OPT` / `~/.valk/tools/wasm-opt`).
+OS-specific modules (`valk.fs`, `valk.net`, `valk.http`, `valk.signal`, `valk.thread`) and OpenSSL
+ciphers/keys are not available on `wasm-wasm64`.
 
 Editors talk to `valk lsp run`, a language server over stdin and stdout. The
 [VS Code extension](https://github.com/valk-lang/valk-vscode) starts it for you.

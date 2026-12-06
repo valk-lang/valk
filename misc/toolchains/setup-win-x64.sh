@@ -19,8 +19,8 @@ if [ ! -d "$WIN_X64" ]; then
 	rm "win-sdk-x64.tar.gz"
 fi
 
-# Older downloads have no lld
-if [ ! -f "$LLVM_WIN_X64/lib/valk-lld.lib" ]; then
+# Older downloads have no lld or WebAssembly target
+if [ ! -f "$LLVM_WIN_X64/lib/LLVMWebAssemblyCodeGen.lib" ]; then
 	echo "Download LLVM windows x64"
 	rm -rf "$LLVM_WIN_X64"
 	cd $LIB_DIR

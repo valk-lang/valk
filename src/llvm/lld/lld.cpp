@@ -10,8 +10,9 @@
 LLD_HAS_DRIVER(elf)
 LLD_HAS_DRIVER(macho)
 LLD_HAS_DRIVER(coff)
+LLD_HAS_DRIVER(wasm)
 
-// Links with these arguments; argv[0] picks the driver: "ld.lld", "ld64.lld" or "lld-link". What lld printed goes to *out (malloc'ed).
+// Links with these arguments; argv[0] picks the driver: "ld.lld", "ld64.lld", "lld-link" or "wasm-ld". What lld printed goes to *out (malloc'ed).
 extern "C" int valk_lld(int argc, const char **argv, char **out) {
     // lld keeps its state in globals: one link at a time
     static std::mutex lock;
@@ -23,6 +24,7 @@ extern "C" int valk_lld(int argc, const char **argv, char **out) {
         {lld::Gnu, &lld::elf::link},
         {lld::Darwin, &lld::macho::link},
         {lld::WinLink, &lld::coff::link},
+        {lld::Wasm, &lld::wasm::link},
     });
     os.flush();
     *out = (char *)malloc(text.size() + 1);

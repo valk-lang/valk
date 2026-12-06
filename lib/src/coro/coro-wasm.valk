@@ -1,0 +1,157 @@
+// WebAssembly coroutine backend: Binaryen Asyncify + linear stack swap + shadow stack swap.
+
+#if OS == "wasm"
+
+use ext
+use gc
+use mem
+use time
+#if STACK_TRACES
+use core
+#end
+
+value WASM_ASYNCIFY_BUF_SIZE (32 * 1024)
+
+global wasm_unwinding: bool (false)
+global wasm_rewinding: bool (false)
+
+// Entry point that `Coro.resume` calls; Asyncify instruments this and everything below it,
+// while stopping unwinds at `Coro.resume`.
+fn wasm_coro_entry(coro: Coro) $noinline {
+    coro.start_func()
+}
+
+extend Coro {
+    wasm_stack_alloc: ptr (null.@cast(ptr))
+    wasm_stack_size: uint (0)
+    wasm_sp: uint (0)
+    // Binaryen Asyncify data header: [current_pos, buffer_end]
+    wasm_asyncify_data: [uint x 2] ({ 0 ... })
+    wasm_asyncify_buf: ptr (null.@cast(ptr))
+    wasm_asyncify_size: uint (0)
+    // Head of this coroutine's GC shadow stack while suspended
+    shadow_top: ?ptr (null)
+
+    fn saved_sp() ptr {
+        return this.wasm_sp.@cast(ptr)
+    }
+
+    fn free_stacks() {
+        @unsafe
+        if this.freed : return
+        this.freed = true
+        if this.wasm_stack_alloc.@cast(uint) != 0 {
+            mem.free(this.wasm_stack_alloc)
+            this.wasm_stack_alloc = null.@cast(ptr)
+        }
+        if this.wasm_asyncify_buf.@cast(uint) != 0 {
+            mem.free(this.wasm_asyncify_buf)
+            this.wasm_asyncify_buf = null.@cast(ptr)
+        }
+    }
+
+    fn yield() $suspend $noinline {
+        @unsafe
+        if wasm_rewinding {
+            wasm_rewinding = false
+            ext.valk_wasm_asyncify_stop_rewind()
+            return
+        }
+        let buf = this.wasm_asyncify_buf.@cast(uint)
+        this.wasm_asyncify_data[0] = buf
+        this.wasm_asyncify_data[1] = buf + this.wasm_asyncify_size
+        wasm_unwinding = true
+        ext.valk_wasm_asyncify_start_unwind(@ref(this.wasm_asyncify_data[0]).@cast(ptr))
+    }
+
+    fn resume() $noinline {
+        @unsafe
+        if this.done : return
+
+        let main_sp = ext.valk_wasm_get_sp()
+        let prev_shadow = gc.shadow_stack_top
+        gc.main_shadow_top = prev_shadow
+        #if STACK_TRACES
+        let prev_frames = core.debug_frames
+        #end
+
+        let resuming = this.started
+        if !resuming {
+            this.wasm_sp = (this.wasm_stack_alloc.@cast(uint) + this.wasm_stack_size) & (~15).to(uint)
+            this.shadow_top = null
+            this.started = true
+        }
+
+        current_coro = this
+        this.active = true
+        this.gc_roots_kept = 0
+        wasm_unwinding = false
+
+        ext.valk_wasm_set_sp(this.wasm_sp)
+        gc.shadow_stack_top = this.shadow_top
+
+        if resuming {
+            wasm_rewinding = true
+            ext.valk_wasm_asyncify_start_rewind(@ref(this.wasm_asyncify_data[0]).@cast(ptr))
+        }
+
+        wasm_coro_entry(this)
+
+        this.wasm_sp = ext.valk_wasm_get_sp()
+        this.shadow_top = gc.shadow_stack_top
+
+        ext.valk_wasm_set_sp(main_sp)
+        gc.shadow_stack_top = prev_shadow
+        gc.main_shadow_top = null
+        #if STACK_TRACES
+        core.debug_frames = prev_frames
+        #end
+
+        if wasm_unwinding {
+            wasm_unwinding = false
+            ext.valk_wasm_asyncify_stop_unwind()
+        }
+
+        this.active = false
+        current_coro = null
+
+        if this.done {
+            this.on_yield_fn = null
+            this.on_yield_arg = null
+            this.free_stacks()
+            this.wake_waiters()
+        } else {
+            let hook = this.on_yield_fn
+            if isset(hook) {
+                let arg = this.on_yield_arg.@cast(ptr)
+                this.on_yield_fn = null
+                this.on_yield_arg = null
+                hook(arg)
+            }
+        }
+    }
+
+    static fn wait_for_events() {
+        if run_coros.length > 0 : return
+        let wait_ms = park_wait_ms()
+        if wait_ms != uint.$max {
+            if wait_ms > 0 {
+                let target = time.mono_ms() + wait_ms
+                while time.mono_ms() < target {}
+            }
+            expire_parks()
+            return
+        }
+        panic("Wasm scheduler has no runnable coroutines or pending timers")
+    }
+
+    fn sleep(ns: uint) {
+        if ns == 0 : return
+        let ms = (ns + 999_999) / 1_000_000
+        let p = park_new()
+        park_wait(p, ms)
+        park_discard(p)
+    }
+}
+
+#end

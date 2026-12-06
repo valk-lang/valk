@@ -19,8 +19,8 @@ if [ ! -d "$MAC_ANY" ]; then
 	mv "MacOSX11.3.sdk" "macos-11-3" 
 fi
 
-# Older downloads have no lld
-if [ ! -f "$LLVM_MAC_ARM64/lib/libvalk-lld.a" ]; then
+# Older downloads have no lld or WebAssembly target
+if [ ! -f "$LLVM_MAC_ARM64/lib/libLLVMWebAssemblyCodeGen.a" ]; then
 	echo "Download LLVM macos arm64"
 	rm -rf "$LLVM_MAC_ARM64"
 	cd $LIB_DIR
