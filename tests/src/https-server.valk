@@ -1046,3 +1046,77 @@ test "HTTPS server: coalesced TLS static responses across record sizes and multi
     let post = client.post(base + "/upload", payload, opts) !!
     assert(post.status == 200 && post.body == "102400")
 }
+
+test "TLS 1.3: lightweight record layer handles ciphers, pipelining, close_notify, and TLS 1.2 fallback" {
+    let server = http.Server.new("127.0.0.1", 19739, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if req.path.equals("/big") {
+            res.send("A".repeat(48_000), 200, "text/plain")
+            return
+        }
+        res.send("ok:" + req.path.to_string(), 200, "text/plain")
+    })
+    server.tls(tls_cert_path(), tls_key_path()) !!
+    let running = co server.start(1)
+    defer {
+        server.request_shutdown(1000 * TIME_SCALE)
+        await running _
+    }
+    wait_http_test_server(19739)
+
+    // Exercise all 3 TLS 1.3 cipher suites with pipelined keep-alive requests, multi-record response, and close_notify
+    let suites = Array[String]{
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_CHACHA20_POLY1305_SHA256",
+    }
+    each suites as suite {
+        let con = net.tcp_client("127.0.0.1", 19739) !!
+        let ssl = net.Ssl.new()
+        ssl.set_ca_cert(tls_cert_path()) !!
+        ssl.set_min_version(net.TlsVersion.tls_1_3) !!
+        ssl.set_cipher_suites(suite) !!
+        con.ssl_connect(ssl, 3000 * TIME_SCALE) !!
+
+        // Two pipelined requests in one write
+        con.write("GET /one HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /two HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") !!
+        let got = ByteBuffer.new(512)
+        let buf = [u8]{ 0 x 1024 }
+        while !got.to_string().contains("ok:/two") {
+            let n = con.read(buf) !!
+            got.write(buf.view(0, n))
+        }
+        let s = got.to_string()
+        assert(s.contains("ok:/one") && s.contains("ok:/two"))
+
+        // Multi-record response (> 3 TLS 1.3 records) followed by clean Connection: close (close_notify)
+        con.write("GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") !!
+        let big = ByteBuffer.new(50_000)
+        let eof_clean = false
+        while true {
+            let n = con.read(buf) ! {
+                eof_clean = E == .closed
+                break
+            }
+            big.write(buf.view(0, n))
+        }
+        assert(eof_clean)
+        assert(big.length > 48_000)
+        con.close() _
+    }
+
+    // TLS 1.2 fallback on the same server
+    let con12 = net.tcp_client("127.0.0.1", 19739) !!
+    let ssl12 = net.Ssl.new()
+    ssl12.set_ca_cert(tls_cert_path()) !!
+    ssl12.set_max_version(net.TlsVersion.tls_1_2) !!
+    con12.ssl_connect(ssl12, 3000 * TIME_SCALE) !!
+    con12.write("GET /v12 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") !!
+    let out12 = ByteBuffer.new(256)
+    let buf12 = [u8]{ 0 x 512 }
+    while true {
+        let n = con12.read(buf12) ! break
+        out12.write(buf12.view(0, n))
+    }
+    assert(out12.to_string().contains("ok:/v12"))
+    con12.close() _
+}

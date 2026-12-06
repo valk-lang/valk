@@ -1,0 +1,949 @@
+// Lightweight post-handshake TLS 1.3 record layer (RFC 8446 §5.2).
+//
+// After OpenSSL completes a TLS 1.3 handshake, the traffic secrets are captured and the
+// OpenSSL SSL* object (~20 KB) is freed immediately, leaving ~220 bytes of state per
+// connection plus thread-local reusable EVP_CIPHER_CTX handles and pooled scratch buffers.
+
+use io
+use core
+use crypto
+use mem
+use ext
+
+value TLS13_MAX_PLAINTEXT (16384)
+value TLS13_MAX_CIPHERTEXT (16640)
+value TLS13_TAG_LEN (16)
+value TLS13_HDR_LEN (5)
+value TLS13_RECORD_BUF_SIZE (TLS13_HDR_LEN + TLS13_MAX_CIPHERTEXT)
+value TLS13_WRITE_BATCH_MAX (64 * 1024)
+value TLS13_BUF_POOL_MAX (256)
+value TLS13_BUF_RETAIN_MAX (20 * 1024)
+
+value TLS_REC_CCS (0x14)
+value TLS_REC_ALERT (0x15)
+value TLS_REC_HANDSHAKE (0x16)
+value TLS_REC_APPDATA (0x17)
+
+struct Tls13Capture {
+    has_client: bool (false)
+    has_server: bool (false)
+    client_len: uint (0)
+    server_len: uint (0)
+    client_secret: [u8 x 48] ({ 0... })
+    server_secret: [u8 x 48] ({ 0... })
+}
+
+global tls13_active_capture: ?*Tls13Capture (null)
+
+// Thread-local reusable AEAD contexts (synchronous use only, never held across yields).
+// 256-slot direct-mapped cache for AES-128-GCM avoids repeating AES key expansion across
+// active connections while adding zero bytes per idle connection.
+value TLS13_CTX_CACHE_SIZE (256)
+value TLS13_CTX_CACHE_MASK (255)
+
+global tls13_enc_128: [?crypto.EVP_CIPHER_CTX x 256] ({ null... })
+global tls13_dec_128: [?crypto.EVP_CIPHER_CTX x 256] ({ null... })
+global tls13_enc_128_gen: [u64 x 256] ({ 0... })
+global tls13_dec_128_gen: [u64 x 256] ({ 0... })
+global tls13_enc_256: ?crypto.EVP_CIPHER_CTX (null)
+global tls13_dec_256: ?crypto.EVP_CIPHER_CTX (null)
+global tls13_enc_chacha: ?crypto.EVP_CIPHER_CTX (null)
+global tls13_dec_chacha: ?crypto.EVP_CIPHER_CTX (null)
+
+global tls13_enc_256_gen: u64 (0)
+global tls13_dec_256_gen: u64 (0)
+global tls13_enc_chacha_gen: u64 (0)
+global tls13_dec_chacha_gen: u64 (0)
+global tls13_next_rx_gen: u64 (1)
+global tls13_next_tx_gen: u64 (1)
+
+// Thread-local pool of scratch buffers (exclusively owned by a coroutine across yields)
+global tls13_buf_pool: Array[ByteBuffer] (.new(16))
+
+fn tls13_take_buf(min_cap: uint) ByteBuffer {
+    let pool = tls13_buf_pool
+    let buf = pool.pop_last() !? ByteBuffer.new(min_cap)
+    buf.clear()
+    if buf.size < min_cap : buf.reserve(min_cap)
+    return buf
+}
+
+fn tls13_give_buf(buf: ByteBuffer) {
+    buf.clear()
+    let pool = tls13_buf_pool
+    if buf.size <= TLS13_BUF_RETAIN_MAX && pool.length < TLS13_BUF_POOL_MAX {
+        pool.append(buf)
+    } else {
+        buf.release_storage()
+    }
+}
+
+fn tls13_hex_nibble(ch: u8) i32 $inline {
+    if ch >= '0' && ch <= '9' : return (ch - '0').to(i32)
+    if ch >= 'a' && ch <= 'f' : return (ch - 'a' + 10).to(i32)
+    if ch >= 'A' && ch <= 'F' : return (ch - 'A' + 10).to(i32)
+    return -1
+}
+
+fn tls13_parse_hex(src: ptr, len: uint, dst: ptr, max_out: uint) uint {
+    @unsafe
+    if (len & 1) != 0 : return 0
+    let n = len / 2
+    if n == 0 || n > max_out : return 0
+    let i: uint = 0
+    while i < n {
+        let hi = tls13_hex_nibble(@ptrv(src, u8, i * 2))
+        let lo = tls13_hex_nibble(@ptrv(src, u8, i * 2 + 1))
+        if hi < 0 || lo < 0 : return 0
+        @ptrv(dst, u8, i) = ((hi << 4) | lo).to(u8)
+        i++
+    }
+    return n
+}
+
+fn tls13_keylog_cb(ssl: OSSL, line: cstring) $entrance {
+    @unsafe
+    let cap = tls13_active_capture
+    if !isset(cap) : return
+    let p = line.@cast(ptr)
+    let len: uint = 0
+    while @ptrv(p, u8, len) != 0 : len++
+    // "CLIENT_TRAFFIC_SECRET_0 " or "SERVER_TRAFFIC_SECRET_0 " = 24 bytes
+    if len < 24 + 64 + 1 + 64 : return
+    let is_client = mem.equals_bytes(p, "CLIENT_TRAFFIC_SECRET_0 ".data, 24)
+    let is_server = !is_client && mem.equals_bytes(p, "SERVER_TRAFFIC_SECRET_0 ".data, 24)
+    if !is_client && !is_server : return
+
+    // Skip client_random hex up to next space
+    let sp: uint = 24
+    while sp < len && @ptrv(p, u8, sp) != ' ' : sp++
+    if sp + 1 >= len : return
+    let sec_start = sp + 1
+    let sec_end = len
+    while sec_end > sec_start && (@ptrv(p, u8, sec_end - 1) == '\n' || @ptrv(p, u8, sec_end - 1) == '\r' || @ptrv(p, u8, sec_end - 1) == ' ') {
+        sec_end--
+    }
+    let hex_len = sec_end - sec_start
+    if is_client {
+        let n = tls13_parse_hex(p.@offset(sec_start), hex_len, @ref(cap.client_secret).@cast(ptr), 48)
+        if n == 32 || n == 48 {
+            cap.client_len = n
+            cap.has_client = true
+        }
+    } else {
+        let n = tls13_parse_hex(p.@offset(sec_start), hex_len, @ref(cap.server_secret).@cast(ptr), 48)
+        if n == 32 || n == 48 {
+            cap.server_len = n
+            cap.has_server = true
+        }
+    }
+}
+
+// Counts TLS application_data (0x17) records inside a wire buffer produced by OpenSSL
+fn tls13_count_app_records(data: ptr, len: uint) uint {
+    @unsafe
+    let count: uint = 0
+    let pos: uint = 0
+    while pos + TLS13_HDR_LEN <= len {
+        let rtype = @ptrv(data, u8, pos)
+        let rlen = (@ptrv(data, u8, pos + 3).to(uint) << 8) | @ptrv(data, u8, pos + 4).to(uint)
+        if pos + TLS13_HDR_LEN + rlen > len : break
+        if rtype == TLS_REC_APPDATA : count++
+        pos += TLS13_HDR_LEN + rlen
+    }
+    return count
+}
+
+fn tls13_alloc_cipher_ctx(kind: u8, encrypt: bool) ?crypto.EVP_CIPHER_CTX {
+    @unsafe
+    let ctx = crypto.EVP_CIPHER_CTX_new() ?! return null
+    let evp = kind == QUIC_CIPHER_AES_256_GCM ? crypto.EVP_aes_256_gcm()
+        : (kind == QUIC_CIPHER_CHACHA20 ? crypto.EVP_chacha20_poly1305() : crypto.EVP_aes_128_gcm())
+    let ok = encrypt
+        ? crypto.EVP_EncryptInit_ex(ctx, evp, null, null, null) == 1
+        : crypto.EVP_DecryptInit_ex(ctx, evp, null, null, null) == 1
+    if !ok || crypto.EVP_CIPHER_CTX_ctrl(ctx, crypto.EVP_CTRL_AEAD_SET_IVLEN, 12, null) != 1 {
+        crypto.EVP_CIPHER_CTX_free(ctx)
+        return null
+    }
+    return ctx
+}
+
+fn tls13_get_enc_ctx(kind: u8, key_gen: u64) (?crypto.EVP_CIPHER_CTX, u64) {
+    if kind == QUIC_CIPHER_AES_128_GCM {
+        let slot = (key_gen & TLS13_CTX_CACHE_MASK).to(uint)
+        let c = tls13_enc_128[slot]
+        if !isset(c) {
+            c = tls13_alloc_cipher_ctx(kind, true)
+            tls13_enc_128[slot] = c
+        }
+        return (c, tls13_enc_128_gen[slot])
+    }
+    if kind == QUIC_CIPHER_AES_256_GCM {
+        let c = tls13_enc_256
+        if !isset(c) {
+            c = tls13_alloc_cipher_ctx(kind, true)
+            tls13_enc_256 = c
+        }
+        return (c, tls13_enc_256_gen)
+    }
+    let c = tls13_enc_chacha
+    if !isset(c) {
+        c = tls13_alloc_cipher_ctx(kind, true)
+        tls13_enc_chacha = c
+    }
+    return (c, tls13_enc_chacha_gen)
+}
+
+fn tls13_set_enc_gen(kind: u8, key_gen: u64, val: u64) $inline {
+    if kind == QUIC_CIPHER_AES_128_GCM : tls13_enc_128_gen[(key_gen & TLS13_CTX_CACHE_MASK).to(uint)] = val
+    else if kind == QUIC_CIPHER_AES_256_GCM : tls13_enc_256_gen = val
+    else : tls13_enc_chacha_gen = val
+}
+
+fn tls13_get_dec_ctx(kind: u8, key_gen: u64) (?crypto.EVP_CIPHER_CTX, u64) {
+    if kind == QUIC_CIPHER_AES_128_GCM {
+        let slot = (key_gen & TLS13_CTX_CACHE_MASK).to(uint)
+        let c = tls13_dec_128[slot]
+        if !isset(c) {
+            c = tls13_alloc_cipher_ctx(kind, false)
+            tls13_dec_128[slot] = c
+        }
+        return (c, tls13_dec_128_gen[slot])
+    }
+    if kind == QUIC_CIPHER_AES_256_GCM {
+        let c = tls13_dec_256
+        if !isset(c) {
+            c = tls13_alloc_cipher_ctx(kind, false)
+            tls13_dec_256 = c
+        }
+        return (c, tls13_dec_256_gen)
+    }
+    let c = tls13_dec_chacha
+    if !isset(c) {
+        c = tls13_alloc_cipher_ctx(kind, false)
+        tls13_dec_chacha = c
+    }
+    return (c, tls13_dec_chacha_gen)
+}
+
+fn tls13_set_dec_gen(kind: u8, key_gen: u64, val: u64) $inline {
+    if kind == QUIC_CIPHER_AES_128_GCM : tls13_dec_128_gen[(key_gen & TLS13_CTX_CACHE_MASK).to(uint)] = val
+    else if kind == QUIC_CIPHER_AES_256_GCM : tls13_dec_256_gen = val
+    else : tls13_dec_chacha_gen = val
+}
+
+fn tls13_make_nonce(iv_ptr: ptr, seq: u64, out: ptr) $inline {
+    @unsafe
+    mem.copy_bytes(iv_ptr, out, 12)
+    @ptrv(out, u8, 4) = @ptrv(out, u8, 4) ^ ((seq >> 56) & 0xff).to(u8)
+    @ptrv(out, u8, 5) = @ptrv(out, u8, 5) ^ ((seq >> 48) & 0xff).to(u8)
+    @ptrv(out, u8, 6) = @ptrv(out, u8, 6) ^ ((seq >> 40) & 0xff).to(u8)
+    @ptrv(out, u8, 7) = @ptrv(out, u8, 7) ^ ((seq >> 32) & 0xff).to(u8)
+    @ptrv(out, u8, 8) = @ptrv(out, u8, 8) ^ ((seq >> 24) & 0xff).to(u8)
+    @ptrv(out, u8, 9) = @ptrv(out, u8, 9) ^ ((seq >> 16) & 0xff).to(u8)
+    @ptrv(out, u8, 10) = @ptrv(out, u8, 10) ^ ((seq >> 8) & 0xff).to(u8)
+    @ptrv(out, u8, 11) = @ptrv(out, u8, 11) ^ (seq & 0xff).to(u8)
+}
+
+class Tls13 {
+    cipher: u8
+    secret_len: u8
+    rx_eof: bool (false)
+    rx_error: bool (false)
+    close_sent: bool (false)
+    rx_key: [u8 x 32] ({ 0... })
+    tx_key: [u8 x 32] ({ 0... })
+    rx_iv: [u8 x 12] ({ 0... })
+    tx_iv: [u8 x 12] ({ 0... })
+    rx_secret: [u8 x 48] ({ 0... })
+    tx_secret: [u8 x 48] ({ 0... })
+    rx_seq: u64 (0)
+    tx_seq: u64 (0)
+    rx_key_gen: u64 (0)
+    tx_key_gen: u64 (0)
+    // Allocated only when a partial/pipelined record or unread tail remains between calls
+    rx_raw: ?ByteBuffer (null)
+    rx_raw_pos: uint (0)
+    rx_plain: ?ByteBuffer (null)
+    rx_plain_pos: uint (0)
+    rx_hs: ?ByteBuffer (null)
+
+    static fn from_secrets(cipher_id: u32, rx_sec: ptr, rx_len: uint, tx_sec: ptr, tx_len: uint, tx_seq_init: u64) ?Tls13 {
+        @unsafe
+        if cipher_id != TLS13_CIPHER_ID_AES_128_GCM
+            && cipher_id != TLS13_CIPHER_ID_AES_256_GCM
+            && cipher_id != TLS13_CIPHER_ID_CHACHA20 {
+            return null
+        }
+        let kind = quic_cipher_kind_from_tls_id(cipher_id)
+        let expect_sec: uint = kind == QUIC_CIPHER_AES_256_GCM ? 48 : 32
+        if rx_len != expect_sec || tx_len != expect_sec : return null
+
+        let md = quic_cipher_md(kind)
+        let klen = quic_cipher_key_len(kind)
+        let st = Tls13 {
+            cipher: kind
+            secret_len: expect_sec.to(u8)
+            tx_seq: tx_seq_init
+            rx_key_gen: tls13_next_rx_gen++
+            tx_key_gen: tls13_next_tx_gen++
+        }
+        mem.copy_bytes(rx_sec, @ref(st.rx_secret).@cast(ptr), expect_sec)
+        mem.copy_bytes(tx_sec, @ref(st.tx_secret).@cast(ptr), expect_sec)
+        if !quic_hkdf_expand_label(md, rx_sec, expect_sec, "key", @ref(st.rx_key).@cast(ptr), klen) : return null
+        if !quic_hkdf_expand_label(md, rx_sec, expect_sec, "iv", @ref(st.rx_iv).@cast(ptr), 12) : return null
+        if !quic_hkdf_expand_label(md, tx_sec, expect_sec, "key", @ref(st.tx_key).@cast(ptr), klen) : return null
+        if !quic_hkdf_expand_label(md, tx_sec, expect_sec, "iv", @ref(st.tx_iv).@cast(ptr), 12) : return null
+        return st
+    }
+
+    fn has_pending() bool $inline {
+        return isset(this.rx_plain) || isset(this.rx_raw) || isset(this.rx_hs) || this.rx_eof || this.rx_error
+    }
+
+    fn stash_raw(src: ptr, len: uint) {
+        @unsafe
+        if len == 0 : return
+        let buf = this.rx_raw
+        if !isset(buf) {
+            let b = tls13_take_buf(len)
+            mem.copy_bytes(src, b.data, len)
+            b.skip(len)
+            this.rx_raw = b
+            this.rx_raw_pos = 0
+            return
+        }
+        buf.reserve(len)
+        mem.copy_bytes(src, buf.data.@offset(buf.length), len)
+        buf.skip(len)
+    }
+
+    fn release_raw() {
+        let buf = this.rx_raw
+        if isset(buf) {
+            this.rx_raw = null
+            this.rx_raw_pos = 0
+            tls13_give_buf(buf)
+        }
+    }
+
+    fn release_plain() {
+        let buf = this.rx_plain
+        if isset(buf) {
+            this.rx_plain = null
+            this.rx_plain_pos = 0
+            tls13_give_buf(buf)
+        }
+    }
+
+    fn release_all_buffers() {
+        this.release_raw()
+        this.release_plain()
+        let hs = this.rx_hs
+        if isset(hs) {
+            this.rx_hs = null
+            tls13_give_buf(hs)
+        }
+    }
+
+    // Decrypts complete TLS 1.3 AppData records from an io_uring recv buffer directly into `out`.
+    // Partial records, alerts, KeyUpdate messages, or errors are stashed for the normal read path.
+    fn feed_raw_into(raw_ptr: ptr, raw_len: uint, out: ByteBuffer) uint {
+        @unsafe
+        if raw_len == 0 : return 0
+        if this.rx_eof || this.rx_error || isset(this.rx_raw) || isset(this.rx_plain) || isset(this.rx_hs) {
+            this.stash_raw(raw_ptr, raw_len)
+            return 0
+        }
+        let pos: uint = 0
+        let written: uint = 0
+        while pos + TLS13_HDR_LEN <= raw_len {
+            let rtype = @ptrv(raw_ptr, u8, pos)
+            let v_maj = @ptrv(raw_ptr, u8, pos + 1)
+            let v_min = @ptrv(raw_ptr, u8, pos + 2)
+            let rlen = (@ptrv(raw_ptr, u8, pos + 3).to(uint) << 8) | @ptrv(raw_ptr, u8, pos + 4).to(uint)
+            if rtype != TLS_REC_APPDATA || v_maj != 0x03 || v_min != 0x03
+                || rlen < 1 + TLS13_TAG_LEN || rlen > TLS13_MAX_CIPHERTEXT
+                || pos + TLS13_HDR_LEN + rlen > raw_len {
+                break
+            }
+            let max_plain = rlen - TLS13_TAG_LEN
+            out.reserve(max_plain)
+            let plen, inner = this.decrypt_record(
+                raw_ptr.@offset(pos),
+                raw_ptr.@offset(pos + TLS13_HDR_LEN),
+                rlen,
+                out.data.@offset(out.length)
+            )
+            if plen < 0 : break
+            pos += TLS13_HDR_LEN + rlen
+            if inner == TLS_REC_APPDATA {
+                let ulen = plen.to(uint)
+                out.skip(ulen)
+                written += ulen
+            } else if inner == TLS_REC_ALERT {
+                if plen >= 2 && @ptrv(out.data, u8, out.length + 1) == 0 {
+                    this.rx_eof = true
+                } else {
+                    this.rx_error = true
+                }
+                break
+            } else if inner == TLS_REC_HANDSHAKE {
+                let ulen = plen.to(uint)
+                if ulen > 0 {
+                    let hb = tls13_take_buf(ulen)
+                    mem.copy_bytes(out.data.@offset(out.length), hb.data, ulen)
+                    hb.skip(ulen)
+                    this.rx_hs = hb
+                }
+                break
+            } else {
+                this.rx_error = true
+                break
+            }
+        }
+        if pos < raw_len && !this.rx_eof && !this.rx_error {
+            this.stash_raw(raw_ptr.@offset(pos), raw_len - pos)
+        }
+        return written
+    }
+
+    fn update_rx_keys() bool {
+        @unsafe
+        let md = quic_cipher_md(this.cipher)
+        let slen = this.secret_len.to(uint)
+        let klen = quic_cipher_key_len(this.cipher)
+        let next: [u8 x 48] = @undefined
+        if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "traffic upd", @ref(next).@cast(ptr), slen) : return false
+        mem.copy_bytes(@ref(next).@cast(ptr), @ref(this.rx_secret).@cast(ptr), slen)
+        if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "key", @ref(this.rx_key).@cast(ptr), klen) : return false
+        if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "iv", @ref(this.rx_iv).@cast(ptr), 12) : return false
+        this.rx_seq = 0
+        this.rx_key_gen = tls13_next_rx_gen++
+        return true
+    }
+
+    fn update_tx_keys() bool {
+        @unsafe
+        let md = quic_cipher_md(this.cipher)
+        let slen = this.secret_len.to(uint)
+        let klen = quic_cipher_key_len(this.cipher)
+        let next: [u8 x 48] = @undefined
+        if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "traffic upd", @ref(next).@cast(ptr), slen) : return false
+        mem.copy_bytes(@ref(next).@cast(ptr), @ref(this.tx_secret).@cast(ptr), slen)
+        if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "key", @ref(this.tx_key).@cast(ptr), klen) : return false
+        if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "iv", @ref(this.tx_iv).@cast(ptr), 12) : return false
+        this.tx_seq = 0
+        this.tx_key_gen = tls13_next_tx_gen++
+        return true
+    }
+
+    // Encrypts one TLS 1.3 record (plain.length <= TLS13_MAX_PLAINTEXT) and appends it to `out`
+    fn encrypt_record_into(plain: ptr, plain_len: uint, content_type: u8, out: ByteBuffer) bool {
+        @unsafe
+        if plain_len > TLS13_MAX_PLAINTEXT : return false
+        let ctx, cur_gen = tls13_get_enc_ctx(this.cipher, this.tx_key_gen)
+        if !isset(ctx) : return false
+
+        let ct_len = plain_len + 1 + TLS13_TAG_LEN
+        let total = TLS13_HDR_LEN + ct_len
+        let start = out.length
+        out.skip(total)
+        let dst = out.data.@offset(start)
+
+        @ptrv(dst, u8, 0) = TLS_REC_APPDATA
+        @ptrv(dst, u8, 1) = 0x03
+        @ptrv(dst, u8, 2) = 0x03
+        @ptrv(dst, u8, 3) = ((ct_len >> 8) & 0xff).to(u8)
+        @ptrv(dst, u8, 4) = (ct_len & 0xff).to(u8)
+
+        let nonce: [u8 x 12] = @undefined
+        tls13_make_nonce(@ref(this.tx_iv).@cast(ptr), this.tx_seq, @ref(nonce).@cast(ptr))
+
+        let key_ptr: ?ptr = cur_gen == this.tx_key_gen ? null : @ref(this.tx_key).@cast(ptr)
+        if crypto.EVP_EncryptInit_ex(ctx, null, null, key_ptr, @ref(nonce).@cast(ptr)) != 1 {
+            tls13_set_enc_gen(this.cipher, this.tx_key_gen, 0)
+            return false
+        }
+        tls13_set_enc_gen(this.cipher, this.tx_key_gen, this.tx_key_gen)
+
+        let out_len: i32 = 0
+        if crypto.EVP_EncryptUpdate(ctx, null, @ref(out_len), dst, TLS13_HDR_LEN.to(i32)) != 1 : return false
+
+        let ct_dst = dst.@offset(TLS13_HDR_LEN)
+        let n1: i32 = 0
+        if plain_len > 0 {
+            if crypto.EVP_EncryptUpdate(ctx, ct_dst, @ref(n1), plain, plain_len.to(i32)) != 1 : return false
+        }
+        let ct_byte = content_type
+        let n2: i32 = 0
+        if crypto.EVP_EncryptUpdate(ctx, ct_dst.@offset(n1.to(uint)), @ref(n2), @ref(ct_byte).@cast(ptr), 1) != 1 : return false
+        let n3: i32 = 0
+        if crypto.EVP_EncryptFinal_ex(ctx, ct_dst.@offset((n1 + n2).to(uint)), @ref(n3)) != 1 : return false
+        if (n1 + n2 + n3).to(uint) != plain_len + 1 : return false
+        if crypto.EVP_CIPHER_CTX_ctrl(ctx, crypto.EVP_CTRL_AEAD_GET_TAG, TLS13_TAG_LEN.to(i32), ct_dst.@offset(plain_len + 1)) != 1 : return false
+
+        this.tx_seq++
+        return true
+    }
+
+    fn encrypt_all_into(data: local &[u8], out: ByteBuffer) bool {
+        @unsafe
+        let off: uint = 0
+        let total = data.length
+        let n_recs = (total + TLS13_MAX_PLAINTEXT - 1) / TLS13_MAX_PLAINTEXT
+        if n_recs == 0 : n_recs = 1
+        out.reserve(total + n_recs * (TLS13_HDR_LEN + 1 + TLS13_TAG_LEN))
+        while off < total {
+            let chunk = total - off
+            if chunk > TLS13_MAX_PLAINTEXT : chunk = TLS13_MAX_PLAINTEXT
+            if !this.encrypt_record_into(data.data.@offset(off), chunk, TLS_REC_APPDATA, out) : return false
+            off += chunk
+        }
+        return true
+    }
+
+    // Decrypts one TLS 1.3 record payload into `out` (which must hold at least `ct_len - 16` bytes).
+    // Returns (plaintext_len, inner_content_type), or (-1, 0) on decryption/format failure.
+    fn decrypt_record(hdr: ptr, ct: ptr, ct_len: uint, out: ptr) (i32, u8) {
+        @unsafe
+        if ct_len < 1 + TLS13_TAG_LEN || ct_len > TLS13_MAX_CIPHERTEXT : return (-1, 0)
+        let ctx, cur_gen = tls13_get_dec_ctx(this.cipher, this.rx_key_gen)
+        if !isset(ctx) : return (-1, 0)
+
+        let nonce: [u8 x 12] = @undefined
+        tls13_make_nonce(@ref(this.rx_iv).@cast(ptr), this.rx_seq, @ref(nonce).@cast(ptr))
+
+        let key_ptr: ?ptr = cur_gen == this.rx_key_gen ? null : @ref(this.rx_key).@cast(ptr)
+        if crypto.EVP_DecryptInit_ex(ctx, null, null, key_ptr, @ref(nonce).@cast(ptr)) != 1 {
+            tls13_set_dec_gen(this.cipher, this.rx_key_gen, 0)
+            return (-1, 0)
+        }
+        tls13_set_dec_gen(this.cipher, this.rx_key_gen, this.rx_key_gen)
+
+        let aad_len: i32 = 0
+        if crypto.EVP_DecryptUpdate(ctx, null, @ref(aad_len), hdr, TLS13_HDR_LEN.to(i32)) != 1 : return (-1, 0)
+
+        let enc_len = ct_len - TLS13_TAG_LEN
+        let n1: i32 = 0
+        if crypto.EVP_DecryptUpdate(ctx, out, @ref(n1), ct, enc_len.to(i32)) != 1 : return (-1, 0)
+        if crypto.EVP_CIPHER_CTX_ctrl(ctx, crypto.EVP_CTRL_AEAD_SET_TAG, TLS13_TAG_LEN.to(i32), ct.@offset(enc_len)) != 1 : return (-1, 0)
+        let n2: i32 = 0
+        if crypto.EVP_DecryptFinal_ex(ctx, out.@offset(n1.to(uint)), @ref(n2)) != 1 {
+            tls13_set_dec_gen(this.cipher, this.rx_key_gen, 0)
+            return (-1, 0)
+        }
+
+        this.rx_seq++
+        let total = (n1 + n2).to(uint)
+        // Strip trailing zero padding to locate the inner content type byte
+        while total > 0 && @ptrv(out, u8, total - 1) == 0 : total--
+        if total == 0 : return (-1, 0)
+        let inner_type = @ptrv(out, u8, total - 1)
+        let plen = total - 1
+        if plen > TLS13_MAX_PLAINTEXT : return (-1, 0)
+        return (plen.to(i32), inner_type)
+    }
+
+    fn send_wire(fd: Fd, buf: ByteBuffer, timeout_ms: uint, owner: uint) !NetError {
+        let remaining = buf.view(0, buf.length)
+        while remaining.length > 0 {
+            let sent = write_owned(fd, remaining, timeout_ms, owner) ! {
+                throw .io(E)
+            }
+            if sent == 0 || sent > remaining.length : throw .io(.write)
+            remaining = remaining.view(sent, remaining.length - sent)
+        }
+    }
+
+    fn write(fd: Fd, data: local &[u8], timeout_ms: uint, owner: uint) uint !NetError {
+        if data.length == 0 : return 0
+        let need = data.length < TLS13_WRITE_BATCH_MAX ? data.length + 256 : TLS13_WRITE_BATCH_MAX + 256
+        let tx_buf = tls13_take_buf(need)
+        defer tls13_give_buf(tx_buf)
+
+        let off: uint = 0
+        while off < data.length {
+            let batch = data.length - off
+            if batch > TLS13_WRITE_BATCH_MAX : batch = TLS13_WRITE_BATCH_MAX
+            tx_buf.clear()
+            if !this.encrypt_all_into(data.view(off, batch), tx_buf) : throw .ssl
+            this.send_wire(fd, tx_buf, timeout_ms, owner) !>
+            off += batch
+        }
+        return data.length
+    }
+
+    fn send_close_notify(fd: Fd, timeout_ms: uint, owner: uint) {
+        @unsafe
+        if this.close_sent : return
+        this.close_sent = true
+        let alert: [u8 x 2] = { 1, 0 } // warning(1), close_notify(0)
+        let tx_buf = tls13_take_buf(64)
+        defer tls13_give_buf(tx_buf)
+        if !this.encrypt_record_into(@ref(alert).@cast(ptr), 2, TLS_REC_ALERT, tx_buf) : return
+        this.send_wire(fd, tx_buf, timeout_ms, owner) ! {}
+    }
+
+    fn handle_handshake_payload(msg: ptr, msg_len: uint, fd: Fd, timeout_ms: uint, owner: uint) bool {
+        @unsafe
+        let pos: uint = 0
+        while pos < msg_len {
+            if pos + 4 > msg_len : return false
+            let htype = @ptrv(msg, u8, pos)
+            let hlen = (@ptrv(msg, u8, pos + 1).to(uint) << 16)
+                | (@ptrv(msg, u8, pos + 2).to(uint) << 8)
+                | @ptrv(msg, u8, pos + 3).to(uint)
+            if pos + 4 + hlen > msg_len : return false
+            if htype == 24 {
+                // KeyUpdate (RFC 8446 §4.6.3)
+                if hlen != 1 : return false
+                let req = @ptrv(msg, u8, pos + 4)
+                if req > 1 : return false
+                if !this.update_rx_keys() : return false
+                if req == 1 {
+                    let reply: [u8 x 5] = { 24, 0, 0, 1, 0 }
+                    let tx_buf = tls13_take_buf(64)
+                    let ok = this.encrypt_record_into(@ref(reply).@cast(ptr), 5, TLS_REC_HANDSHAKE, tx_buf)
+                    if ok {
+                        this.send_wire(fd, tx_buf, timeout_ms, owner) ! { ok = false }
+                    }
+                    tls13_give_buf(tx_buf)
+                    if !ok || !this.update_tx_keys() : return false
+                }
+            } else if htype == 4 {
+                // NewSessionTicket (valid post-handshake message; ignored here)
+            } else {
+                return false
+            }
+            pos += 4 + hlen
+        }
+        return true
+    }
+
+    fn drain_plain(dst: local mut &[u8]) uint {
+        let pbuf = this.rx_plain
+        if !isset(pbuf) : return 0
+        let avail = pbuf.length - this.rx_plain_pos
+        if avail == 0 {
+            this.release_plain()
+            return 0
+        }
+        let take = avail < dst.length ? avail : dst.length
+        @unsafe
+        mem.copy_bytes(pbuf.data.@offset(this.rx_plain_pos), dst.data, take)
+        this.rx_plain_pos += take
+        if this.rx_plain_pos >= pbuf.length : this.release_plain()
+        return take
+    }
+
+    // Consumes complete TLS 1.3 records from `raw_ptr[0..raw_len]` into `dst`.
+    // Returns (written_to_dst, consumed_from_raw). Throws `.ssl` on protocol/auth errors.
+    fn process_raw(raw_ptr: ptr, raw_len: uint, dst: local mut &[u8], fd: Fd, timeout_ms: uint, owner: uint) (uint, uint) !NetError {
+        @unsafe
+        let pos: uint = 0
+        let written: uint = 0
+
+        while pos + TLS13_HDR_LEN <= raw_len {
+            let rtype = @ptrv(raw_ptr, u8, pos)
+            let v_maj = @ptrv(raw_ptr, u8, pos + 1)
+            let v_min = @ptrv(raw_ptr, u8, pos + 2)
+            let rlen = (@ptrv(raw_ptr, u8, pos + 3).to(uint) << 8) | @ptrv(raw_ptr, u8, pos + 4).to(uint)
+
+            // Middlebox compatibility ChangeCipherSpec (RFC 8446 §5)
+            if rtype == TLS_REC_CCS {
+                if rlen != 1 : throw .ssl
+                if pos + TLS13_HDR_LEN + 1 > raw_len : break
+                if @ptrv(raw_ptr, u8, pos + TLS13_HDR_LEN) != 1 : throw .ssl
+                pos += TLS13_HDR_LEN + 1
+                continue
+            }
+            if rtype == TLS_REC_ALERT {
+                if rlen < 2 || rlen > 256 : throw .ssl
+                if pos + TLS13_HDR_LEN + rlen > raw_len : break
+                let desc = @ptrv(raw_ptr, u8, pos + TLS13_HDR_LEN + 1)
+                pos += TLS13_HDR_LEN + rlen
+                if desc == 0 {
+                    this.rx_eof = true
+                    break
+                }
+                throw .ssl
+            }
+            if rtype != TLS_REC_APPDATA || v_maj != 0x03 || v_min != 0x03 || rlen < 1 + TLS13_TAG_LEN || rlen > TLS13_MAX_CIPHERTEXT {
+                throw .ssl
+            }
+            if pos + TLS13_HDR_LEN + rlen > raw_len : break
+
+            let max_plain = rlen - TLS13_TAG_LEN
+            let room = dst.length - written
+            if room >= max_plain {
+                // Fast path: decrypt directly into caller's destination buffer (zero copy!)
+                let plen, inner = this.decrypt_record(raw_ptr.@offset(pos), raw_ptr.@offset(pos + TLS13_HDR_LEN), rlen, dst.data.@offset(written))
+                if plen < 0 : throw .ssl
+                pos += TLS13_HDR_LEN + rlen
+                if inner == TLS_REC_APPDATA {
+                    written += plen.to(uint)
+                    if written == dst.length : break
+                } else if inner == TLS_REC_ALERT {
+                    if plen < 2 : throw .ssl
+                    let desc = @ptrv(dst.data, u8, written + 1)
+                    if desc == 0 {
+                        this.rx_eof = true
+                        break
+                    }
+                    throw .ssl
+                } else if inner == TLS_REC_HANDSHAKE {
+                    if !this.handle_handshake_payload(dst.data.@offset(written), plen.to(uint), fd, timeout_ms, owner) : throw .ssl
+                } else {
+                    throw .ssl
+                }
+            } else {
+                // Caller's buffer is smaller than this record: decrypt into a pooled buffer
+                if written > 0 : break
+                let pbuf = tls13_take_buf(max_plain)
+                let plen, inner = this.decrypt_record(raw_ptr.@offset(pos), raw_ptr.@offset(pos + TLS13_HDR_LEN), rlen, pbuf.data)
+                if plen < 0 {
+                    tls13_give_buf(pbuf)
+                    throw .ssl
+                }
+                pos += TLS13_HDR_LEN + rlen
+                if inner == TLS_REC_APPDATA {
+                    let ulen = plen.to(uint)
+                    if ulen == 0 {
+                        tls13_give_buf(pbuf)
+                        continue
+                    }
+                    let take = ulen < dst.length ? ulen : dst.length
+                    mem.copy_bytes(pbuf.data, dst.data, take)
+                    written += take
+                    if take < ulen {
+                        pbuf.skip(ulen)
+                        this.rx_plain = pbuf
+                        this.rx_plain_pos = take
+                    } else {
+                        tls13_give_buf(pbuf)
+                    }
+                    break
+                } else if inner == TLS_REC_ALERT {
+                    let desc = plen >= 2 ? @ptrv(pbuf.data, u8, 1) : 255
+                    tls13_give_buf(pbuf)
+                    if plen < 2 : throw .ssl
+                    if desc == 0 {
+                        this.rx_eof = true
+                        break
+                    }
+                    throw .ssl
+                } else if inner == TLS_REC_HANDSHAKE {
+                    let ok = this.handle_handshake_payload(pbuf.data, plen.to(uint), fd, timeout_ms, owner)
+                    tls13_give_buf(pbuf)
+                    if !ok : throw .ssl
+                } else {
+                    tls13_give_buf(pbuf)
+                    throw .ssl
+                }
+            }
+        }
+        return (written, pos)
+    }
+
+    // Attempts to process any bytes currently in `this.rx_raw`. Returns plaintext bytes written.
+    fn drain_raw(dst: local mut &[u8], fd: Fd, timeout_ms: uint, owner: uint) uint !NetError {
+        let rbuf = this.rx_raw
+        if !isset(rbuf) : return 0
+        let avail = rbuf.length - this.rx_raw_pos
+        if avail == 0 {
+            this.release_raw()
+            return 0
+        }
+        @unsafe
+        let written, consumed = this.process_raw(rbuf.data.@offset(this.rx_raw_pos), avail, dst, fd, timeout_ms, owner) ! {
+            this.release_raw()
+            throw E
+        }
+        this.rx_raw_pos += consumed
+        if this.rx_raw_pos >= rbuf.length : this.release_raw()
+        else if this.rx_raw_pos > 4096 {
+            rbuf.clear_until(this.rx_raw_pos)
+            this.rx_raw_pos = 0
+        }
+        return written
+    }
+
+    fn recv_impl(fd: Fd, dst: local mut &[u8], timeout_ms: uint, owner: uint, stream: bool, nonblocking_only: bool) ?uint !NetError {
+        if dst.length == 0 : return 0
+
+        let from_plain = this.drain_plain(dst)
+        if from_plain > 0 : return from_plain
+        if this.rx_error : throw .ssl
+        let pending_hs = this.rx_hs
+        if isset(pending_hs) {
+            this.rx_hs = null
+            @unsafe
+            let ok = this.handle_handshake_payload(pending_hs.data, pending_hs.length, fd, timeout_ms, owner)
+            tls13_give_buf(pending_hs)
+            if !ok : throw .ssl
+        }
+        if this.rx_eof : return 0
+
+        if isset(this.rx_raw) {
+            let from_raw = this.drain_raw(dst, fd, timeout_ms, owner) !>
+            if from_raw > 0 : return from_raw
+            if this.rx_eof : return 0
+        }
+
+        // Fast path when no partial record is buffered: read into a pooled scratch buffer
+        while true {
+            if !isset(this.rx_raw) {
+                let scratch = tls13_take_buf(TLS13_RECORD_BUF_SIZE)
+                let ask = scratch.size
+                if ask > TLS13_RECORD_BUF_SIZE : ask = TLS13_RECORD_BUF_SIZE
+                let got: uint = 0
+                if nonblocking_only {
+                    #if OS == "linux"
+                    @unsafe
+                    let r = ext.recv(fd, scratch.data, ask, ext.MSG_DONTWAIT)
+                    if r > 0 {
+                        got = r.to(uint)
+                        if io.use_epoll_backend() && stream && got < ask && owner != 0 : io.owned_input_drained(fd, owner)
+                    } else if r == 0 {
+                        tls13_give_buf(scratch)
+                        this.rx_eof = true
+                        return 0
+                    } else {
+                        let err = ext.get_errno()
+                        tls13_give_buf(scratch)
+                        if err == ext.EAGAIN || err == ext.EINTR : return null
+                        throw .io(.read)
+                    }
+                    #else
+                    tls13_give_buf(scratch)
+                    return null
+                    #end
+                } else {
+                    got = recv_owned(fd, scratch.view_spare(ask), timeout_ms, owner, stream) ! {
+                        tls13_give_buf(scratch)
+                        throw .io(E)
+                    }
+                    if got == 0 {
+                        tls13_give_buf(scratch)
+                        this.rx_eof = true
+                        return 0
+                    }
+                }
+
+                @unsafe
+                let written, consumed = this.process_raw(scratch.data, got, dst, fd, timeout_ms, owner) ! {
+                    tls13_give_buf(scratch)
+                    throw E
+                }
+                if consumed < got {
+                    @unsafe
+                    this.stash_raw(scratch.data.@offset(consumed), got - consumed)
+                }
+                tls13_give_buf(scratch)
+                if written > 0 : return written
+                if this.rx_eof : return 0
+                if nonblocking_only : return null
+                continue
+            }
+
+            // Append into existing partial `rx_raw` buffer
+            let rbuf = this.rx_raw ?! continue
+            if this.rx_raw_pos > 0 {
+                rbuf.clear_until(this.rx_raw_pos)
+                this.rx_raw_pos = 0
+            }
+            let ask: uint = TLS13_RECORD_BUF_SIZE
+            rbuf.reserve(ask)
+            let got: uint = 0
+            if nonblocking_only {
+                #if OS == "linux"
+                @unsafe
+                let r = ext.recv(fd, rbuf.data.@offset(rbuf.length), ask, ext.MSG_DONTWAIT)
+                if r > 0 {
+                    got = r.to(uint)
+                    if io.use_epoll_backend() && stream && got < ask && owner != 0 : io.owned_input_drained(fd, owner)
+                } else if r == 0 {
+                    this.release_raw()
+                    this.rx_eof = true
+                    return 0
+                } else {
+                    let err = ext.get_errno()
+                    if err == ext.EAGAIN || err == ext.EINTR : return null
+                    this.release_raw()
+                    throw .io(.read)
+                }
+                #else
+                return null
+                #end
+            } else {
+                got = recv_owned(fd, rbuf.view_spare(ask), timeout_ms, owner, stream) ! {
+                    this.release_raw()
+                    throw .io(E)
+                }
+                if got == 0 {
+                    this.release_raw()
+                    this.rx_eof = true
+                    return 0
+                }
+            }
+            rbuf.skip(got)
+            let written = this.drain_raw(dst, fd, timeout_ms, owner) !>
+            if written > 0 : return written
+            if this.rx_eof : return 0
+            if nonblocking_only : return null
+        }
+    }
+
+    // Linked write-then-read on io_uring: encrypts `data` into a pooled TX buffer, submits
+    // SEND + RECV together in one kernel call, and decrypts the next TLS record into `dst`.
+    fn write_then_read(fd: Fd, data: local &[u8], dst: local mut &[u8], write_timeout_ms: uint, read_timeout_ms: uint, owner: uint, stream: bool, direct: bool, direct_ring: uint) uint !NetError {
+        let tx_buf = tls13_take_buf(data.length + 256)
+        if !this.encrypt_all_into(data, tx_buf) {
+            tls13_give_buf(tx_buf)
+            throw .ssl
+        }
+
+        #if URING
+        if !io.use_epoll_backend() && read_timeout_ms == 0 && !this.has_pending() && !this.rx_eof && io.uring_links_full_sends() {
+            let rx_ask = dst.length + 64
+            if rx_ask < 2048 : rx_ask = 2048
+            if rx_ask > TLS13_RECORD_BUF_SIZE : rx_ask = TLS13_RECORD_BUF_SIZE
+            let rx_buf = tls13_take_buf(rx_ask)
+            let ask = rx_buf.size > TLS13_RECORD_BUF_SIZE ? TLS13_RECORD_BUF_SIZE : rx_buf.size
+            let got = send_then_recv(fd, tx_buf.view(0, tx_buf.length), rx_buf.view_spare(ask), direct, direct_ring) ! {
+                tls13_give_buf(tx_buf)
+                tls13_give_buf(rx_buf)
+                throw .io(E)
+            }
+            tls13_give_buf(tx_buf)
+            if got == 0 {
+                tls13_give_buf(rx_buf)
+                this.rx_eof = true
+                return 0
+            }
+            @unsafe
+            let written, consumed = this.process_raw(rx_buf.data, got, dst, fd, read_timeout_ms, owner) ! {
+                tls13_give_buf(rx_buf)
+                throw E
+            }
+            if consumed < got {
+                @unsafe
+                this.stash_raw(rx_buf.data.@offset(consumed), got - consumed)
+            }
+            tls13_give_buf(rx_buf)
+            if written > 0 : return written
+            if this.rx_eof : return 0
+            return (this.recv_impl(fd, dst, read_timeout_ms, owner, stream, false) !>) ?? 0
+        }
+        #end
+
+        this.send_wire(fd, tx_buf, write_timeout_ms, owner) ! {
+            tls13_give_buf(tx_buf)
+            throw E
+        }
+        tls13_give_buf(tx_buf)
+        return (this.recv_impl(fd, dst, read_timeout_ms, owner, stream, false) !>) ?? 0
+    }
+}

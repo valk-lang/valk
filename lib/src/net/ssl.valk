@@ -64,7 +64,7 @@ global ca_paths: ?Array[String]
         #else
         SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION | SSL_OP_CIPHER_SERVER_PREFERENCE)
         #end
-        SSL_CTX_ctrl(ctx, SSL_CTRL_SET_READ_AHEAD, 1, null)
+        SSL_CTX_set_keylog_callback(ctx, tls13_keylog_cb)
         ERR_clear_error()
         return SELF { ctx: ctx }
     }
@@ -141,6 +141,17 @@ global ca_paths: ?Array[String]
     - closed: bool (false)
     - write_blocked: bool (false)
     poll_owner: uint (0)
+    stream: bool (false)
+    tls13: ?Tls13 (null)
+    - ssl_freed: bool (false)
+    - cached_alpn: ?String (null)
+    - cached_peer_subject: ?String (null)
+    - cached_peer_sha256: ?String (null)
+    - mem_rbio: ?BIO (null)
+    - mem_wbio: ?BIO (null)
+    #if TEST
+    - cached_verify_peer: bool (false)
+    #end
 
     /// Returns the CA bundle files `new` tries, in order.
     ///
@@ -366,6 +377,7 @@ global ca_paths: ?Array[String]
 
     /// Returns the ALPN protocol agreed in the handshake, or `null` when none was.
     + fn selected_alpn() ?String {
+        if this.ssl_freed : return this.cached_alpn
         @unsafe
         let protocol: ptr = @undefined
         let length: u32 = 0
@@ -379,6 +391,7 @@ global ca_paths: ?Array[String]
     /// Hashes the peer's own certificate: the server's on a client, the client's on a server.
     /// Throws `ssl` when the peer sent no certificate.
     + fn peer_certificate_sha256() String !NetError {
+        if this.ssl_freed : return this.cached_peer_sha256 ?! throw .ssl
         @unsafe
         let certificate = this.peer_certificate() ?! throw .ssl
 
@@ -407,6 +420,7 @@ global ca_paths: ?Array[String]
     /// The peer's own certificate: the server's on a client, the client's on a server. Throws
     /// `ssl` when the peer sent no certificate.
     + fn peer_certificate_subject() String !NetError {
+        if this.ssl_freed : return this.cached_peer_subject ?! throw .ssl
         @unsafe
         let certificate = this.peer_certificate() ?! throw .ssl
         let bio = BIO_new(BIO_s_mem()) ?! throw .ssl
@@ -420,6 +434,7 @@ global ca_paths: ?Array[String]
 
     // The certificate the peer sent in the handshake
     fn peer_certificate() ?X509 {
+        if this.ssl_freed : return null
         @unsafe
         let session = SSL_get_session(this.ssl) ?! return null
         return SSL_SESSION_get0_peer(session)
@@ -428,6 +443,7 @@ global ca_paths: ?Array[String]
     #if TEST
     /// Test hook: returns true when peer verification is on for this session.
     + fn verification_enabled_for_test() bool {
+        if this.ssl_freed : return this.cached_verify_peer
         @unsafe
         return (SSL_get_verify_mode(this.ssl) & SSL_VERIFY_PEER) != 0
     }
@@ -472,6 +488,178 @@ global ca_paths: ?Array[String]
         return io.await_socket_fd(fd, read, write, timeout_ms)
     }
 
+    fn flush_bio_to_socket(wbio: BIO, fd: Fd, tx_buf: ByteBuffer, timeout_ms: uint, started: uint, owner: uint) uint !NetError {
+        @unsafe
+        let wpend = BIO_ctrl_pending(wbio)
+        if wpend == 0 : return 0
+        tx_buf.clear()
+        tx_buf.reserve(wpend)
+        let wn = BIO_read(wbio, tx_buf.data, wpend.to(i32))
+        if wn <= 0 : return 0
+        let uwn = wn.to(uint)
+        tx_buf.skip(uwn)
+        let rem = tx_buf.view(0, uwn)
+        while rem.length > 0 {
+            let wait: uint = 0
+            if timeout_ms > 0 {
+                let spent = time.mono_ms() - started
+                if spent >= timeout_ms : throw .io(.timeout)
+                wait = timeout_ms - spent
+            }
+            let sent = write_owned(fd, rem, wait, owner) ! {
+                if this.closed : throw .io(.closed)
+                throw .io(E)
+            }
+            if this.closed : throw .io(.closed)
+            if sent == 0 || sent > rem.length : throw .io(.write)
+            rem = rem.view(sent, rem.length - sent)
+        }
+        return uwn
+    }
+
+    fn flush_mem_wbio(timeout_ms: uint) !NetError {
+        @unsafe
+        let wbio = this.mem_wbio ?! return
+        let tx_buf = tls13_take_buf(4096)
+        defer tls13_give_buf(tx_buf)
+        this.flush_bio_to_socket(wbio, this.fd, tx_buf, timeout_ms, time.mono_ms(), this.owner()) !>
+    }
+
+    fn maybe_finish_mem_bio(timeout_ms: uint) !NetError {
+        @unsafe
+        let rbio = this.mem_rbio ?! return
+        if BIO_ctrl_pending(rbio) > 0 : return
+        this.flush_mem_wbio(timeout_ms) !>
+        if SSL_set_fd(this.ssl, this.fd.to(i32)) != 1 : throw .ssl
+        SSL_ctrl(this.ssl, SSL_CTRL_SET_READ_AHEAD, 1, null)
+        this.mem_rbio = null
+        this.mem_wbio = null
+    }
+
+    // Runs the server handshake via in-memory BIOs so that on TLS 1.3 we can extract traffic
+    // secrets, flush NewSessionTickets, and immediately free the ~20 KB OpenSSL SSL* object.
+    fn handshake_server_bio(fd: Fd, timeout_ms: uint) !NetError {
+        @unsafe
+        if fd == io.INVALID_FD : throw .ssl
+        let rbio = BIO_new(BIO_s_mem()) ?! throw .ssl
+        let wbio = BIO_new(BIO_s_mem()) ?! {
+            BIO_free(rbio)
+            throw .ssl
+        }
+        SSL_set_bio(this.ssl, rbio, wbio)
+        SSL_ctrl(this.ssl, SSL_CTRL_SET_READ_AHEAD, 0, null)
+
+        let cap = Tls13Capture {}
+        let started = time.mono_ms()
+        let owner = this.owner()
+        let stream = this.stream
+        let tx_buf = tls13_take_buf(4096)
+        let rx_buf = tls13_take_buf(4096)
+        defer {
+            tls13_give_buf(tx_buf)
+            tls13_give_buf(rx_buf)
+        }
+        let tx_seq: u64 = 0
+
+        while true {
+            ERR_clear_error()
+            tls13_active_capture = @ref(cap)
+            let res = SSL_accept(this.ssl)
+            tls13_active_capture = null
+
+            if res == 1 {
+                let sent_len = this.flush_bio_to_socket(wbio, fd, tx_buf, timeout_ms, started, owner) !>
+                if sent_len > 0 && cap.has_server {
+                    tx_seq += tls13_count_app_records(tx_buf.data, sent_len)
+                }
+                break
+            }
+
+            let err = SSL_get_error(this.ssl, res)
+            if err != ERROR.WANT_READ {
+                // Best-effort flush of any TLS fatal alert OpenSSL wrote before failing
+                this.flush_bio_to_socket(wbio, fd, tx_buf, timeout_ms, started, owner) ! {}
+                this.update_error()
+                throw .ssl
+            }
+
+            this.flush_bio_to_socket(wbio, fd, tx_buf, timeout_ms, started, owner) !>
+
+            let wait: uint = 0
+            if timeout_ms > 0 {
+                let spent = time.mono_ms() - started
+                if spent >= timeout_ms : throw .io(.timeout)
+                wait = timeout_ms - spent
+            }
+            rx_buf.clear()
+            let got = recv_owned(fd, rx_buf.view_spare(4096), wait, owner, stream) ! {
+                if this.closed : throw .io(.closed)
+                throw .io(E)
+            }
+            if this.closed : throw .io(.closed)
+            if got == 0 : throw .io(.closed)
+            let fed = BIO_write(rbio, rx_buf.data, got.to(i32))
+            if fed <= 0 : throw .ssl
+        }
+
+        if SSL_version(this.ssl) == TLS1_3_VERSION && cap.has_client && cap.has_server {
+            // Trigger any deferred NewSessionTicket records before freeing SSL*
+            let dummy: u8 = 0
+            SSL_write(this.ssl, @ref(dummy).@cast(ptr), 0)
+            let ticket_len = this.flush_bio_to_socket(wbio, fd, tx_buf, timeout_ms, started, owner) !>
+            if ticket_len > 0 {
+                tx_seq += tls13_count_app_records(tx_buf.data, ticket_len)
+            }
+
+            if SSL_has_pending(this.ssl) == 0 {
+                let cipher = SSL_get_current_cipher(this.ssl)
+                let cipher_id = SSL_CIPHER_get_id(cipher)
+                let t13 = Tls13.from_secrets(
+                    cipher_id,
+                    @ref(cap.client_secret).@cast(ptr),
+                    cap.client_len,
+                    @ref(cap.server_secret).@cast(ptr),
+                    cap.server_len,
+                    tx_seq
+                )
+                if isset(t13) {
+                    this.cached_alpn = this.selected_alpn()
+                    if isset(this.peer_certificate()) {
+                        this.cached_peer_subject = this.peer_certificate_subject() !? null
+                        this.cached_peer_sha256 = this.peer_certificate_sha256() !? null
+                    }
+                    #if TEST
+                    this.cached_verify_peer = (SSL_get_verify_mode(this.ssl) & SSL_VERIFY_PEER) != 0
+                    #end
+                    let rpend = BIO_ctrl_pending(rbio)
+                    if rpend > 0 {
+                        rx_buf.clear()
+                        rx_buf.reserve(rpend)
+                        let rn = BIO_read(rbio, rx_buf.data, rpend.to(i32))
+                        if rn > 0 : t13.stash_raw(rx_buf.data, rn.to(uint))
+                    }
+                    SSL_free(this.ssl)
+                    this.ssl_freed = true
+                    this.tls13 = t13
+                    this.server_context = null
+                    this.connected = true
+                    return
+                }
+            }
+        }
+
+        // TLS 1.2 or unsupported cipher: keep OpenSSL
+        let rpend = BIO_ctrl_pending(rbio)
+        if rpend == 0 {
+            if SSL_set_fd(this.ssl, fd.to(i32)) != 1 : throw .ssl
+            SSL_ctrl(this.ssl, SSL_CTRL_SET_READ_AHEAD, 1, null)
+        } else {
+            this.mem_rbio = rbio
+            this.mem_wbio = wbio
+        }
+        this.connected = true
+    }
+
     fn handshake(fd: Fd, timeout_ms: uint, server: bool, already_nonblocking: bool (false)) !NetError {
         @unsafe
         #if OS == "linux"
@@ -481,6 +669,10 @@ global ca_paths: ?Array[String]
         if !already_nonblocking {
             io.set_nonblocking(fd, true) ! throw .io(.os)
         }
+        if server {
+            this.handshake_server_bio(fd, timeout_ms) !>
+            return
+        }
         if fd == io.INVALID_FD || SSL_set_fd(this.ssl, fd.to(i32)) != 1 : throw .ssl
 
         // The whole handshake shares one deadline, so a peer that trickles bytes in
@@ -488,7 +680,7 @@ global ca_paths: ?Array[String]
         let started = time.mono_ms()
         while true {
             ERR_clear_error()
-            let res = server ? SSL_accept(this.ssl) : SSL_connect(this.ssl)
+            let res = SSL_connect(this.ssl)
             if res != 1 {
                 let err = SSL_get_error(this.ssl, res)
                 let wait: uint = 0
@@ -522,16 +714,23 @@ global ca_paths: ?Array[String]
     }
 
     fn has_pending() bool {
+        let t13 = this.tls13
+        if isset(t13) : return t13.has_pending()
         @unsafe
+        let rbio = this.mem_rbio
+        if isset(rbio) && BIO_ctrl_pending(rbio) > 0 : return true
         return SSL_has_pending(this.ssl) != 0
     }
 
     fn enable_release_buffers() {
+        if this.ssl_freed : return
         @unsafe
         SSL_ctrl(this.ssl, SSL_CTRL_MODE, SSL_MODE_RELEASE_BUFFERS, null)
     }
 
     fn free_buffers() bool {
+        let t13 = this.tls13
+        if isset(t13) : return !t13.has_pending()
         @unsafe
         return SSL_free_buffers(this.ssl) == 1
     }
@@ -550,6 +749,22 @@ global ca_paths: ?Array[String]
         if this.closed : return
         this.closed = true
         if !this.connected : return
+
+        let t13 = this.tls13
+        if isset(t13) {
+            t13.send_close_notify(this.fd, timeout_ms, this.owner())
+            t13.release_all_buffers()
+            this.connected = false
+            return
+        }
+
+        if isset(this.mem_wbio) {
+            ERR_clear_error()
+            SSL_shutdown(this.ssl)
+            this.flush_mem_wbio(timeout_ms) ! {}
+            this.connected = false
+            return
+        }
 
         while true {
             ERR_clear_error()
@@ -573,6 +788,23 @@ global ca_paths: ?Array[String]
     + fn write(data: local &[u8], timeout_ms: uint (5000)) uint !NetError {
         @unsafe
         if !this.connected : this.custom_error("SSL is not connected to a socket. Use 'connect' to establish a connection.")
+
+        let t13 = this.tls13
+        if isset(t13) {
+            return t13.write(this.fd, data, timeout_ms, this.owner()) !>
+        }
+
+        if isset(this.mem_wbio) {
+            ERR_clear_error()
+            let wb = SSL_write(this.ssl, data.data, data.length)
+            if wb <= 0 {
+                let err = SSL_get_error(this.ssl, wb)
+                this.record_io_error("write", err)
+                throw .io(.write)
+            }
+            this.flush_mem_wbio(timeout_ms) !>
+            return wb.to(uint)
+        }
 
         let wbytes: i32 = 0
         while true {
@@ -604,6 +836,27 @@ global ca_paths: ?Array[String]
     fn recv_now(buf: local mut &[u8]) ?uint !NetError {
         @unsafe
         if !this.connected : this.custom_error("SSL is not connected to a socket. Use 'connect' to establish a connection.")
+        let t13 = this.tls13
+        if isset(t13) {
+            return t13.recv_impl(this.fd, buf, 0, this.owner(), this.stream, true) !>
+        }
+        if isset(this.mem_rbio) {
+            ERR_clear_error()
+            let rcvd = SSL_read(this.ssl, buf.data, buf.length)
+            if rcvd > 0 {
+                this.maybe_finish_mem_bio(0) ! {}
+                return rcvd.to(uint)
+            }
+            let err = SSL_get_error(this.ssl, rcvd)
+            if err == ERROR.ZERO_RETURN : return 0
+            if err == ERROR.WANT_READ {
+                this.maybe_finish_mem_bio(0) !>
+                // Fall through to normal socket non-blocking SSL_read
+            } else {
+                this.record_io_error("read", err)
+                throw .ssl
+            }
+        }
         if this.write_blocked : return null
         ERR_clear_error()
         let rcvd = SSL_read(this.ssl, buf.data, buf.length)
@@ -624,6 +877,28 @@ global ca_paths: ?Array[String]
     + fn recv(buf: local mut &[u8], timeout_ms: uint (5000)) uint !NetError {
         @unsafe
         if !this.connected : this.custom_error("SSL is not connected to a socket. Use 'connect' to establish a connection.")
+
+        let t13 = this.tls13
+        if isset(t13) {
+            return (t13.recv_impl(this.fd, buf, timeout_ms, this.owner(), this.stream, false) !>) ?? 0
+        }
+
+        if isset(this.mem_rbio) {
+            ERR_clear_error()
+            let r = SSL_read(this.ssl, buf.data, buf.length)
+            if r > 0 {
+                this.maybe_finish_mem_bio(timeout_ms) !>
+                return r.to(uint)
+            }
+            let err = SSL_get_error(this.ssl, r)
+            if err == ERROR.ZERO_RETURN : return 0
+            if err == ERROR.WANT_READ {
+                this.maybe_finish_mem_bio(timeout_ms) !>
+            } else {
+                this.record_io_error("read", err)
+                throw .ssl
+            }
+        }
 
         let rcvd: i32 = 0
         // With nothing buffered in OpenSSL the socket is waited for first: a read that finds
@@ -713,7 +988,7 @@ global ca_paths: ?Array[String]
 
     fn gc_free() {
         @unsafe
-        SSL_free(this.ssl)
+        if !this.ssl_freed : SSL_free(this.ssl)
         if this.owns_context : SSL_CTX_free(this.ctx)
     }
 }
