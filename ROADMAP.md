@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.9
+
 + Release 0.10.8
 + Target (`wasm-wasm64`) & tooling (`--sandbox`): added the `wasm-wasm64` WebAssembly target with shadow-stack GC, Asyncify coroutines, bundled `wasm-opt` support, WebAssembly-enabled static LLVM toolchains, and expanded stdlib support (`math`, `regex`, `log`, `crypto` Argon2id); added `--sandbox` to block `#embed`, `#embed_dir`, and `link` in user code
 + Performance & hardening (`net`, `http`, `json`): added a lightweight post-handshake TLS 1.3 record layer that frees OpenSSL `SSL*` after `BIO_s_mem` handshakes (thread-local AES-GCM context cache, `io_uring` `write_then_read` and `recv_select` inline-decrypt parking, `OPENSSL_cleanse` key zeroization, RFC 8446 §5.5 AEAD record limits with automatic `KeyUpdate`, and rejection of unexpected mid-stream plaintext CCS); rewrote `json` encoding around an unmanaged `JsonBuf` cursor with single-reserve compact object encoding, compile-time acyclic class detection, SWAR/SIMD string escaping, fast integer formatting, and `$inline` `String.bytes`
