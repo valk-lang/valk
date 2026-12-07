@@ -1,0 +1,144 @@
+use coro
+
+value RWLOCK_MAX_READERS (1 << 29)
+
+/// Data shared between threads with concurrent readers and exclusive writers.
+///
+/// Reached inside a `lock` block: `lock state as s { ... }` takes a shared read-only lock,
+/// while `lock mut state as s { ... }` takes an exclusive writable lock:
+///
+/// ```valk
+/// let state: RwLock[Snapshot] = .new(Snapshot {}) !>
+/// lock mut state as s {
+///     s.count++
+/// }
+/// lock state as s {
+///     let n = s.count
+/// }
+/// ```
+///
+/// `T` must be a class type. Waiting for the lock yields to other coroutines on the thread.
+/// The lock is not reentrant.
++ class RwLock[T] $global $atomic {
+    - w_mutex: Mutex
+    - readers: int (0)
+    - reader_wait: int (0)
+    - guard: uint (0)
+    - writer_park: ?ptr (null)
+    - r_first: ?ptr (null)
+    - r_last: ?ptr (null)
+    - r_tickets: uint (0)
+    - value: T
+
+    /// Creates a reader-writer lock holding `value`.
+    + static fn new(value: T) SELF !InitError {
+        return SELF { w_mutex: Mutex.new() !>, value: value }
+    }
+
+    fn acquire_read() @threadsafe {
+        if atomic(this.readers + 1) < 0 {
+            this.read_lock_slow()
+        }
+        held_locks++
+    }
+
+    fn read_lock_slow() @threadsafe {
+        let p = coro.park_new()
+        coro.spin_acquire(@ref(this.guard))
+        if this.r_tickets > 0 {
+            this.r_tickets--
+            coro.spin_release(@ref(this.guard))
+            coro.park_discard(p)
+            return
+        }
+        p.next = null
+        let last = this.r_last
+        if isset(last) {
+            last.@cast(*coro.Park).next = p.@cast(ptr)
+        } else {
+            this.r_first = p.@cast(ptr)
+        }
+        this.r_last = p.@cast(ptr)
+        coro.spin_release(@ref(this.guard))
+        coro.park_wait(p, 0)
+        coro.park_release(p)
+    }
+
+    fn release_read() @threadsafe {
+        if atomic(this.readers - 1) - 1 < 0 {
+            this.read_unlock_slow()
+        }
+        held_locks--
+    }
+
+    fn read_unlock_slow() @threadsafe {
+        if atomic(this.reader_wait - 1) != 1 : return
+        coro.spin_acquire(@ref(this.guard))
+        let wp = this.writer_park
+        this.writer_park = null
+        coro.spin_release(@ref(this.guard))
+        if isset(wp) : coro.wake_park(wp.@cast(*coro.Park))
+    }
+
+    fn acquire_write() @threadsafe {
+        this.w_mutex.lock()
+        let active = atomic(this.readers - RWLOCK_MAX_READERS)
+        if active != 0 {
+            let p = coro.park_new()
+            coro.spin_acquire(@ref(this.guard))
+            let rem = atomic(this.reader_wait + active) + active
+            if rem != 0 {
+                this.writer_park = p.@cast(ptr)
+                coro.spin_release(@ref(this.guard))
+                coro.park_wait(p, 0)
+                coro.park_release(p)
+            } else {
+                coro.spin_release(@ref(this.guard))
+                coro.park_discard(p)
+            }
+        }
+        held_locks++
+    }
+
+    fn release_write() @threadsafe {
+        coro.spin_acquire(@ref(this.guard))
+        let waiting_i = atomic(this.readers + RWLOCK_MAX_READERS) + RWLOCK_MAX_READERS
+        let waiting: uint = waiting_i > 0 ? waiting_i.to(uint) : 0
+        let to_wake: ?ptr = null
+        let to_wake_last: ?ptr = null
+        let taken: uint = 0
+        while taken < waiting && isset(this.r_first) {
+            let p = this.r_first.@cast(*coro.Park)
+            this.r_first = p.next
+            if !isset(this.r_first) : this.r_last = null
+            p.next = null
+            if isset(to_wake_last) {
+                to_wake_last.@cast(*coro.Park).next = p.@cast(ptr)
+            } else {
+                to_wake = p.@cast(ptr)
+            }
+            to_wake_last = p.@cast(ptr)
+            taken++
+        }
+        this.r_tickets += waiting - taken
+        coro.spin_release(@ref(this.guard))
+        while isset(to_wake) {
+            let p = to_wake.@cast(*coro.Park)
+            to_wake = p.next
+            if !coro.wake_park(p) : atomic(this.readers - 1)
+        }
+        this.w_mutex.unlock()
+        held_locks--
+    }
+
+    fn gc_free() {
+        let wp = this.writer_park
+        if isset(wp) : coro.park_release(wp.@cast(*coro.Park))
+        let p = this.r_first
+        while isset(p) {
+            let park = p.@cast(*coro.Park)
+            p = park.next
+            coro.park_release(park)
+        }
+    }
+}
