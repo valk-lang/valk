@@ -38,7 +38,7 @@ CONTEXTS = ["plain", "atomic", "locked"]
 
 SCALARS = {
     "int": "1", "uint": "0", "u8": "65", "u16": "1", "u32": "1", "u64": "1", "i64": "1",
-    "f64": "1.5", "float": "1.5", "bool": "true", "String": '"a"', "Item": "Item { v: 3 }",
+    "f32": "1.5", "f64": "1.5", "float": "1.5", "bool": "true", "String": '"a"', "Item": "Item { v: 3 }",
     "char": "'a'",
 }
 
