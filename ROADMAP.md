@@ -4,7 +4,10 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.9
++ Release 0.10.9
++ Concurrency (`core.RwLock[T]`): added `core.RwLock[T]` with `lock` (concurrent shared read-only locked views) and `lock mut` (exclusive writable locked views), enabling zero-atomic concurrent reads and locked-array loop bounds-check hoisting across threads
++ Standard library (`core`, `net`): added IEEE-754 float bitcasts (`f32.to_bits`/`from_bits`, `f64.to_bits`/`from_bits`), `ByteBuffer` (`write_f32_le`/`be`, `write_atomic_bytes`) and `ByteReader` (`read_f32_le`/`be`, `read_f64_le`/`be`) float helpers, and high-throughput UDP batching & Linux UDP GSO (`UdpSendBatch`, `UdpRecvBatch`, `UdpSender`, `UdpServer.send_batch`/`recv_batch`/`send_to_ipv4`/`set_dont_fragment`/`sender`)
++ Fix (`fmt`): fixed formatter `declaration_scope` leak when struct/class initializers contain keyword-named fields (e.g. `class: ...`, `type: ...`)
 
 + Release 0.10.8
 + Target (`wasm-wasm64`) & tooling (`--sandbox`): added the `wasm-wasm64` WebAssembly target with shadow-stack GC, Asyncify coroutines, bundled `wasm-opt` support, WebAssembly-enabled static LLVM toolchains, and expanded stdlib support (`math`, `regex`, `log`, `crypto` Argon2id); added `--sandbox` to block `#embed`, `#embed_dir`, and `link` in user code
