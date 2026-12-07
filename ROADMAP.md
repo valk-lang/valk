@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.10
+
 + Release 0.10.9
 + Concurrency (`core.RwLock[T]`): added `core.RwLock[T]` with `lock` (concurrent shared read-only locked views) and `lock mut` (exclusive writable locked views), enabling zero-atomic concurrent reads and locked-array loop bounds-check hoisting across threads
 + Standard library (`core`, `net`): added IEEE-754 float bitcasts (`f32.to_bits`/`from_bits`, `f64.to_bits`/`from_bits`), `ByteBuffer` (`write_f32_le`/`be`, `write_atomic_bytes`) and `ByteReader` (`read_f32_le`/`be`, `read_f64_le`/`be`) float helpers, and high-throughput UDP batching & Linux UDP GSO (`UdpSendBatch`, `UdpRecvBatch`, `UdpSender`, `UdpServer.send_batch`/`recv_batch`/`send_to_ipv4`/`set_dont_fragment`/`sender`)
