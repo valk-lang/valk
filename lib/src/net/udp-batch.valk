@@ -1,0 +1,371 @@
+#if OS == "wasm"
+#error "valk.net is not supported on wasm"
+#end
+use ext
+use io
+use mem
+use core
+
+#if OS == "linux"
+value UDP_SOL_UDP (17)
+value UDP_SEGMENT_OPT (103)
+
+struct UdpIovec {
+    iov_base: ?ptr (null)
+    iov_len: uint (0)
+}
+
+struct UdpMsghdr {
+    msg_name: ?ptr (null)
+    msg_namelen: u32 (0)
+    _pad0: u32 (0)
+    msg_iov: ?ptr (null)
+    msg_iovlen: uint (0)
+    msg_control: ?ptr (null)
+    msg_controllen: uint (0)
+    msg_flags: i32 (0)
+    _pad1: i32 (0)
+}
+
+struct UdpMmsghdr {
+    msg_hdr: UdpMsghdr ({})
+    msg_len: u32 (0)
+    _pad2: u32 (0)
+}
+
+struct UdpCmsgGso {
+    cmsg_len: uint (18)
+    cmsg_level: i32 (UDP_SOL_UDP)
+    cmsg_type: i32 (UDP_SEGMENT_OPT)
+    gso_size: u16 (0)
+    _pad0: u16 (0)
+    _pad1: u32 (0)
+}
+
+struct UdpSockaddrIn {
+    sin_family: u16 (2)
+    sin_port: u16 (0)
+    sin_addr: u32 (0)
+    sin_zero: u64 (0)
+}
+#end
+
+/// A reusable batch of buffers for receiving multiple UDP datagrams per call (`UdpServer.recv_batch`).
++ class UdpRecvBatch {
+    /// Maximum datagrams held per batch.
+    ~ capacity: uint
+    /// Maximum byte size per datagram slot.
+    ~ packet_size: uint
+    n: uint (0)
+
+    /// Number of datagrams received in the most recent `recv_batch` call.
+    + get count: uint {
+        return this.n
+    }
+
+    slab: ByteBuffer
+    lengths: Array[uint] (.{})
+    ipv4_ok: Array[bool] (.{})
+    ipv4_addrs: Array[u32] (.{})
+    ipv4_ports: Array[u16] (.{})
+    #if OS == "linux"
+    addrs: Array[UdpSockaddrIn] (.{})
+    iovs: Array[UdpIovec] (.{})
+    msgs: Array[UdpMmsghdr] (.{})
+    #else
+    sock_addrs: Array[SocketAddress] (.{})
+    #end
+
+    /// Creates a reusable receive batch with room for `capacity` datagrams of up to `packet_size` bytes each.
+    + static fn new(capacity: uint (64), packet_size: uint (2048)) UdpRecvBatch {
+        if capacity < 1 : capacity = 1
+        if packet_size < 64 : packet_size = 64
+        let slab = ByteBuffer.new(capacity * packet_size)
+        slab.resize(capacity * packet_size)
+        let batch = UdpRecvBatch {
+            capacity: capacity
+            packet_size: packet_size
+            slab: slab
+        }
+        let i: uint = 0
+        while i < capacity {
+            batch.lengths.append(0)
+            batch.ipv4_ok.append(false)
+            batch.ipv4_addrs.append(0)
+            batch.ipv4_ports.append(0)
+            #if OS == "linux"
+            batch.addrs.append(UdpSockaddrIn {})
+            batch.iovs.append(UdpIovec {})
+            batch.msgs.append(UdpMmsghdr {})
+            #else
+            batch.sock_addrs.append(SocketAddress {})
+            #end
+            i++
+        }
+        #if OS == "linux"
+        batch.bind_linux_ptrs()
+        #end
+        return batch
+    }
+
+    #if OS == "linux"
+    fn bind_linux_ptrs() {
+        let slab_ptr = this.slab.data
+        let addrs_p = this.addrs.items()
+        let iovs_p = this.iovs.items()
+        let msgs_p = this.msgs.items()
+        let i: uint = 0
+        while i < this.capacity {
+            let iov = @ref(@ptrv(iovs_p, UdpIovec, i))
+            @ptrv(iov, UdpIovec).iov_base = slab_ptr.@offset(i * this.packet_size)
+            @ptrv(iov, UdpIovec).iov_len = this.packet_size
+            let msg = @ref(@ptrv(msgs_p, UdpMmsghdr, i))
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_name = @ref(@ptrv(addrs_p, UdpSockaddrIn, i))
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_namelen = 16
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_iov = iov
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_iovlen = 1
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_control = null
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_controllen = 0
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_flags = 0
+            @ptrv(msg, UdpMmsghdr).msg_len = 0
+            i++
+        }
+    }
+    #end
+
+    /// Returns a zero-copy byte view of datagram `index` (empty when out of range).
+    + fn packet(index: uint) &[u8] $inline {
+        if index >= this.n : return this.slab.view(0, 0)
+        let len = this.lengths.get(index) !? 0
+        return this.slab.view(index * this.packet_size, len)
+    }
+
+    /// Returns `(is_ipv4, ipv4_be, port_be)` for datagram `index` in raw network byte order.
+    + fn ipv4_peer(index: uint) (bool, u32, u16) $inline {
+        if index >= this.n : return (false, 0, 0)
+        let ok = this.ipv4_ok.get(index) !? false
+        if !ok : return (false, 0, 0)
+        let a = this.ipv4_addrs.get(index) !? 0
+        let p = this.ipv4_ports.get(index) !? 0
+        return (true, a, p)
+    }
+}
+
+/// A reusable batch of outgoing UDP payloads (with optional Linux UDP GSO segmentation).
++ class UdpSendBatch {
+    /// Maximum queued payloads before flushing.
+    ~ capacity: uint
+    n: uint (0)
+
+    /// Number of queued payloads currently in the batch.
+    + get count: uint {
+        return this.n
+    }
+
+    bufs: Array[ByteBuffer] (.{})
+    ipv4_addrs: Array[u32] (.{})
+    ipv4_ports: Array[u16] (.{})
+    gso_sizes: Array[u16] (.{})
+    #if OS == "linux"
+    addrs: Array[UdpSockaddrIn] (.{})
+    iovs: Array[UdpIovec] (.{})
+    cmsgs: Array[UdpCmsgGso] (.{})
+    msgs: Array[UdpMmsghdr] (.{})
+    #end
+
+    /// Creates a reusable send batch holding up to `capacity` messages, each with an initial `buffer_capacity`.
+    + static fn new(capacity: uint (32), buffer_capacity: uint (5600)) UdpSendBatch {
+        if capacity < 1 : capacity = 1
+        let batch = UdpSendBatch { capacity: capacity }
+        let i: uint = 0
+        while i < capacity {
+            batch.bufs.append(ByteBuffer.new(buffer_capacity))
+            batch.ipv4_addrs.append(0)
+            batch.ipv4_ports.append(0)
+            batch.gso_sizes.append(0)
+            #if OS == "linux"
+            batch.addrs.append(UdpSockaddrIn {})
+            batch.iovs.append(UdpIovec {})
+            batch.cmsgs.append(UdpCmsgGso {})
+            batch.msgs.append(UdpMmsghdr {})
+            #end
+            i++
+        }
+        return batch
+    }
+
+    /// Returns true when the batch has reached its capacity and should be sent before adding more.
+    + fn is_full() bool $inline {
+        return this.n >= this.capacity
+    }
+
+    /// Clears and returns the next reusable `ByteBuffer` to fill before calling `commit_ipv4`.
+    + fn next_buffer() ByteBuffer $inline {
+        let idx = this.n
+        if idx >= this.capacity : panic("UdpSendBatch is full: send or clear before requesting another buffer")
+        let b = this.bufs.get(idx) ! panic("UdpSendBatch index out of range")
+        b.clear()
+        return b
+    }
+
+    /// Queues the buffer returned by `next_buffer` to IPv4 peer `(ipv4_be, port_be)`.
+    ///
+    /// When `gso_size` is non-zero (and the payload exceeds `gso_size`), Linux sends the payload
+    /// in a single `UDP_SEGMENT` GSO message; other platforms split it into `gso_size` datagrams.
+    + fn commit_ipv4(ipv4_be: u32, port_be: u16, gso_size: u16 (0)) {
+        let idx = this.n
+        if idx >= this.capacity : return
+        this.ipv4_addrs.set(idx, ipv4_be) _
+        this.ipv4_ports.set(idx, port_be) _
+        this.gso_sizes.set(idx, gso_size) _
+        this.n = idx + 1
+    }
+
+    /// Resets the queued count to 0, keeping allocated buffers for reuse.
+    + fn clear() {
+        this.n = 0
+    }
+}
+
+/// Thread-safe handle to send UDP datagrams or batches on a bound `UdpServer` socket.
+///
+/// The parent `UdpServer` owns the socket lifetime; do not use a `UdpSender` after closing it.
++ class UdpSender $atomic {
+    fd: Fd
+
+    /// Sends one datagram to raw IPv4 peer `(ipv4_be, port_be)` in network byte order.
+    + fn send_to_ipv4(data: local &[u8], ipv4_be: u32, port_be: u16) uint !io.IoError @threadsafe {
+        return send_fd_ipv4(this.fd, data, ipv4_be, port_be) !>
+    }
+
+    /// Sends all queued messages in `batch` and clears `batch`. Returns messages accepted by the OS.
+    + fn send_batch(batch: UdpSendBatch) uint @threadsafe {
+        return send_fd_batch(this.fd, batch)
+    }
+}
+
+fn send_fd_ipv4(fd: Fd, data: local &[u8], ipv4_be: u32, port_be: u16) uint !io.IoError {
+    @unsafe
+    #if OS == "win"
+    let sa_bytes = [u8 x 16]{ 0... }
+    let sa = @ref(sa_bytes[0])
+    @ptrv(sa, u16, 0) = ext.AF_INET.to(u16)
+    @ptrv(sa, u16, 1) = port_be
+    @ptrv(sa, u32, 1) = ipv4_be
+    let wsa_buf = [u8 x 16]{ 0... }
+    @ptrv(@ref(wsa_buf[0]), u32, 0) = data.length.to(u32)
+    @ptrv(@ref(wsa_buf[8]), ptr, 0) = data.data
+    let sent: u32 = 0
+    let res = ext.WSASendTo(fd, @ref(wsa_buf[0]), 1, @ref(sent), 0, sa, 16, null, null)
+    if res != 0 : throw .write
+    return sent.to(uint)
+    #else
+    let sa_bytes = [u8 x 16]{ 0... }
+    let sa = @ref(sa_bytes[0])
+    #if OS == "macos"
+    @ptrv(sa, u8, 0) = 16
+    @ptrv(sa, u8, 1) = ext.AF_INET.to(u8)
+    #else
+    @ptrv(sa, u16, 0) = ext.AF_INET.to(u16)
+    #end
+    @ptrv(sa, u16, 1) = port_be
+    @ptrv(sa, u32, 1) = ipv4_be
+    while true {
+        let sent = ext.sendto(fd, data.data, data.length, 0, sa.@cast(*ext.libc_sockaddr), 16)
+        if sent >= 0 : return sent.to(uint)
+        let err = ext.get_errno()
+        if err == ext.EINTR : continue
+        throw .write
+    }
+    throw .write
+    #end
+}
+
+fn send_fd_batch(fd: Fd, batch: UdpSendBatch) uint {
+    let total = batch.n
+    if total == 0 : return 0
+    #if OS == "linux"
+    @unsafe
+    let addrs_p = batch.addrs.items()
+    let iovs_p = batch.iovs.items()
+    let cmsgs_p = batch.cmsgs.items()
+    let msgs_p = batch.msgs.items()
+
+    let i: uint = 0
+    while i < total {
+        let b = batch.bufs.get(i) ! break
+        let ip_be = batch.ipv4_addrs.get(i) !? 0
+        let port_be = batch.ipv4_ports.get(i) !? 0
+        let gso = batch.gso_sizes.get(i) !? 0
+
+        let addr = @ref(@ptrv(addrs_p, UdpSockaddrIn, i))
+        @ptrv(addr, UdpSockaddrIn).sin_family = ext.AF_INET.to(u16)
+        @ptrv(addr, UdpSockaddrIn).sin_port = port_be
+        @ptrv(addr, UdpSockaddrIn).sin_addr = ip_be
+        @ptrv(addr, UdpSockaddrIn).sin_zero = 0
+
+        let iov = @ref(@ptrv(iovs_p, UdpIovec, i))
+        @ptrv(iov, UdpIovec).iov_base = b.data
+        @ptrv(iov, UdpIovec).iov_len = b.length
+
+        let msg = @ref(@ptrv(msgs_p, UdpMmsghdr, i))
+        @ptrv(msg, UdpMmsghdr).msg_hdr.msg_name = addr
+        @ptrv(msg, UdpMmsghdr).msg_hdr.msg_namelen = 16
+        @ptrv(msg, UdpMmsghdr).msg_hdr.msg_iov = iov
+        @ptrv(msg, UdpMmsghdr).msg_hdr.msg_iovlen = 1
+        @ptrv(msg, UdpMmsghdr).msg_hdr.msg_flags = 0
+        @ptrv(msg, UdpMmsghdr).msg_len = 0
+
+        if gso > 0 && b.length > gso.to(uint) {
+            let cmsg = @ref(@ptrv(cmsgs_p, UdpCmsgGso, i))
+            @ptrv(cmsg, UdpCmsgGso).cmsg_len = 18
+            @ptrv(cmsg, UdpCmsgGso).cmsg_level = UDP_SOL_UDP
+            @ptrv(cmsg, UdpCmsgGso).cmsg_type = UDP_SEGMENT_OPT
+            @ptrv(cmsg, UdpCmsgGso).gso_size = gso
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_control = cmsg
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_controllen = 24
+        } else {
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_control = null
+            @ptrv(msg, UdpMmsghdr).msg_hdr.msg_controllen = 0
+        }
+        i++
+    }
+
+    let done: uint = 0
+    while done < total {
+        let r = ext.sendmmsg(fd, @ref(@ptrv(msgs_p, UdpMmsghdr, done)), (total - done).to(u32), 0)
+        if r <= 0 {
+            if ext.get_errno() == ext.EINTR : continue
+            break
+        }
+        done += r.to(uint)
+    }
+    batch.n = 0
+    return done
+    #else
+    let sent_msgs: uint = 0
+    let i: uint = 0
+    while i < total {
+        let b = batch.bufs.get(i) ! break
+        let ip_be = batch.ipv4_addrs.get(i) !? 0
+        let port_be = batch.ipv4_ports.get(i) !? 0
+        let gso = batch.gso_sizes.get(i) !? 0
+        if gso > 0 && b.length > gso.to(uint) {
+            let off: uint = 0
+            let step = gso.to(uint)
+            while off < b.length {
+                let n = b.length - off
+                if n > step : n = step
+                send_fd_ipv4(fd, b.view(off, n), ip_be, port_be) _
+                off += n
+            }
+        } else {
+            send_fd_ipv4(fd, b, ip_be, port_be) _
+        }
+        sent_msgs += 1
+        i++
+    }
+    batch.n = 0
+    return sent_msgs
+    #end
+}

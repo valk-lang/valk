@@ -272,6 +272,98 @@ use sync
         set_send_buffer_fd(this.fd, bytes) !>
     }
 
+    /// Sets the IPv4 Don't-Fragment option (`IP_PMTUDISC_DO` on Linux; no-op on IPv6 and other OSes).
+    ///
+    /// Throws `closed` after `close` and `os` when the system refuses.
+    + fn set_dont_fragment(enabled: bool) !NetError {
+        if this.closed : throw .io(.closed)
+        set_dont_fragment_fd(this.fd, this.ipv6, enabled) !>
+    }
+
+    /// Returns a thread-safe `UdpSender` handle that can send batches from other threads while
+    /// this `UdpServer` stays open.
+    + fn sender() atomic UdpSender {
+        return UdpSender { fd: this.fd }
+    }
+
+    /// Sends one datagram to raw IPv4 peer `(ipv4_be, port_be)` in network byte order.
+    + fn send_to_ipv4(data: local &[u8], ipv4_be: u32, port_be: u16) uint !io.IoError {
+        if this.closed : throw .closed
+        return send_fd_ipv4(this.fd, data, ipv4_be, port_be) !>
+    }
+
+    /// Sends all queued payloads in `batch` (using `sendmmsg` and UDP GSO on Linux) and clears `batch`.
+    + fn send_batch(batch: UdpSendBatch) uint !io.IoError {
+        if this.closed : throw .closed
+        return send_fd_batch(this.fd, batch)
+    }
+
+    /// Receives up to `batch.capacity` datagrams into `batch`, waiting up to `read_timeout_ms`.
+    ///
+    /// Uses `recvmmsg` on Linux and falls back to `recv_from` on other platforms. Throws
+    /// `timeout`, `cancelled`, `closed`, or `read`.
+    + fn recv_batch(batch: UdpRecvBatch) uint !io.IoError {
+        if this.closed : throw .closed
+        if this.is_cancelled() : throw .cancelled
+        batch.n = 0
+        #if OS == "linux"
+        @unsafe
+        let msgs_p = batch.msgs.items()
+        let addrs_p = batch.addrs.items()
+        let deadline = time_deadline(this.read_timeout_ms)
+        while true {
+            let r = ext.recvmmsg(this.fd, msgs_p, batch.capacity.to(u32), ext.MSG_DONTWAIT, null)
+            let error = r < 0 ? ext.get_errno() : 0
+            if this.is_cancelled() : throw .cancelled
+            if r > 0 {
+                let cnt = r.to(uint)
+                let i: uint = 0
+                while i < cnt {
+                    let msg = @ref(@ptrv(msgs_p, UdpMmsghdr, i))
+                    let n = @ptrv(msg, UdpMmsghdr).msg_len.to(uint)
+                    @ptrv(msg, UdpMmsghdr).msg_hdr.msg_namelen = 16
+                    batch.lengths.set(i, n) _
+                    let sa = @ptrv(addrs_p, UdpSockaddrIn, i)
+                    if sa.sin_family.to(i32) == ext.AF_INET {
+                        batch.ipv4_ok.set(i, true) _
+                        batch.ipv4_addrs.set(i, sa.sin_addr) _
+                        batch.ipv4_ports.set(i, sa.sin_port) _
+                    } else {
+                        batch.ipv4_ok.set(i, false) _
+                    }
+                    i++
+                }
+                batch.n = cnt
+                return cnt
+            }
+            if error == ext.EINTR : continue
+            if r < 0 && error != ext.EAGAIN && error != ext.EWOULDBLOCK : throw .read
+            let ev = io.await_fd(this.fd, true, false, time_remaining(deadline) !>)
+            if ev.is_timeout() : throw .timeout
+            if this.is_cancelled() : throw .cancelled
+            if ev.is_closed() || this.closed : throw .closed
+        }
+        throw .read
+        #else
+        let n, from = this.recv_from(batch.slab.view(0, batch.packet_size)) !>
+        batch.lengths.set(0, n) _
+        batch.sock_addrs.set(0, from) _
+        if !from.ipv6 {
+            let ip_bytes = [u8 x 4]{ 0... }
+            from.ip_addr().bytes_in(&ip_bytes)
+            let ipv4_be: u32 = ip_bytes[0].to(u32) | (ip_bytes[1].to(u32) << 8) | (ip_bytes[2].to(u32) << 16) | (ip_bytes[3].to(u32) << 24)
+            let port_be: u16 = ((from.port & 0xFF) << 8) | ((from.port >> 8) & 0xFF)
+            batch.ipv4_ok.set(0, true) _
+            batch.ipv4_addrs.set(0, ipv4_be) _
+            batch.ipv4_ports.set(0, port_be) _
+        } else {
+            batch.ipv4_ok.set(0, false) _
+        }
+        batch.n = 1
+        return 1
+        #end
+    }
+
     /// Makes pending and later `recv_from` and `send_to` calls throw `cancelled` once
     /// `token` is cancelled.
     ///
