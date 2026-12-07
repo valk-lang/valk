@@ -2121,12 +2121,18 @@ Pauses the benchmark timer and allocation tracking until `start_timer` is called
     + fn view_spare(amount: uint) mut &[u8]
     // Appends the bytes of `data` and returns how many were written (`data.length`).
     + fn write(data: local &[u8]) uint
+    // Appends `length` bytes from `src` starting at `offset` (clamped to `src.length`).
+    + fn write_atomic_bytes(src: atomic Array[u8], offset: uint (0), length: uint (uint.$max)) uint
     // Appends the low `bytes` bytes of `value`, most significant first.
     + fn write_big_endian(value: uint, bytes: uint) void
     // Appends one byte.
     + fn write_byte(value: u8) void
     // Appends the bytes of the C string `str`, plus its zero terminator when `include_zero_byte`.
     + fn write_cstring(str: cstring, include_zero_byte: bool (true)) void
+    // Appends the IEEE 754 bits of `value` as 4 bytes, most significant first.
+    + fn write_f32_be(value: f32) void
+    // Appends the IEEE 754 bits of `value` as 4 bytes, least significant first.
+    + fn write_f32_le(value: f32) void
     // Appends `value` in fixed notation with `decimals` digits after the point.
     + fn write_f64_ascii(value: f64, decimals: uint, trim_zeros: bool (false)) void
     // Appends `value` in exponent form with `decimals` digits after the point, e.g. `1.234567e6`.
@@ -2369,6 +2375,10 @@ Appends the bytes of `data` and returns how many were written (`data.length`).
 
 Implements `io.Writer`; it never throws.
 
+#### write_atomic_bytes
+
+Appends `length` bytes from `src` starting at `offset` (clamped to `src.length`).
+
 #### write_big_endian
 
 Appends the low `bytes` bytes of `value`, most significant first.
@@ -2380,6 +2390,14 @@ Appends one byte.
 #### write_cstring
 
 Appends the bytes of the C string `str`, plus its zero terminator when `include_zero_byte`.
+
+#### write_f32_be
+
+Appends the IEEE 754 bits of `value` as 4 bytes, most significant first.
+
+#### write_f32_le
+
+Appends the IEEE 754 bits of `value` as 4 bytes, least significant first.
 
 #### write_f64_ascii
 
@@ -2479,6 +2497,14 @@ A `base` above 16 is treated as 16 and one below 2 as 10.
     + fn read_byte() u8
     // Reads the bytes up to the next zero byte into a `String` and advances past the zero.
     + fn read_cstring() String
+    // Reads a big-endian IEEE 754 `f32`; returns 0.0 without advancing when fewer than 4 bytes remain.
+    + fn read_f32_be() f32
+    // Reads a little-endian IEEE 754 `f32`; returns 0.0 without advancing when fewer than 4 bytes remain.
+    + fn read_f32_le() f32
+    // Reads a big-endian IEEE 754 `f64`; returns 0.0 without advancing when fewer than 8 bytes remain.
+    + fn read_f64_be() f64
+    // Reads a little-endian IEEE 754 `f64`; returns 0.0 without advancing when fewer than 8 bytes remain.
+    + fn read_f64_le() f64
     // Parses a decimal float and advances past it.
     + fn read_float() float
     // Parses a hexadecimal integer with an optional `-` or `+` sign and `0x`/`0X` prefix, advancing past it.
@@ -2602,6 +2628,22 @@ A 0 result is ambiguous when the data can contain zero bytes; check `remaining()
 Reads the bytes up to the next zero byte into a `String` and advances past the zero.
 
 Returns "" without advancing when no zero byte remains.
+
+#### read_f32_be
+
+Reads a big-endian IEEE 754 `f32`; returns 0.0 without advancing when fewer than 4 bytes remain.
+
+#### read_f32_le
+
+Reads a little-endian IEEE 754 `f32`; returns 0.0 without advancing when fewer than 4 bytes remain.
+
+#### read_f64_be
+
+Reads a big-endian IEEE 754 `f64`; returns 0.0 without advancing when fewer than 8 bytes remain.
+
+#### read_f64_le
+
+Reads a little-endian IEEE 754 `f64`; returns 0.0 without advancing when fewer than 8 bytes remain.
 
 #### read_float
 
@@ -3953,6 +3995,38 @@ Throws `write` when the child closed its end, for example because it exited, and
 `closed` after `close` or when the stream is not a pipe.
 
 ```js
+// Data shared between threads with concurrent readers and exclusive writers.
++ class RwLock[T] {
+    // Creates a reader-writer lock holding `value`.
+    + static fn new(value: T) RwLock[T] !InitError
+}
+```
+
+### RwLock
+
+Data shared between threads with concurrent readers and exclusive writers.
+
+Reached inside a `lock` block: `lock state as s { ... }` takes a shared read-only lock,
+while `lock mut state as s { ... }` takes an exclusive writable lock:
+
+```valk
+let state: RwLock[Snapshot] = .new(Snapshot {}) !>
+lock mut state as s {
+    s.count++
+}
+lock state as s {
+    let n = s.count
+}
+```
+
+`T` must be a class type. Waiting for the lock yields to other coroutines on the thread.
+The lock is not reentrant.
+
+#### new
+
+Creates a reader-writer lock holding `value`.
+
+```js
 // An immutable string of bytes, normally UTF-8: a view of `length` bytes that `owner` keeps alive, with no terminator.
 + slice String of u8 {
     // The address of the first element.
@@ -4786,6 +4860,8 @@ Returns a new `String` holding a copy of the bytes before the zero terminator.
     + fn clamp(minimum: f32, maximum: f32) f32
     // Returns true when `str` parses as a float equal to this value.
     + fn equals_string(str: String) bool
+    // Reinterprets the raw IEEE 754 `bits` as an `f32`.
+    + static fn from_bits(bits: u32) f32
     // Returns true when the value is neither infinite nor NaN.
     + fn is_finite() bool
     // Returns true when the value is positive or negative infinity.
@@ -4796,6 +4872,8 @@ Returns a new `String` holding a copy of the bytes before the zero terminator.
     + fn max(other: f32) f32
     // Returns the smaller of `this` and `other`; when one of them is NaN, returns the other.
     + fn min(other: f32) f32
+    // Returns the raw IEEE 754 bit representation of this float.
+    + fn to_bits() u32
     // Returns the value in exponent form with `decimals` digits after the dot, e.g. `1.234567e6` for `1234567.0` and `1.234e-5` for `0.00001234`.
     + fn to_scientific_string(decimals: uint (6), trim_zeros: bool (false)) String
     // Writes the value like `to_scientific_string` into `buf` and returns the byte count.
@@ -4839,6 +4917,10 @@ Returns true when `str` parses as a float equal to this value.
 Parses with `String.to_float`; text that does not parse compares unequal, and NaN never
 compares equal. Tagged `$eq`, so `1.5 == "1.5"` is true.
 
+#### from_bits
+
+Reinterprets the raw IEEE 754 `bits` as an `f32`.
+
 #### is_finite
 
 Returns true when the value is neither infinite nor NaN.
@@ -4858,6 +4940,10 @@ Returns the larger of `this` and `other`; when one of them is NaN, returns the o
 #### min
 
 Returns the smaller of `this` and `other`; when one of them is NaN, returns the other.
+
+#### to_bits
+
+Returns the raw IEEE 754 bit representation of this float.
 
 #### to_scientific_string
 
@@ -4943,6 +5029,8 @@ The text is built on the stack, so nothing is allocated. Throws when `out` fails
     + fn clamp(minimum: f64, maximum: f64) f64
     // Returns true when `str` parses as a float equal to this value.
     + fn equals_string(str: String) bool
+    // Reinterprets the raw IEEE 754 `bits` as an `f64`.
+    + static fn from_bits(bits: u64) f64
     // Returns true when the value is neither infinite nor NaN.
     + fn is_finite() bool
     // Returns true when the value is positive or negative infinity.
@@ -4953,6 +5041,8 @@ The text is built on the stack, so nothing is allocated. Throws when `out` fails
     + fn max(other: f64) f64
     // Returns the smaller of `this` and `other`; when one of them is NaN, returns the other.
     + fn min(other: f64) f64
+    // Returns the raw IEEE 754 bit representation of this float.
+    + fn to_bits() u64
     // Returns the value in exponent form with `decimals` digits after the dot, e.g. `1.234567e6` for `1234567.0` and `1.234e-5` for `0.00001234`.
     + fn to_scientific_string(decimals: uint (6), trim_zeros: bool (false)) String
     // Writes the value like `to_scientific_string` into `buf` and returns the byte count.
@@ -4996,6 +5086,10 @@ Returns true when `str` parses as a float equal to this value.
 Parses with `String.to_float`; text that does not parse compares unequal, and NaN never
 compares equal. Tagged `$eq`, so `1.5 == "1.5"` is true.
 
+#### from_bits
+
+Reinterprets the raw IEEE 754 `bits` as an `f64`.
+
 #### is_finite
 
 Returns true when the value is neither infinite nor NaN.
@@ -5015,6 +5109,10 @@ Returns the larger of `this` and `other`; when one of them is NaN, returns the o
 #### min
 
 Returns the smaller of `this` and `other`; when one of them is NaN, returns the other.
+
+#### to_bits
+
+Returns the raw IEEE 754 bit representation of this float.
 
 #### to_scientific_string
 
@@ -13380,9 +13478,6 @@ Returns the uploaded files of a `multipart/form-data` body, like `Request.files`
 
 Returns the form fields of the request body, read like `Request.form`.
 
-`form`, `files`, `json` and `parse_json` each copy the request to parse it; call
-`to_request()` once when a handler uses several of them.
-
 #### header
 
 Returns the value of the first header called `name` (case-insensitive).
@@ -15376,7 +15471,7 @@ Returns the empty value of a kind: `null`, `""`, `false`, `0`, `0.0`, `[]` or `{
 Returns `data` encoded as JSON text; `pretty` adds newlines and four-space indentation.
 
 Accepts a `Value` or any value `json.from` accepts, and never fails. Strings are escaped
-as needed (invalid UTF-8 bytes become `�`), and NaN and infinities are written as
+as needed (invalid UTF-8 bytes become ``), and NaN and infinities are written as
 `null`. A container found again inside itself is written as `"(recursion)"` and one
 nested 1000 levels deep as `"(too deep)"`. A container that appears several times
 without a cycle, such as one array held by two members, is written in full each time.
@@ -18259,6 +18354,133 @@ Throws `write` when the send fails (such as a datagram too large for the network
 `timeout` after `write_timeout_ms`, and `closed`.
 
 ```js
+// A reusable batch of buffers for receiving multiple UDP datagrams per call (`UdpServer.recv_batch`).
++ class UdpRecvBatch {
+    // Maximum datagrams held per batch.
+    ~ capacity: uint
+    // Maximum byte size per datagram slot.
+    ~ packet_size: uint
+
+    // Number of datagrams received in the most recent `recv_batch` call.
+    + get count: uint
+    // Returns `(is_ipv4, ipv4_be, port_be)` for datagram `index` in raw network byte order.
+    + fn ipv4_peer(index: uint) (bool, u32, u16)
+    // Creates a reusable receive batch with room for `capacity` datagrams of up to `packet_size` bytes each.
+    + static fn new(capacity: uint (64), packet_size: uint (2048)) UdpRecvBatch
+    // Returns a zero-copy byte view of datagram `index` (empty when out of range).
+    + fn packet(index: uint) &[u8]
+}
+```
+
+### UdpRecvBatch
+
+A reusable batch of buffers for receiving multiple UDP datagrams per call (`UdpServer.recv_batch`).
+
+#### capacity
+
+Maximum datagrams held per batch.
+
+#### packet_size
+
+Maximum byte size per datagram slot.
+
+#### count
+
+Number of datagrams received in the most recent `recv_batch` call.
+
+#### ipv4_peer
+
+Returns `(is_ipv4, ipv4_be, port_be)` for datagram `index` in raw network byte order.
+
+#### new
+
+Creates a reusable receive batch with room for `capacity` datagrams of up to `packet_size` bytes each.
+
+#### packet
+
+Returns a zero-copy byte view of datagram `index` (empty when out of range).
+
+```js
+// A reusable batch of outgoing UDP payloads (with optional Linux UDP GSO segmentation).
++ class UdpSendBatch {
+    // Maximum queued payloads before flushing.
+    ~ capacity: uint
+
+    // Resets the queued count to 0, keeping allocated buffers for reuse.
+    + fn clear() void
+    // Queues the buffer returned by `next_buffer` to IPv4 peer `(ipv4_be, port_be)`.
+    + fn commit_ipv4(ipv4_be: u32, port_be: u16, gso_size: u16 (0)) void
+    // Number of queued payloads currently in the batch.
+    + get count: uint
+    // Returns true when the batch has reached its capacity and should be sent before adding more.
+    + fn is_full() bool
+    // Creates a reusable send batch holding up to `capacity` messages, each with an initial `buffer_capacity`.
+    + static fn new(capacity: uint (32), buffer_capacity: uint (5600)) UdpSendBatch
+    // Clears and returns the next reusable `ByteBuffer` to fill before calling `commit_ipv4`.
+    + fn next_buffer() ByteBuffer
+}
+```
+
+### UdpSendBatch
+
+A reusable batch of outgoing UDP payloads (with optional Linux UDP GSO segmentation).
+
+#### capacity
+
+Maximum queued payloads before flushing.
+
+#### clear
+
+Resets the queued count to 0, keeping allocated buffers for reuse.
+
+#### commit_ipv4
+
+Queues the buffer returned by `next_buffer` to IPv4 peer `(ipv4_be, port_be)`.
+
+When `gso_size` is non-zero (and the payload exceeds `gso_size`), Linux sends the payload
+in a single `UDP_SEGMENT` GSO message; other platforms split it into `gso_size` datagrams.
+
+#### count
+
+Number of queued payloads currently in the batch.
+
+#### is_full
+
+Returns true when the batch has reached its capacity and should be sent before adding more.
+
+#### new
+
+Creates a reusable send batch holding up to `capacity` messages, each with an initial `buffer_capacity`.
+
+#### next_buffer
+
+Clears and returns the next reusable `ByteBuffer` to fill before calling `commit_ipv4`.
+
+```js
+// Thread-safe handle to send UDP datagrams or batches on a bound `UdpServer` socket.
++ class UdpSender {
+    // Sends all queued messages in `batch` and clears `batch`. Returns messages accepted by the OS.
+    + fn send_batch(batch: UdpSendBatch) uint
+    // Sends one datagram to raw IPv4 peer `(ipv4_be, port_be)` in network byte order.
+    + fn send_to_ipv4(data: local &[u8], ipv4_be: u32, port_be: u16) uint !io:IoError
+}
+```
+
+### UdpSender
+
+Thread-safe handle to send UDP datagrams or batches on a bound `UdpServer` socket.
+
+The parent `UdpServer` owns the socket lifetime; do not use a `UdpSender` after closing it.
+
+#### send_batch
+
+Sends all queued messages in `batch` and clears `batch`. Returns messages accepted by the OS.
+
+#### send_to_ipv4
+
+Sends one datagram to raw IPv4 peer `(ipv4_be, port_be)` in network byte order.
+
+```js
 // A UDP socket bound to your own address, made by `new` or `net.udp_server`.
 + class UdpServer is Closer {
     // The OS socket descriptor.
@@ -18282,14 +18504,24 @@ Throws `write` when the send fails (such as a datagram too large for the network
     + fn local_address() SocketAddress !NetError
     // Binds a socket to your own `host` and `port`; also `net.udp_server`.
     + static fn new(host: String, port: u16, reuse_address: bool (false), timeout_ms: uint (5000)) UdpServer !NetError
+    // Receives up to `batch.capacity` datagrams into `batch`, waiting up to `read_timeout_ms`.
+    + fn recv_batch(batch: UdpRecvBatch) uint !io:IoError
     // Receives one datagram into `buf` and returns its byte count and its sender.
     + fn recv_from(buf: local mut &[u8]) (uint, SocketAddress) !io:IoError
+    // Sends all queued payloads in `batch` (using `sendmmsg` and UDP GSO on Linux) and clears `batch`.
+    + fn send_batch(batch: UdpSendBatch) uint !io:IoError
     // Sends `data` as one datagram to `to` and returns the number of bytes sent.
     + fn send_to(data: local &[u8], to: SocketAddress) uint !io:IoError
+    // Sends one datagram to raw IPv4 peer `(ipv4_be, port_be)` in network byte order.
+    + fn send_to_ipv4(data: local &[u8], ipv4_be: u32, port_be: u16) uint !io:IoError
+    // Returns a thread-safe `UdpSender` handle that can send batches from other threads while this `UdpServer` stays open.
+    + fn sender() UdpSender
     // Allows sending to a broadcast address such as `255.255.255.255`.
     + fn set_broadcast(enabled: bool) void !NetError
     // Makes pending and later `recv_from` and `send_to` calls throw `cancelled` once `token` is cancelled.
     + fn set_cancel(token: CancelToken) void
+    // Sets the IPv4 Don't-Fragment option (`IP_PMTUDISC_DO` on Linux; no-op on IPv6 and other OSes).
+    + fn set_dont_fragment(enabled: bool) void !NetError
     // Sends multicast datagrams through the interface with the IPv4 address `interface_ip` (IPv4 sockets) instead of the default route.
     + fn set_multicast_interface_v4(interface_ip: String) void !NetError
     // Sends multicast datagrams through interface `interface_index` (IPv6 sockets); 0 is the default route.
@@ -18378,12 +18610,23 @@ made, `port_in_use` when the address is already in use, `access` when the system
 refuses it (such as a privileged port), and `os` when binding fails for another
 reason.
 
+#### recv_batch
+
+Receives up to `batch.capacity` datagrams into `batch`, waiting up to `read_timeout_ms`.
+
+Uses `recvmmsg` on Linux and falls back to `recv_from` on other platforms. Throws
+`timeout`, `cancelled`, `closed`, or `read`.
+
 #### recv_from
 
 Receives one datagram into `buf` and returns its byte count and its sender.
 
 A datagram larger than `buf` is cut to `buf.length` and the rest is lost. Throws
 `timeout` after `read_timeout_ms`, `closed`, and `read` when the receive fails.
+
+#### send_batch
+
+Sends all queued payloads in `batch` (using `sendmmsg` and UDP GSO on Linux) and clears `batch`.
 
 #### send_to
 
@@ -18392,6 +18635,15 @@ Sends `data` as one datagram to `to` and returns the number of bytes sent.
 The socket can only send to addresses of its own family (see `local_address`).
 Throws `write` when `to` is of the other family or the send fails, `timeout` after
 `write_timeout_ms`, and `closed`.
+
+#### send_to_ipv4
+
+Sends one datagram to raw IPv4 peer `(ipv4_be, port_be)` in network byte order.
+
+#### sender
+
+Returns a thread-safe `UdpSender` handle that can send batches from other threads while
+this `UdpServer` stays open.
 
 #### set_broadcast
 
@@ -18406,6 +18658,12 @@ Makes pending and later `recv_from` and `send_to` calls throw `cancelled` once
 
 The registration replaces any earlier token and lasts until `close`. When `token` is
 already cancelled the socket is interrupted right away.
+
+#### set_dont_fragment
+
+Sets the IPv4 Don't-Fragment option (`IP_PMTUDISC_DO` on Linux; no-op on IPv6 and other OSes).
+
+Throws `closed` after `close` and `os` when the system refuses.
 
 #### set_multicast_interface_v4
 
