@@ -228,8 +228,8 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     worker.return_body_room()
     worker.ended = true
     while true {
-        let waker = worker.h2_idle_servers.pop_last() ! break
-        waker.wake()
+        let idle = worker.h2_idle_servers.pop_last() ! break
+        coro.schedule(idle)
     }
     #if OS == "linux"
     worker.close_inbox()
@@ -328,16 +328,20 @@ class Worker {
     wake_window_count: uint (0)
     wake_window_start: uint (0)
     wake_rate: uint (0)
-    // Input/output buffer storage of parked and idle connections; a waiting connection holds none
+    // Input/output buffer storage and request state pooled while connections are parked
     spare_inputs: Array[ByteBuffer] (.{})
     spare_outputs: Array[ByteBuffer] (.{})
     empty_holders: Array[ByteBuffer] (.{})
+    spare_input_objs: Array[ByteBuffer] (.{})
+    spare_contexts: Array[Context] (.{})
+    spare_writers: Array[ResponseWriter] (.{})
     spare_connections: Array[Connection] (.{})
     connections: uint (0)
     // The worker's clock (`time.mono_ms`), updated by `tick`; reads use it for deadlines
     now: uint
     last_sweep: uint (0)
     last_parked_sweep: uint (0)
+    min_parked_deadline: uint (0)
     last_idle_check: uint (0)
     // At the last idle check: the bytes allocated and the collections
     idle_allocated: uint (0)
@@ -399,8 +403,8 @@ class Worker {
     free_slots: Array[uint] (.{})
     // Woken connections waiting for a serving coroutine
     ready: Deque[Connection] (.new())
-    // Wakers of the serving coroutines that wait for work, and how many serving coroutines exist
-    idle_servers: Array[sync.Waker] (.{})
+    // Serving coroutines waiting for work, and how many serving coroutines exist
+    idle_servers: Array[coro.Coro] (.{})
     servers: uint (0)
     overflow_servers: uint (0)
     serve_runners: uint (0)
@@ -417,7 +421,7 @@ class Worker {
     idle_serve_dispatches: uint (0)
     // HTTP/2 connections with ready streams and the pool of coroutines serving them
     h2_ready: Deque[H2Connection] (.new())
-    h2_idle_servers: Array[sync.Waker] (.{})
+    h2_idle_servers: Array[coro.Coro] (.{})
     h2_active_conn: ?H2Connection (null)
     h2_servers: uint (0)
     h2_overflow_servers: uint (0)
@@ -722,14 +726,9 @@ class Worker {
             pooled.client_subject = null
             pooled.client_certificate_sha256 = null
             pooled.reserved_body_size = 0
-            pooled.input.clear()
-            pooled.context.reset()
-            pooled.context.parsed_index = 0
-            pooled.res.reset()
-            pooled.res.allow_new_response()
-            pooled.res.close = false
-            pooled.res.keep_alive = false
-            pooled.res.head = false
+            pooled.input = null
+            pooled.context = null
+            pooled.res = null
             pooled.head_started = 0
             pooled.deadline_ms = 0
             pooled.answer_pending = false
@@ -759,7 +758,6 @@ class Worker {
             #end
             http_con = pooled
         } else {
-            let input = ByteBuffer.new(0)
             http_con = Connection {
                 worker: this,
                 listener: listener,
@@ -767,8 +765,6 @@ class Worker {
                 fd: fd,
                 slot: slot,
                 rejected: rejected,
-                input: input,
-                context: Context.new(input),
             }
         }
         #if OS == "linux"
@@ -813,14 +809,26 @@ class Worker {
         let parked_sweep = idle > 0 && idle < PARKED_SWEEP_MS ? SWEEP_MS : PARKED_SWEEP_MS
         if now - this.last_parked_sweep < parked_sweep : return
         this.last_parked_sweep = now
+        if this.parked_list.length == 0 {
+            this.min_parked_deadline = 0
+            return
+        }
+        if this.min_parked_deadline > 0 && now < this.min_parked_deadline : return
         // Backwards: closing moves the last connection into the closed one's slot
+        let next_min: uint = 0
         let i = this.parked_list.length
         while i-- > 0 {
             let parked = this.parked_list.get(i) ! continue
-            if parked.deadline_ms == 0 || now < parked.deadline_ms : continue
+            let dl = parked.deadline_ms
+            if dl == 0 : continue
+            if now < dl {
+                if next_min == 0 || dl < next_min : next_min = dl
+                continue
+            }
             let connection = this.parked_at(i) ?! continue
             this.close_parked(connection)
         }
+        this.min_parked_deadline = next_min
     }
 
     // Nothing collects on a thread that does not allocate, so the memory of a burst of large
@@ -841,9 +849,9 @@ class Worker {
             this.serve_burst = 1
             let excess = this.servers - SERVE_IDLE_MAX
             while excess > 0 {
-                let waker = this.idle_servers.pop_last() ! break
+                let idle = this.idle_servers.pop_last() ! break
                 this.serve_waking++
-                waker.wake()
+                coro.schedule(idle)
                 excess--
             }
         }
@@ -874,6 +882,9 @@ class Worker {
         this.spare_inputs.clear()
         this.spare_outputs.clear()
         this.empty_holders.clear()
+        this.spare_input_objs.clear()
+        this.spare_contexts.clear()
+        this.spare_writers.clear()
         this.spare_connections.clear()
         gc.release_memory()
         let left = gc.gc.mem_usage_thread
@@ -1022,6 +1033,68 @@ class Worker {
         this.empty_holders.append(holder)
     }
 
+    fn take_input_obj(size: uint) ByteBuffer {
+        let buf = this.spare_input_objs.pop_last() ! {
+            return ByteBuffer.new(size)
+        }
+        buf.clear()
+        if buf.size < size : buf.ensure_capacity(size)
+        return buf
+    }
+
+    fn give_input_obj(buf: ByteBuffer) {
+        let sz = buf.size
+        if buf.length == 0 && sz <= INPUT_POOL_MAX {
+            if this.spare_input_objs.length < SERVE_POOL_MAX {
+                this.spare_input_objs.append(buf)
+                return
+            }
+            buf.release_storage()
+            return
+        }
+        buf.clear()
+        buf.release_storage()
+        this.body_dropped(sz)
+    }
+
+    fn take_context(input: ByteBuffer) Context {
+        let ctx = this.spare_contexts.pop_last() ! {
+            return Context.new(input)
+        }
+        ctx.parsed_index = 0
+        return ctx
+    }
+
+    fn give_context(ctx: Context, input: ByteBuffer) {
+        ctx.reset()
+        ctx.parsed_index = 0
+        ctx.drop_views(input)
+        if this.spare_contexts.length < SERVE_POOL_MAX : this.spare_contexts.append(ctx)
+    }
+
+    fn take_writer() ResponseWriter {
+        let rw = this.spare_writers.pop_last() ! {
+            let created = ResponseWriter {}
+            created.output_buffer().ensure_capacity(OUTPUT_SMALL_SIZE)
+            return created
+        }
+        rw.reset()
+        rw.allow_new_response()
+        rw.close = false
+        rw.keep_alive = false
+        rw.head = false
+        if rw.output_buffer().size <= PARKED_BUFFER_SIZE : rw.output_buffer().ensure_capacity(OUTPUT_SMALL_SIZE)
+        return rw
+    }
+
+    fn give_writer(rw: ResponseWriter) {
+        rw.reset()
+        rw.request_context = null
+        let out = rw.output_buffer()
+        if out.size > SEND_WITH_READ_MAX : out.release_storage()
+        if this.spare_writers.length < SERVE_POOL_MAX : this.spare_writers.append(rw)
+    }
+
     #if OS == "linux"
     fn ensure_epoll() bool {
         if this.epoll_fd >= 0 : return true
@@ -1158,8 +1231,8 @@ class Worker {
         this.epoll_fd = -1
         // The worker ended: the waiting serving coroutines end too
         while true {
-            let waker = this.idle_servers.pop_last() ! break
-            waker.wake()
+            let idle = this.idle_servers.pop_last() ! break
+            coro.schedule(idle)
         }
     }
 
@@ -1518,8 +1591,8 @@ class Worker {
         }
         if my_gen == this.watch_gen {
             while true {
-                let waker = this.idle_servers.pop_last() ! break
-                waker.wake()
+                let idle = this.idle_servers.pop_last() ! break
+                coro.schedule(idle)
             }
         }
     }
@@ -1536,22 +1609,16 @@ class Worker {
             if !multishot_more && bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
             return
         }
-        let input = connection.input
+        let input = connection.take_input(bytes)
         let ssl = connection.netcon.ssl
         if isset(ssl) {
             let t13 = ssl.tls13
             if isset(t13) {
-                if input.length == 0 && input.size <= PARKED_BUFFER_SIZE {
-                    this.take_buffer(input, this.spare_inputs, bytes)
-                }
                 let plain_bytes = t13.feed_raw_into(data, bytes, input)
                 connection.recv_bytes = plain_bytes
                 if !multishot_more && bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
                 return
             }
-        }
-        if input.length == 0 && input.size <= PARKED_BUFFER_SIZE {
-            this.take_buffer(input, this.spare_inputs, bytes)
         }
         input.reserve(bytes)
         mem.copy_bytes(data, input.view_spare(bytes).data, bytes)
@@ -1635,7 +1702,7 @@ class Worker {
             let idle = this.idle_servers.pop_last() ! break
             this.serve_waking++
             active++
-            idle.wake()
+            coro.schedule(idle)
         }
     }
 
@@ -1644,17 +1711,14 @@ class Worker {
         let idle = this.idle_servers.pop_last() !? null
         if isset(idle) {
             this.serve_waking++
-            idle.wake()
+            coro.schedule(idle)
             return true
         }
         if this.servers < SERVE_POOL_MAX {
-            let waker = sync.Waker.new() !? null
-            if isset(waker) {
-                this.servers++
-                this.serve_waking++
-                co this.serve_loop(waker)
-                return true
-            }
+            this.servers++
+            this.serve_waking++
+            co this.serve_loop()
+            return true
         }
         if this.servers + this.overflow_servers < SERVE_ACTIVE_MAX {
             this.overflow_servers++
@@ -1694,14 +1758,15 @@ class Worker {
     }
 
     // A serving coroutine: drains the ready queue, then waits for the watcher's wake
-    fn serve_loop(waker: sync.Waker) {
+    fn serve_loop() {
+        let self_coro = coro.current_coro.@cast(coro.Coro)
         while true {
             this.serve_waking--
             this.serve_ready()
             if this.ended : break
             if this.servers > this.serve_trim_to && this.ready.length == 0 : break
-            this.idle_servers.append(waker)
-            waker.wait()
+            this.idle_servers.append(self_coro)
+            self_coro.yield()
             if this.ended : break
         }
         this.servers--
@@ -1849,17 +1914,14 @@ class Worker {
         let idle = this.h2_idle_servers.pop_last() !? null
         if isset(idle) {
             this.h2_waking++
-            idle.wake()
+            coro.schedule(idle)
             return
         }
         if this.h2_servers < H2_SERVE_POOL_MAX {
-            let waker = sync.Waker.new() !? null
-            if isset(waker) {
-                this.h2_servers++
-                this.h2_waking++
-                co this.h2_serve_loop(waker)
-                return
-            }
+            this.h2_servers++
+            this.h2_waking++
+            co this.h2_serve_loop()
+            return
         }
         if this.h2_overflow_servers >= H2_SERVE_ACTIVE_MAX : return
         this.h2_overflow_servers++
@@ -1867,13 +1929,14 @@ class Worker {
         co this.h2_serve_overflow()
     }
 
-    fn h2_serve_loop(waker: sync.Waker) {
+    fn h2_serve_loop() {
+        let self_coro = coro.current_coro.@cast(coro.Coro)
         while true {
             this.h2_waking--
             this.h2_serve_ready()
             if this.ended : break
-            this.h2_idle_servers.append(waker)
-            waker.wait()
+            this.h2_idle_servers.append(self_coro)
+            self_coro.yield()
             if this.ended : break
         }
         this.h2_servers--
@@ -2003,7 +2066,11 @@ class Worker {
         client.in_parked_list = parked
         if parked {
             client.list_index = this.parked_list.length
-            this.parked_list.append(Parked { slot: client.slot, deadline_ms: client.deadline_ms })
+            let dl = client.deadline_ms
+            if dl > 0 && (this.min_parked_deadline == 0 || dl < this.min_parked_deadline) {
+                this.min_parked_deadline = dl
+            }
+            this.parked_list.append(Parked { slot: client.slot, deadline_ms: dl })
             return
         }
         client.list_index = this.clients.length
@@ -2188,14 +2255,9 @@ class Worker {
             pooled.client_subject = null
             pooled.client_certificate_sha256 = null
             pooled.reserved_body_size = 0
-            pooled.input.clear()
-            pooled.context.reset()
-            pooled.context.parsed_index = 0
-            pooled.res.reset()
-            pooled.res.allow_new_response()
-            pooled.res.close = false
-            pooled.res.keep_alive = false
-            pooled.res.head = false
+            pooled.input = null
+            pooled.context = null
+            pooled.res = null
             pooled.head_started = 0
             pooled.deadline_ms = 0
             pooled.answer_pending = false
@@ -2223,7 +2285,6 @@ class Worker {
             pooled.rebalance_seen_epoch = 0
             http_con = pooled
         } else {
-            let input = ByteBuffer.new(0)
             http_con = Connection {
                 worker: this,
                 listener: listener,
@@ -2231,8 +2292,6 @@ class Worker {
                 fd: fd,
                 slot: slot,
                 served: true,
-                input: input,
-                context: Context.new(input),
             }
         }
         if slot == this.parked.length {

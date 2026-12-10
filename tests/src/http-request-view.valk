@@ -388,3 +388,74 @@ test "HTTP server: RequestView parses forms, files, JSON and grouped query value
     server.shutdown(2000)
     await running ! {}
 }
+
+fn request_view_iter_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    let items = Array[String]{}
+    let it = req.header_iter()
+    while true {
+        let h = it.next() ?! break
+        if h.name.equals_ignore_ascii_case("x-alpha") || h.name.equals_ignore_ascii_case("x-beta") {
+            items.append(h.name.to_ascii_lower_string() + "=" + h.value.to_string())
+        }
+    }
+    let alpha = req.header("x-alpha") !? "-"
+    let body = req.body_string()
+    res.send(items.join(",") + "|" + alpha + "|" + body, 200, "application/grpc", null, http.Headers { "grpc-status" => "0" })
+}
+
+test "HTTP server: RequestView.header_iter, body_string, and HPACK grpc-status trailer indexing" {
+    let port: u16 = 18955
+    let server = http.Server.new("127.0.0.1", port, request_view_iter_handler)
+    server.http2 = true
+    let running = co server.start(1)
+    time.sleep_ms(50)
+    let url = "http://127.0.0.1:" + port + "/iter"
+
+    each Array[bool]{ false, true } as h2 {
+        let r = http.request("POST", url, http.Options {
+            http2: h2
+            body: "payload-123"
+            headers: http.Headers { "X-Alpha" => "one", "X-Beta" => "two" }
+        }) ! panic("iter request failed")
+        assert(r.status == 200)
+        assert(r.body == "x-alpha=one,x-beta=two|one|payload-123")
+    }
+
+    // Two consecutive h2c requests on one connection verify grpc-status: 0 trailer gets HPACK-indexed
+    let sock = h2c_connect(port)
+    let encoder = http.HpackEncoder {}
+    h2c_get(sock, encoder, 1, port, "/iter")
+    h2c_get(sock, encoder, 3, port, "/iter")
+    let input = ByteBuffer.new()
+    let decoder = http.HpackDecoder {}
+    let trailer_lens = Array[uint]{}
+    let saw_headers = Map[bool]{}
+    while trailer_lens.length < 2 {
+        let frame = h2_tls_frame(sock, input, "grpc-status trailer frames")
+        if frame.kind == 4 && (frame.flags & 1) == 0 {
+            sock.write(http.H2Frame { kind: 4, flags: 1 }.encode() !!) !!
+            continue
+        }
+        if frame.kind == 1 && (frame.stream == 1 || frame.stream == 3) {
+            let key = frame.stream.to_string()
+            let fields = decoder.decode(frame.payload) !!
+            if saw_headers.has(key) {
+                let status_val = ""
+                each fields as f {
+                    if f.name == "grpc-status" : status_val = f.value
+                }
+                assert(status_val == "0")
+                trailer_lens.append(frame.payload.bytes)
+            } else {
+                saw_headers.set(key, true)
+            }
+        }
+    }
+    sock.close() ! {}
+    // First trailer encodes literal + dynamic table insert; second uses 1-byte indexed entry
+    assert((trailer_lens.get(0) !!) > 1)
+    assert((trailer_lens.get(1) !!) == 1)
+
+    server.shutdown(2000)
+    await running ! {}
+}

@@ -35,6 +35,9 @@ class URing {
     }
 }
 
+// Linux 5.11+; allows passing timeout via `io_uring_getevents_arg` in `io_uring_enter`
+value IORING_FEAT_EXT_ARG (256)
+value IORING_ENTER_EXT_ARG (8)
 // Linux 6.3+; implies sends that wait for all their data (MSG_WAITALL, 5.19+)
 value IORING_FEAT_REG_REG_RING (8192)
 
@@ -620,7 +623,16 @@ fn uring_links_full_sends() bool {
 fn submit_ring(ring: *ext.io_uring) uint {
     let flushed_cq = false
     while true {
-        let submitc = ext.io_uring_submit(ring)
+        let flags = atomic_load(ring.sq.kflags[0])
+        let need_getevents = (flags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN).to(u32)) != 0
+        let submitc: i32 = 0
+        if need_getevents {
+            let to_submit = uring_flush_sq(ring)
+            let res = ext.syscall(SYS_IO_URING_ENTER, ring.ring_fd.to(int), to_submit.to(int), 0, IORING_ENTER_GETEVENTS, 0, 0)
+            submitc = res >= 0 ? res.to(i32) : (0 - ext.get_errno())
+        } else {
+            submitc = ext.io_uring_submit(ring)
+        }
         if submitc == 0 - ext.EINTR : continue
         if submitc == 0 - ext.EBUSY && !flushed_cq {
             flushed_cq = true
@@ -737,6 +749,77 @@ fn io_uring_prep_rw(op: i32, sqe: *ext.io_uring_sqe, fd: i32, addr: ?ptr, len: u
 struct kernel_timespec {
     tv_sec: i64
     tv_nsec: i64
+}
+
+struct io_uring_getevents_arg {
+    sigmask: u64
+    sigmask_sz: u32
+    min_wait_usec: u32
+    ts: u64
+}
+
+fn uring_flush_sq(ring: *ext.io_uring) u32 {
+    let head = ring.sq.sqe_head
+    let tail = ring.sq.sqe_tail
+    let ktail = ring.sq.ktail[0]
+    if head != tail {
+        let arr = ring.sq.array.@cast(?ptr)
+        if isset(arr) {
+            // liburing < 2.6 without IORING_SETUP_NO_SQARRAY maps an explicit sq->array
+            let mask = ring.sq.kring_mask[0]
+            while head != tail {
+                @ptrv(arr, u32, (ktail & mask).to(uint)) = head & mask
+                ktail++
+                head++
+            }
+        } else {
+            ktail = tail
+            head = tail
+        }
+        ring.sq.sqe_head = head
+        atomic_store(ring.sq.ktail[0], ktail)
+    }
+    return ktail - atomic_load(ring.sq.khead[0])
+}
+
+// Submits any queued SQEs and waits for at least `wait_nr` CQEs up to `ts` in a single
+// `io_uring_enter` syscall when the kernel supports `IORING_FEAT_EXT_ARG` (Linux 5.11+).
+fn uring_submit_and_wait_timeout(ring: *ext.io_uring, cqe_ptr: *?*ext.io_uring_cqe, ts: *kernel_timespec, wait_nr: u32 (1)) i32 {
+    @unsafe
+    if (uring_features & IORING_FEAT_EXT_ARG) != 0 {
+        let ready = io_uring_cq_ready(ring)
+        if uring_unsubmitted == 0 && ready >= wait_nr {
+            io_uring_wait_cqe_nr(ring, cqe_ptr, 0)
+            return 0
+        }
+        let to_submit = uring_flush_sq(ring)
+        let arg = io_uring_getevents_arg {
+            sigmask: 0
+            sigmask_sz: 0
+            min_wait_usec: 0
+            ts: ts.@cast(u64)
+        }
+        let res = ext.syscall(
+            SYS_IO_URING_ENTER,
+            ring.ring_fd.to(int),
+            to_submit.to(int),
+            wait_nr.to(int),
+            (IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG).to(int),
+            @ref(arg).@cast(int),
+            24
+        )
+        let submitted: i32 = res >= 0 ? res.to(i32) : 0
+        uring_record_submitted(ring, submitted)
+        if io_uring_cq_ready(ring) > 0 : io_uring_wait_cqe_nr(ring, cqe_ptr, 0)
+        if res < 0 {
+            let err = 0 - ext.get_errno()
+            if err == 0 - ext.EBUSY : return 0
+            return err
+        }
+        return 0
+    }
+    if uring_unsubmitted > 0 : uring_submit(ring)
+    return ext.io_uring_wait_cqe_timeout(ring, cqe_ptr, ts.@cast(ptr))
 }
 fn io_uring_prep_accept(sqe: *ext.io_uring_sqe, fd: i32, addr: ?ptr, addrlen: uint, flags: i32) {
     @unsafe

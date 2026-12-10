@@ -57,9 +57,10 @@ class Connection {
     ~+ client_certificate_sha256: ?String (null)
     reserved_body_size: uint (0)
     // The request bytes received so far, the parse state and the response under construction
-    input: ByteBuffer
-    context: Context
-    res: ResponseWriter (ResponseWriter {})
+    // Pooled on the worker (null) while parked, upgraded to H2/WS, or closed
+    input: ?ByteBuffer (null)
+    context: ?Context (null)
+    res: ?ResponseWriter (null)
     // When the current request head started arriving (`time.mono_ms`), 0 between requests
     head_started: uint (0)
     // When the read in progress, or the parked wait, must have ended (`Worker.now` time), 0 for none
@@ -129,10 +130,7 @@ class Connection {
         let ssl = this.netcon.ssl
         let is_h2 = listener.http2 && (isset(ssl) ? (ssl.selected_alpn() ?? "") == "h2" : !listener.http1)
         if is_h2 {
-            // H2 manages its own input/output buffers; return the unused HTTP/1.1 buffers to the worker
-            this.context.drop_views(this.input)
-            worker.give_buffer(this.input, worker.spare_inputs, INPUT_POOL_MAX)
-            worker.give_buffer(this.res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
+            this.release_io_state()
             let connection = H2Connection.new(this) ! {
                 this.finish()
                 return
@@ -147,7 +145,7 @@ class Connection {
         this.init_plain()
 
         if this.rejected {
-            this.send_error(503, this.res)
+            this.send_error(503, this.take_res())
             this.finish()
             return
         }
@@ -155,19 +153,63 @@ class Connection {
         this.serve()
     }
 
-    fn init_plain() {
-        let server = this.worker.server
+    fn take_input(size: uint (HEAD_READ_SIZE)) ByteBuffer {
+        let existing = this.input
+        if isset(existing) : return existing
+        let buf = this.worker.take_input_obj(size)
+        this.input = buf
+        return buf
+    }
+
+    fn take_context(input: ByteBuffer) Context {
+        let existing = this.context
+        if isset(existing) : return existing
+        let ctx = this.worker.take_context(input)
+        ctx.peer_address = this.peer_address
+        this.context = ctx
+        return ctx
+    }
+
+    fn take_res() ResponseWriter {
+        let existing = this.res
+        if isset(existing) : return existing
+        let worker = this.worker
+        let server = worker.server
         let listener = this.listener
+        let rw = worker.take_writer()
+        rw.compress = server.compress
+        rw.compress_level = server.compress_level
+        rw.websocket_compression = server.websocket_compression
+        rw.alt_svc = listener.alt_svc
+        rw.stop = server.stop
+        this.res = rw
+        return rw
+    }
+
+    fn release_io_state() {
+        let worker = this.worker
+        let input = this.input
+        let ctx = this.context
+        let rw = this.res
+        this.input = null
+        this.context = null
+        this.res = null
+        if isset(ctx) {
+            let empty = input ?? ByteBuffer.new(0)
+            worker.give_context(ctx, empty)
+        }
+        if isset(input) {
+            worker.give_input_obj(input)
+        }
+        if isset(rw) {
+            worker.give_writer(rw)
+        }
+    }
+
+    fn init_plain() {
         if this.peer_address.port == 0 {
             this.peer_address = this.netcon.peer_address() !? net.SocketAddress {}
         }
-        this.context.peer_address = this.peer_address
-        let res = this.res
-        res.compress = server.compress
-        res.compress_level = server.compress_level
-        res.websocket_compression = server.websocket_compression
-        res.alt_svc = listener.alt_svc
-        res.stop = server.stop
     }
 
     // Serves requests until the connection ends, or until it parks between two requests;
@@ -177,11 +219,9 @@ class Connection {
         let server = worker.server
         let handler = server.handler
         let direct_handler = server.direct_handler
-        let input = this.input
-        let context = this.context
-        let res = this.res
-        // The output buffer given away while parked
-        worker.take_buffer(res.output_buffer(), worker.spare_outputs, OUTPUT_SMALL_SIZE)
+        let input = this.take_input(this.read_size)
+        let context = this.take_context(input)
+        let res = this.take_res()
 
         if this.woken && this.recv_bytes > 0 {
             // The worker received the next request into `input` already
@@ -373,11 +413,8 @@ class Connection {
                 socket.deflate_level = server.websocket_compression_level
                 socket.deflate_min_size = server.websocket_compression_min_size
                 this.release_body()
-                context.reset()
                 input.clear()
-                context.drop_views(input)
-                worker.give_buffer(input, worker.spare_inputs, INPUT_POOL_MAX)
-                worker.give_buffer(res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
+                this.release_io_state()
                 // Not "active": a shutdown interrupts the socket, which ends the handler
                 this.active = false
                 ws_handler(socket)
@@ -403,11 +440,8 @@ class Connection {
                 socket.deflate_level = server.websocket_compression_level
                 socket.deflate_min_size = server.websocket_compression_min_size
                 this.release_body()
-                context.reset()
                 input.clear()
-                context.drop_views(input)
-                worker.give_buffer(input, worker.spare_inputs, INPUT_POOL_MAX)
-                worker.give_buffer(res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
+                this.release_io_state()
                 this.ws = socket
                 this.ws_on_message = ws_on_msg
                 this.ws_on_close = ws_on_close
@@ -637,21 +671,11 @@ class Connection {
         this.active = false
         this.parked = true
         this.read_size = WOKEN_READ_SIZE
-        this.context.drop_views(this.input)
-        // Neither regular handlers (copied strings) nor direct handlers (non-escaping RequestView)
-        // can retain views into `input`, so an empty buffer can always return to the worker's pool
-        if this.input.length == 0 {
-            worker.give_buffer(this.input, worker.spare_inputs, INPUT_POOL_MAX)
-        } else {
-            this.input.release_storage()
-        }
         if worker.park(this) {
             #if TEST
             parks++
             #end
-            // The output buffer, which no view outside the server reads, goes to the worker for
-            // the connections that wake
-            worker.give_buffer(this.res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
+            this.release_io_state()
             return true
         }
         this.parked = false
@@ -666,7 +690,9 @@ class Connection {
         if worker.rebalance_budget == 0 || worker.server.stopping != 0 || this.rejected || this.finished {
             return false
         }
-        if !this.served || this.input.length > 0 || this.res.close || this.reserved_body_size > 0 {
+        let inp = this.input
+        let rw = this.res
+        if !this.served || (isset(inp) && inp.length > 0) || (isset(rw) && rw.close) || this.reserved_body_size > 0 {
             return false
         }
         if isset(this.netcon.ssl) || isset(this.ws) || isset(this.h2) : return false
@@ -700,15 +726,7 @@ class Connection {
         #end
         this.finished = true
         this.release_body()
-        let size = this.input.size
-        this.context.drop_views(this.input)
-        if this.input.length == 0 && size <= INPUT_POOL_MAX {
-            worker.give_buffer(this.input, worker.spare_inputs, INPUT_POOL_MAX)
-        } else {
-            this.input.release_storage()
-            worker.body_dropped(size)
-        }
-        worker.give_buffer(this.res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
+        this.release_io_state()
         worker.remove_client(this)
         let spares = worker.spare_connections
         if spares.length < SPARE_CONNECTIONS && worker.server.stopping == 0 {
@@ -724,18 +742,7 @@ class Connection {
         if this.finished : return
         this.finished = true
         this.release_body()
-        // A word left on the stack of the coroutine that served it can keep the connection, and
-        // with it the request, for as long as that coroutine waits for its next one: the
-        // connection holds no input storage from here on
-        let size = this.input.size
-        this.context.drop_views(this.input)
-        if this.input.length == 0 && size <= INPUT_POOL_MAX {
-            this.worker.give_buffer(this.input, this.worker.spare_inputs, INPUT_POOL_MAX)
-        } else {
-            this.input.release_storage()
-            this.worker.body_dropped(size)
-        }
-        this.worker.give_buffer(this.res.output_buffer(), this.worker.spare_outputs, SEND_WITH_READ_MAX)
+        this.release_io_state()
         this.worker.unregister(this)
         this.close()
         this.worker.remove_client(this)
@@ -896,7 +903,8 @@ class Connection {
 
     fn reserve_body(context: Context) bool {
         let expected = context.body_expected
-        if expected > 0 && this.input.size > expected && this.input.size > INPUT_POOL_MAX : expected = this.input.size
+        let inp = this.input
+        if expected > 0 && isset(inp) && inp.size > expected && inp.size > INPUT_POOL_MAX : expected = inp.size
         if expected <= this.reserved_body_size : return true
 
         if this.worker.over_memory_body() : return false
