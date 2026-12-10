@@ -4,7 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.10
++ Release 0.10.10
++ Performance (`http`, `coro`, `io`): added periodic cross-worker HTTP/1.1 keep-alive connection rebalancing on Linux (`SO_REUSEPORT` / `IORING_OP_FIXED_FD_INSTALL`); pooled parked connection `input`, `Context`, and `ResponseWriter` state with `min_parked_deadline` sweep skipping and lock-free `coro.schedule()` worker wakes; added single-syscall timed `io_uring` waits (`IORING_ENTER_EXT_ARG`) with adaptive dense-timer CQE batching and combined `IORING_SQ_TASKRUN` submit+getevents; added `http.RequestView.header_iter()` (`HeaderIter`/`HeaderView`), zero-copy HTTP/2 `RequestView.header()`/`body_string()`, per-thread HPACK Huffman decode caching, and dynamic-table HPACK indexing for `grpc-status` trailers
 
 + Release 0.10.9
 + Concurrency (`core.RwLock[T]`): added `core.RwLock[T]` with `lock` (concurrent shared read-only locked views) and `lock mut` (exclusive writable locked views), enabling zero-atomic concurrent reads and locked-array loop bounds-check hoisting across threads
