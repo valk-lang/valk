@@ -3809,6 +3809,22 @@ type RequestHandler (atomic fn(Request)(Response))
 ```
 
 ```js
+// Zero-copy stack iterator over all headers of a `RequestView`.
++ local struct HeaderIter {
+    // Returns the next header view, or `null` when all headers have been visited.
+    + fn next() ?HeaderView
+}
+```
+
+```js
+// A single header `(name, value)` byte view returned by `RequestView.header_iter`.
++ local struct HeaderView {
+    + name: local &[u8]
+    + value: local &[u8]
+}
+```
+
+```js
 // An ordered list of HTTP header fields with case-insensitive names.
 + class Headers {
     // Adds a field at the end, keeping existing fields with the same name.
@@ -4065,6 +4081,8 @@ type RequestHandler (atomic fn(Request)(Response))
     // The query string without the leading `?`, not decoded; empty when absent.
     + query_string: local &[u8]
 
+    // Returns the request body as an owned `String`, reusing existing storage when available.
+    + fn body_string() String
     // Returns the value of one cookie; throws `LookupError` when absent.
     + fn cookie(name: local &[u8]) String !LookupError
     // Returns a zero-copy view of one cookie's value; throws `LookupError` when absent.
@@ -4077,6 +4095,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + fn form() Map[String]
     // Returns the value of the first header called `name` (case-insensitive).
     + fn header(name: local &[u8]) String !LookupError
+    // Returns a zero-copy iterator over all headers of this request.
+    + fn header_iter() HeaderIter
     // Returns a zero-copy view of the first header called `name` (case-insensitive).
     + fn header_view(name: local &[u8]) local &[u8] !LookupError
     // Parses all request headers into a new `Headers` map.

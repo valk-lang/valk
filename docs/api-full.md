@@ -12595,6 +12595,34 @@ No public function throws it; the server answers with a connection error instead
   stalls longer than the server's `write_timeout_ms`.
 
 ```js
+// Zero-copy stack iterator over all headers of a `RequestView`.
++ local struct HeaderIter {
+    // Returns the next header view, or `null` when all headers have been visited.
+    + fn next() ?HeaderView
+}
+```
+
+### HeaderIter
+
+Zero-copy stack iterator over all headers of a `RequestView`.
+
+#### next
+
+Returns the next header view, or `null` when all headers have been visited.
+
+```js
+// A single header `(name, value)` byte view returned by `RequestView.header_iter`.
++ local struct HeaderView {
+    + name: local &[u8]
+    + value: local &[u8]
+}
+```
+
+### HeaderView
+
+A single header `(name, value)` byte view returned by `RequestView.header_iter`.
+
+```js
 // An ordered list of HTTP header fields with case-insensitive names.
 + class Headers {
     // Adds a field at the end, keeping existing fields with the same name.
@@ -13387,6 +13415,8 @@ wins. Throws `LookupError` when the query string has no such parameter.
     // The query string without the leading `?`, not decoded; empty when absent.
     + query_string: local &[u8]
 
+    // Returns the request body as an owned `String`, reusing existing storage when available.
+    + fn body_string() String
     // Returns the value of one cookie; throws `LookupError` when absent.
     + fn cookie(name: local &[u8]) String !LookupError
     // Returns a zero-copy view of one cookie's value; throws `LookupError` when absent.
@@ -13399,6 +13429,8 @@ wins. Throws `LookupError` when the query string has no such parameter.
     + fn form() Map[String]
     // Returns the value of the first header called `name` (case-insensitive).
     + fn header(name: local &[u8]) String !LookupError
+    // Returns a zero-copy iterator over all headers of this request.
+    + fn header_iter() HeaderIter
     // Returns a zero-copy view of the first header called `name` (case-insensitive).
     + fn header_view(name: local &[u8]) local &[u8] !LookupError
     // Parses all request headers into a new `Headers` map.
@@ -13458,6 +13490,10 @@ The client's address.
 
 The query string without the leading `?`, not decoded; empty when absent.
 
+#### body_string
+
+Returns the request body as an owned `String`, reusing existing storage when available.
+
 #### cookie
 
 Returns the value of one cookie; throws `LookupError` when absent.
@@ -13483,6 +13519,10 @@ Returns the form fields of the request body, read like `Request.form`.
 Returns the value of the first header called `name` (case-insensitive).
 
 Throws `LookupError` when the request has no such header.
+
+#### header_iter
+
+Returns a zero-copy iterator over all headers of this request.
 
 #### header_view
 
