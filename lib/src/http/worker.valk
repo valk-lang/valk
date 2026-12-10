@@ -60,6 +60,9 @@ value ACCEPT_BURST_HELPERS (63)
 #if OS == "linux"
 // Epoll tag reserved for the server's shared inotify fd (below uint.$max used by watch_efd)
 value STATIC_WATCH_SLOT (uint.$max - 1)
+// Periodic cross-worker load balancing for active plain HTTP/1.1 keep-alive connections
+value REBALANCE_INTERVAL_MS (500)
+value REBALANCE_MIN_RATE (1000)
 #end
 
 #if URING
@@ -77,6 +80,29 @@ value RING_ROOM (64)
 // Slots new direct workers skip, so a test reaches the last slots without that many connections
 shared first_slot_for_test: uint (0)
 shared finish_again_for_test: bool (false)
+#if OS == "linux"
+shared rebalance_migrations_for_test: uint (0)
+shared rebalance_interval_for_test: uint (0)
+shared rebalance_min_rate_for_test: uint (0)
+/// Test hook: overrides rebalance interval/min-rate and resets the migration counter.
++ fn set_rebalance_for_test(interval_ms: uint, min_rate: uint) {
+    rebalance_interval_for_test = interval_ms
+    rebalance_min_rate_for_test = min_rate
+    rebalance_migrations_for_test = 0
+}
+/// Test hook: returns how many connections migrated across workers since the last reset.
++ fn rebalance_migrations_count_for_test() uint {
+    return rebalance_migrations_for_test
+}
+/// Test hook: returns true when direct descriptors can migrate via FIXED_FD_INSTALL.
++ fn rebalance_direct_supported_for_test() bool {
+    #if URING
+    return io.uring_fixed_fd_install
+    #else
+    return false
+    #end
+}
+#end
 /// Test hook: closing a parked connection finishes it a second time.
 + fn set_finish_again_for_test(on: bool) {
     finish_again_for_test = on
@@ -105,12 +131,22 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     let worker = Worker {
         server: server
         now: time.mono_ms()
+        #if OS == "linux"
+        worker_id: worker_id
+        #end
     }
     refresh_date_header()
     cached_date_managed = true
     defer { cached_date_managed = false }
     #if OS == "linux"
     worker.cgroup_mem_fd = open_cgroup_memory_fd()
+    worker.last_rebalance = worker.now
+    let bs = server.balance_head
+    while isset(bs) {
+        worker.balance_slots.append(bs)
+        if bs.id == worker_id : worker.balance_slot = bs
+        bs = bs.next
+    }
     #end
     #if URING
     // Plain connections live in this thread's io_uring table when `direct` is enabled;
@@ -154,6 +190,8 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     #if OS == "linux"
     if !worker.direct : worker.parking = true
     if isset(server.static_watch) : worker.ensure_epoll()
+    let my_balance = worker.balance_slot
+    if isset(my_balance) : co worker.watch_inbox(my_balance)
     #end
 
     let accept_tasks = Array[co()].new()
@@ -194,6 +232,7 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
         waker.wake()
     }
     #if OS == "linux"
+    worker.close_inbox()
     if worker.cgroup_mem_fd >= 0 {
         ext.close(worker.cgroup_mem_fd)
         worker.cgroup_mem_fd = -1
@@ -387,6 +426,21 @@ class Worker {
     accept_helpers: uint (0)
     // Set once the worker drained: the watcher of parked connections ends
     ended: bool (false)
+    #if OS == "linux"
+    worker_id: uint (0)
+    balance_slot: ?atomic WorkerBalanceSlot (null)
+    balance_slots: Array[atomic WorkerBalanceSlot] (.{})
+    rebalance_targets: Array[atomic WorkerBalanceSlot] (.{})
+    rebalance_reqs: uint (0)
+    rebalance_prev_reqs: uint (0)
+    rebalance_epoch: uint (1)
+    rebalance_active: uint (0)
+    last_rebalance: uint (0)
+    last_rebalance_shed: uint (0)
+    rebalance_budget: uint (0)
+    rebalance_cursor: uint (0)
+    rebalance_over_streak: uint (0)
+    #end
 
     fn sweep_interval_ms() uint {
         let s = this.server
@@ -700,6 +754,9 @@ class Worker {
             pooled.ws = null
             pooled.ws_on_message = null
             pooled.ws_on_close = null
+            #if OS == "linux"
+            pooled.rebalance_seen_epoch = 0
+            #end
             http_con = pooled
         } else {
             let input = ByteBuffer.new(0)
@@ -749,6 +806,9 @@ class Worker {
             if deadline > 0 && now >= deadline : connection.netcon.interrupt()
         }
         this.release_idle_memory(now)
+        #if OS == "linux"
+        this.maybe_rebalance(now)
+        #end
         let idle = this.server.idle_timeout_ms
         let parked_sweep = idle > 0 && idle < PARKED_SWEEP_MS ? SWEEP_MS : PARKED_SWEEP_MS
         if now - this.last_parked_sweep < parked_sweep : return
@@ -993,7 +1053,7 @@ class Worker {
         #if URING
         let use_uring = connection.netcon.direct
             || (this.uring_ws && isset(connection.ws) && !isset(connection.netcon.ssl))
-            || (this.uring_tls && !isset(connection.ws) && connection.netcon.ssl_is_tls13())
+            || (this.uring_tls && !isset(connection.ws) && (!isset(connection.netcon.ssl) || connection.netcon.ssl_is_tls13()))
         if use_uring {
             // Checking through the ring would yield while the connection counts as parked, and
             // a wake meanwhile would serve it twice: it reads on its coroutine instead
@@ -1970,11 +2030,235 @@ class Worker {
         this.clients.swap_remove(index)
     }
 
+    #if OS == "linux"
+    fn check_rebalance() {
+        this.maybe_rebalance(time.mono_ms())
+    }
+
+    fn maybe_rebalance(now: uint) {
+        let slot = this.balance_slot ?! return
+        let interval: uint = REBALANCE_INTERVAL_MS
+        #if TEST
+        let test_iv = rebalance_interval_for_test
+        if test_iv > 0 : interval = test_iv
+        #end
+        if now < this.last_rebalance : return
+        let elapsed = now - this.last_rebalance
+        if elapsed < interval : return
+        this.last_rebalance = now
+
+        let delta = this.rebalance_reqs - this.rebalance_prev_reqs
+        this.rebalance_prev_reqs = this.rebalance_reqs
+        let rate = delta * 1000 / elapsed
+        let active = this.rebalance_active
+        this.rebalance_active = 0
+        this.rebalance_epoch++
+        slot.last_reqs = rate
+        slot.last_ms = now
+
+        if this.server.stopping != 0 {
+            this.rebalance_budget = 0
+            this.rebalance_over_streak = 0
+            return
+        }
+        let cooldown = interval * 2
+        if this.last_rebalance_shed > 0 && now - this.last_rebalance_shed < cooldown {
+            this.rebalance_budget = 0
+            this.rebalance_over_streak = 0
+            return
+        }
+        let min_rate: uint = REBALANCE_MIN_RATE
+        #if TEST
+        let test_min = rebalance_min_rate_for_test
+        if test_min > 0 : min_rate = test_min
+        #end
+        if rate < min_rate || active < 2 {
+            this.rebalance_budget = 0
+            this.rebalance_over_streak = 0
+            return
+        }
+        let n = this.balance_slots.length
+        if n < 2 {
+            this.rebalance_budget = 0
+            this.rebalance_over_streak = 0
+            return
+        }
+        let stale = interval * 3
+        let total_rate: uint = 0
+        each this.balance_slots as s {
+            let r = s.last_reqs
+            let ms = s.last_ms
+            if ms == 0 || (now > ms && now - ms > stale) : r = 0
+            total_rate += r
+        }
+        let avg_rate = total_rate / n
+        if rate * 2 <= avg_rate * 3 {
+            this.rebalance_budget = 0
+            this.rebalance_over_streak = 0
+            return
+        }
+        this.rebalance_targets.clear()
+        each this.balance_slots as s {
+            if s == slot : continue
+            let r = s.last_reqs
+            let ms = s.last_ms
+            if ms == 0 || (now > ms && now - ms > stale) : r = 0
+            if r * 2 < rate && r * 4 <= avg_rate * 3 {
+                this.rebalance_targets.append(s)
+            }
+        }
+        if this.rebalance_targets.length == 0 {
+            this.rebalance_budget = 0
+            this.rebalance_over_streak = 0
+            return
+        }
+        // Require two consecutive imbalanced intervals so startup bursts and brief jitter
+        // never trigger unnecessary migrations
+        this.rebalance_over_streak++
+        if this.rebalance_over_streak < 2 {
+            this.rebalance_budget = 0
+            return
+        }
+        this.rebalance_over_streak = 0
+        let shed = active * (rate - avg_rate) / rate
+        if shed == 0 : shed = 1
+        if shed >= active : shed = active - 1
+        this.rebalance_budget = shed
+        this.rebalance_cursor = (this.worker_id * 7) % this.rebalance_targets.length
+        this.last_rebalance_shed = now
+    }
+
+    fn next_rebalance_target() ?atomic WorkerBalanceSlot {
+        let len = this.rebalance_targets.length
+        if len == 0 : return null
+        let idx = this.rebalance_cursor % len
+        this.rebalance_cursor = idx + 1
+        return this.rebalance_targets.get(idx) !? null
+    }
+
+    fn watch_inbox(slot: atomic WorkerBalanceSlot) {
+        let waker = slot.inbox_waker ?! return
+        while !this.ended {
+            waker.wait()
+            if this.ended : break
+            this.drain_inbox()
+        }
+    }
+
+    fn drain_inbox() {
+        let slot = this.balance_slot ?! return
+        let node = slot.take_all()
+        while isset(node) {
+            let cur = node
+            node = cur.next
+            this.adopt(cur.fd, cur.listener)
+        }
+    }
+
+    fn close_inbox() {
+        let slot = this.balance_slot ?! return
+        let node = slot.close_and_take_all()
+        while isset(node) {
+            let cur = node
+            node = cur.next
+            ext.close(cur.fd)
+            this.server.counters.connections--
+        }
+    }
+
+    fn adopt(fd: i32, listener: atomic ServerListenerData) {
+        let server = this.server
+        if server.stopping != 0 {
+            ext.close(fd)
+            server.counters.connections--
+            return
+        }
+        let netcon = net.TcpConnection.wrap_accepted(fd)
+        netcon.set_timeouts(0, server.write_timeout_ms)
+        netcon.min_write_rate = server.min_transfer_rate
+        let slot = this.free_slots.pop_last() !? this.parked.length
+        let pooled = this.spare_connections.pop_last() !? null
+        let http_con: Connection = @undefined
+        if isset(pooled) {
+            pooled.listener = listener
+            pooled.netcon = netcon
+            pooled.fd = fd
+            pooled.slot = slot
+            pooled.peer_address = net.SocketAddress {}
+            pooled.client_subject = null
+            pooled.client_certificate_sha256 = null
+            pooled.reserved_body_size = 0
+            pooled.input.clear()
+            pooled.context.reset()
+            pooled.context.parsed_index = 0
+            pooled.res.reset()
+            pooled.res.allow_new_response()
+            pooled.res.close = false
+            pooled.res.keep_alive = false
+            pooled.res.head = false
+            pooled.head_started = 0
+            pooled.deadline_ms = 0
+            pooled.answer_pending = false
+            pooled.idle_since = 0
+            pooled.last_gap_ms = uint.$max
+            pooled.served = true
+            pooled.parked = false
+            pooled.woken = false
+            pooled.polled = false
+            pooled.uring_polled = false
+            pooled.recv_bytes = 0
+            pooled.input_signaled = false
+            pooled.in_parked_list = false
+            pooled.read_size = HEAD_READ_SIZE
+            pooled.active = false
+            pooled.rejected = false
+            pooled.finished = false
+            pooled.list_index = 0
+            pooled.body_window_start = 0
+            pooled.body_window_bytes = 0
+            pooled.h2 = null
+            pooled.ws = null
+            pooled.ws_on_message = null
+            pooled.ws_on_close = null
+            pooled.rebalance_seen_epoch = 0
+            http_con = pooled
+        } else {
+            let input = ByteBuffer.new(0)
+            http_con = Connection {
+                worker: this,
+                listener: listener,
+                netcon: netcon,
+                fd: fd,
+                slot: slot,
+                served: true,
+                input: input,
+                context: Context.new(input),
+            }
+        }
+        if slot == this.parked.length {
+            this.parked.append(http_con)
+            this.slot_gens.append(0)
+        } else {
+            this.parked.set(slot, http_con) _
+        }
+        this.add_client(http_con)
+        http_con.init_plain()
+        if this.parking && http_con.park() : return
+        co http_con.handle()
+    }
+    #end
+
     // Runs once the server is stopping: idle connections are closed or interrupted right
     // away, in-flight requests may finish until the deadline, after which their
     // sockets are interrupted too. Returns when every connection is gone.
     fn drain() {
+        #if OS == "linux"
+        this.drain_inbox()
+        #end
         while this.connections > 0 {
+            #if OS == "linux"
+            this.drain_inbox()
+            #end
             this.tick()
             let now = this.now
             let deadline = this.server.deadline_ms

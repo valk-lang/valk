@@ -7,6 +7,9 @@ use thread
 use time
 use signal
 use sync
+#if OS == "linux"
+use coro
+#end
 
 /// A regular HTTP server handler receiving an owned `Request` and returning a `Response`.
 + type RequestHandler (atomic fn(Request)(Response))
@@ -659,6 +662,69 @@ class ServerCounters {
     pad_after: [uint x 8] ({ 0... })
 }
 
+#if OS == "linux"
+class MigratedConn $atomic {
+    fd: i32
+    listener: atomic ServerListenerData
+    next: ?atomic MigratedConn (null)
+}
+
+class WorkerBalanceSlot $atomic {
+    pad_before: [uint x 8] ({ 0... })
+    id: uint (0)
+    last_reqs: uint (0)
+    last_ms: uint (0)
+    inbox_guard: uint (0)
+    inbox_closed: uint (0)
+    inbox_head: ?atomic MigratedConn (null)
+    inbox_tail: ?atomic MigratedConn (null)
+    inbox_waker: ?atomic sync.Waker (null)
+    next: ?atomic WorkerBalanceSlot (null)
+    pad_after: [uint x 8] ({ 0... })
+
+    fn push(fd: i32, listener: atomic ServerListenerData) bool @threadsafe {
+        let node: atomic MigratedConn = .{ fd: fd, listener: listener }
+        coro.spin_acquire(@ref(this.inbox_guard))
+        if this.inbox_closed != 0 {
+            coro.spin_release(@ref(this.inbox_guard))
+            return false
+        }
+        let tail = this.inbox_tail
+        if isset(tail) {
+            tail.next = node
+        } else {
+            this.inbox_head = node
+        }
+        this.inbox_tail = node
+        coro.spin_release(@ref(this.inbox_guard))
+        let waker = this.inbox_waker
+        if isset(waker) : waker.wake()
+        return true
+    }
+
+    fn take_all() ?atomic MigratedConn @threadsafe {
+        coro.spin_acquire(@ref(this.inbox_guard))
+        let head = this.inbox_head
+        this.inbox_head = null
+        this.inbox_tail = null
+        coro.spin_release(@ref(this.inbox_guard))
+        return head
+    }
+
+    fn close_and_take_all() ?atomic MigratedConn @threadsafe {
+        coro.spin_acquire(@ref(this.inbox_guard))
+        this.inbox_closed = 1
+        let head = this.inbox_head
+        this.inbox_head = null
+        this.inbox_tail = null
+        coro.spin_release(@ref(this.inbox_guard))
+        let waker = this.inbox_waker
+        if isset(waker) : waker.wake()
+        return head
+    }
+}
+#end
+
 // State shared by the worker threads of one `start()` call
 class ServerWorkerData {
     listeners: atomic ServerListenerData
@@ -689,6 +755,9 @@ class ServerWorkerData {
     websocket_compression_min_size: uint (WS_COMPRESS_MIN_SIZE)
     // Written by the workers while they serve: kept apart from the settings they read
     counters: atomic ServerCounters (.{})
+    #if OS == "linux"
+    balance_head: ?atomic WorkerBalanceSlot (null)
+    #end
     // Shutdown: `stopping` is polled by the workers, `deadline_ms` says how
     // long in-flight requests may take. Both are written under `mutex`.
     mutex: atomic core.SyncMutex (.new())
@@ -1314,9 +1383,27 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
             }
         }
 
+        #if OS == "linux"
+        let balance_head: ?atomic WorkerBalanceSlot = null
+        if count > 1 {
+            let i = count
+            while i-- > 0 {
+                let waker: ?atomic sync.Waker = sync.Waker.new() !? null
+                balance_head = .{
+                    id: i
+                    inbox_waker: waker
+                    next: balance_head
+                }
+            }
+        }
+        #end
+
         let server: atomic ServerWorkerData = .{
             listeners: listeners_head
             has_plain_listener: has_plain
+            #if OS == "linux"
+            balance_head: balance_head
+            #end
             handler: server_handler_chain(this.handler, this.middlewares)
             direct_handler: this.direct_handler
             static_dirs: static_dirs

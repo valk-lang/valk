@@ -333,4 +333,111 @@ test "TCP: an interrupted direct descriptor ends its pending read" {
 test "IO: io_uring submission space tracks the kernel head across interrupted flushes" {
     assert(io.sq_space_tracks_khead_for_test())
 }
+
+global rebalance_worker_tag: uint (0)
+shared rebalance_next_tag: uint (0)
+
+fn rebalance_test_handler(req: http.Request) http.Response {
+    if rebalance_worker_tag == 0 {
+        rebalance_worker_tag = ++rebalance_next_tag
+    }
+    return http.Response.text("" + rebalance_worker_tag)
+}
+
+fn rebalance_read_body(client: net.TcpConnection) String {
+    client.read_timeout_ms = 2000 * TIME_SCALE
+    let buf = [u8]{ 0 x 512 }
+    let total: uint = 0
+    while total < buf.length {
+        let got = client.read(buf.view(total, buf.length - total)) ! return ""
+        if got == 0 : return ""
+        total += got
+        let s = buf.view(0, total).to_string()
+        let sep = s.index_of("\r\n\r\n") ! continue
+        return s.range(sep + 4, s.bytes)
+    }
+    return ""
+}
+
+fn run_rebalance_test(port: u16, direct: bool) {
+    http.set_rebalance_for_test(50, 10)
+    defer http.set_rebalance_for_test(0, 0)
+    let server = http.Server.new("127.0.0.1", port, rebalance_test_handler)
+    server.direct_descriptors = direct
+    server.reuse_port = true
+    server.idle_timeout_ms = 500
+    let running = co server.start(4)
+    defer stop_http_test_server(server, running)
+    time.sleep_ms(30)
+
+    let clients = Array[net.TcpConnection].new()
+    defer {
+        each clients as c : c.close() ! {}
+    }
+    let owners = Array[String].new()
+    each 0 .. 16 as _ {
+        let c = net.tcp_client("127.0.0.1", port) ! {
+            assert(false)
+            return
+        }
+        clients.append(c)
+        c.write("GET /probe HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+        let tag = rebalance_read_body(c)
+        assert(tag.bytes > 0)
+        owners.append(tag)
+    }
+
+    // Pick a worker that holds at least 3 connections; keep only those busy while the
+    // other workers stay quiet with their idle connections open
+    let busy_tag = ""
+    each owners as tag {
+        let count: uint = 0
+        each owners as other {
+            if other == tag : count++
+        }
+        if count >= 3 {
+            busy_tag = tag
+            break
+        }
+    }
+    assert(busy_tag.bytes > 0)
+
+    let busy = Array[net.TcpConnection].new()
+    each clients as c, idx {
+        if (owners.get(idx) !? "") == busy_tag {
+            busy.append(c)
+        }
+    }
+    assert(busy.length >= 3)
+
+    let moved = false
+    let deadline = time.mono_ms() + 1500 * TIME_SCALE
+    while time.mono_ms() < deadline {
+        each busy as c {
+            c.write("GET /work HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+            let tag = rebalance_read_body(c)
+            assert(tag.bytes > 0)
+            if tag != busy_tag : moved = true
+        }
+        if moved && http.rebalance_migrations_count_for_test() > 0 : break
+        time.sleep_ms(2)
+    }
+
+    if !direct || http.rebalance_direct_supported_for_test() {
+        assert(http.rebalance_migrations_count_for_test() > 0)
+        assert(moved)
+    }
+
+    // Verify all busy connections still answer cleanly after rebalancing
+    each busy as c {
+        c.write("GET /after HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+        let tag = rebalance_read_body(c)
+        assert(tag.bytes > 0)
+    }
+}
+
+test "HTTP: skewed keep-alive connections rebalance across workers" {
+    run_rebalance_test(9358, true)
+    run_rebalance_test(9359, false)
+}
 #end

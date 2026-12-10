@@ -3,6 +3,12 @@ use net
 use fs
 use core
 use time
+#if OS == "linux"
+use ext
+#if URING
+use io
+#end
+#end
 
 // Bodies are read in pieces of this size
 value READ_SIZE (32000)
@@ -87,6 +93,9 @@ class Connection {
     finished: bool (false)
     // Its index in that list
     list_index: uint (0)
+    #if OS == "linux"
+    rebalance_seen_epoch: uint (0)
+    #end
     // The current window of `min_transfer_rate` over a request body: its start, 0 between
     // bodies, and the bytes received in it
     body_window_start: uint (0)
@@ -238,6 +247,17 @@ class Connection {
                         }
                         this.netcon.write("HTTP/1.1 100 Continue\r\n\r\n") ! break
                     }
+                    // Between two requests: hand off active connections when this worker is overloaded
+                    #if OS == "linux"
+                    if input.length == 0 && worker.rebalance_budget > 0 && this.can_migrate() {
+                        if this.answer_pending {
+                            this.answer_pending = false
+                            res.send_bytes(this.netcon) ! break
+                            res.reset()
+                        }
+                        if this.migrate() : return
+                    }
+                    #end
                     // Between two requests: wait without a coroutine where the worker can
                     if input.length == 0 && this.can_park() {
                         if this.answer_pending {
@@ -441,6 +461,14 @@ class Connection {
             res.allow_new_response()
             this.active = false
             this.served = true
+            #if OS == "linux"
+            if this.rebalance_seen_epoch != worker.rebalance_epoch {
+                this.rebalance_seen_epoch = worker.rebalance_epoch
+                worker.rebalance_active++
+            }
+            worker.rebalance_reqs++
+            if (worker.rebalance_reqs & 1023) == 0 : worker.check_rebalance()
+            #end
         }
 
         res.reset()
@@ -629,6 +657,66 @@ class Connection {
         this.idle_since = 0
         return false
     }
+
+    #if OS == "linux"
+    fn can_migrate() bool {
+        let worker = this.worker
+        if worker.rebalance_budget == 0 || worker.server.stopping != 0 || this.rejected || this.finished {
+            return false
+        }
+        if !this.served || this.input.length > 0 || this.res.close || this.reserved_body_size > 0 {
+            return false
+        }
+        if isset(this.netcon.ssl) || isset(this.ws) || isset(this.h2) : return false
+        #if URING
+        if this.netcon.direct && !io.uring_fixed_fd_install : return false
+        if this.uring_polled : return false
+        #end
+        return true
+    }
+
+    fn migrate() bool {
+        let worker = this.worker
+        if worker.rebalance_budget == 0 || worker.server.stopping != 0 || this.finished : return false
+        let target = worker.next_rebalance_target() ?! return false
+        if this.polled : worker.unregister(this)
+        let regular_fd = this.netcon.detach_for_migrate()
+        if regular_fd < 0 : return false
+        if worker.server.stopping != 0 || this.finished {
+            ext.close(regular_fd)
+            this.finish()
+            return true
+        }
+        if !target.push(regular_fd, this.listener) {
+            ext.close(regular_fd)
+            this.finish()
+            return true
+        }
+        if worker.rebalance_budget > 0 : worker.rebalance_budget--
+        #if TEST
+        rebalance_migrations_for_test++
+        #end
+        this.finished = true
+        this.release_body()
+        let size = this.input.size
+        this.context.drop_views(this.input)
+        if this.input.length == 0 && size <= INPUT_POOL_MAX {
+            worker.give_buffer(this.input, worker.spare_inputs, INPUT_POOL_MAX)
+        } else {
+            this.input.release_storage()
+            worker.body_dropped(size)
+        }
+        worker.give_buffer(this.res.output_buffer(), worker.spare_outputs, SEND_WITH_READ_MAX)
+        worker.remove_client(this)
+        let spares = worker.spare_connections
+        if spares.length < SPARE_CONNECTIONS && worker.server.stopping == 0 {
+            this.client_subject = null
+            this.client_certificate_sha256 = null
+            spares.append(this)
+        }
+        return true
+    }
+    #end
 
     fn finish() {
         if this.finished : return
