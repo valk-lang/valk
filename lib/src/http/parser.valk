@@ -20,16 +20,23 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
     let length = input.length
 
     // Header
-    if stage == 0 {
+    while stage == 0 {
+        if pos >= length : throw .incomplete
         context.request_start = pos
-        let index = input.index_of('\r', pos) ! {
+        let lf = input.index_of('\n', pos) ! {
+            // Reject a bare CR (CR followed by a non-LF byte) immediately instead of timing out
+            let cr = input.index_of('\r', pos) !? length
+            if cr + 1 < length : throw .invalid
             if !is_response {
                 // Reject an overlong or non-token method as 400 rather than 431
                 let scan_end = length - pos > 64 ? pos + 64 : length
                 let si = pos
                 while si < scan_end && is_tchar(input[si]) : si++
                 if si < scan_end {
-                    if input[si] != ' ' : throw .invalid
+                    let ch = input[si]
+                    if ch != ' ' && !(si == pos && ch == '\r' && !context.skipped_leading_crlf && si + 1 == length) {
+                        throw .invalid
+                    }
                 } else if length - pos > 64 {
                     throw .invalid
                 }
@@ -38,8 +45,17 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             throw .incomplete
         }
 
-        if index + 1 == length : throw .incomplete
-        if input[index + 1] != '\n' : throw .invalid
+        if lf == pos || input[lf - 1] != '\r' : throw .invalid
+        let index = lf - 1
+
+        // RFC 9112 §2.2: ignore one leading empty CRLF line before the request-line
+        if !is_response && index == pos {
+            if context.skipped_leading_crlf : throw .invalid
+            context.skipped_leading_crlf = true
+            pos = lf + 1
+            context.parsed_index = pos
+            continue
+        }
 
         if is_response {
             if index - pos < 12 : throw .invalid
@@ -47,6 +63,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             if input[pos + 7] < '0' || input[pos + 7] > '9' || input[pos + 8] != ' ' : throw .invalid
             // An HTTP/1.0 server closes the connection unless it says keep-alive
             if input[pos + 7] == '0' : context.http10 = true
+            if !input[pos + 9].is_number() || !input[pos + 10].is_number() || !input[pos + 11].is_number() : throw .invalid
             let status = input.view(pos + 9, 3).to_uint() ! throw .invalid
             if status < 100 || status > 599 : throw .invalid
             let reason = pos + 12
@@ -80,11 +97,37 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             let path_len = space2 - path_offset
             let first_ch = @ptrv(p, u8, path_offset)
             let qmark = space2
+            let empty_abs_path = false
             if path_len == 1 && first_ch == '*' {
                 if method_len != 7 || !input.starts_with("OPTIONS", pos) : throw .invalid
             } else {
-                if first_ch != '/' : throw .invalid
-                let ti = path_offset + 1
+                if first_ch != '/' {
+                    // RFC 9112 §3.2.2: servers MUST accept absolute-form (http:// or https://)
+                    let scheme_len: uint = 0
+                    if path_len >= 8 && input.view(path_offset, 7).equals_ignore_ascii_case("http://") {
+                        scheme_len = 7
+                    } else if path_len >= 9 && input.view(path_offset, 8).equals_ignore_ascii_case("https://") {
+                        scheme_len = 8
+                    } else {
+                        throw .invalid
+                    }
+                    let auth_start = path_offset + scheme_len
+                    let auth_end = auth_start
+                    while auth_end < space2 {
+                        let ch = @ptrv(p, u8, auth_end)
+                        if ch == '/' || ch == '?' : break
+                        auth_end++
+                    }
+                    let auth_len = auth_end - auth_start
+                    if !is_host_value(input.view(auth_start, auth_len)) : throw .invalid
+                    context.absolute_host_start = auth_start
+                    context.absolute_host_len = auth_len
+                    path_offset = auth_end
+                    if path_offset == space2 || @ptrv(p, u8, path_offset) == '?' {
+                        empty_abs_path = true
+                    }
+                }
+                let ti = empty_abs_path ? path_offset : path_offset + 1
                 while ti < space2 {
                     let ch = @ptrv(p, u8, ti)
                     if in_byte_set(ch, TARGET_CHARS_LOW, TARGET_CHARS_HIGH) {
@@ -104,14 +147,14 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             }
 
             context.method = input.view(pos, method_len)
-            context.path = input.view(path_offset, qmark - path_offset)
+            context.path = empty_abs_path ? "/".view(0, 1) : input.view(path_offset, qmark - path_offset)
             if isset(body_limits) {
                 context.max_body_size = resolve_max_body_size(body_limits, max_body_size, context.path)
                 context.has_max_body_size = true
             }
         }
 
-        pos = index + 2
+        pos = lf + 1
         context.parsed_index = pos
 
         stage = 1
@@ -125,16 +168,18 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
 
     // Headers
     while stage == 1 {
-        let index = input.index_of('\r', pos) ! {
+        let lf = input.index_of('\n', pos) ! {
+            let cr = input.index_of('\r', pos) !? length
+            if cr + 1 < length : throw .invalid
             if max_header_size > 0 && input.length - context.request_start > max_header_size : throw .http431
             throw .incomplete
         }
-        if index + 1 == length : throw .incomplete
-        if input[index + 1] != '\n' : throw .invalid
+        if lf == pos || input[lf - 1] != '\r' : throw .invalid
+        let index = lf - 1
 
         if index == pos {
             // End of headers
-            pos = index + 2
+            pos = lf + 1
             if max_header_size > 0 && pos - context.request_start > max_header_size : throw .http431
             context.header_size = pos - context.request_start
             context.parsed_index = pos
@@ -181,12 +226,12 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
         // whitespace check also rejects obsolete line folding.
         @unsafe
         let p = input.data
-        // The name: tchars up to the colon (neither ':' nor CR is one)
+        // The name: tchars up to the colon
         let colon = pos
-        while is_tchar(@ptrv(p, u8, colon)) : colon++
-        if colon == pos || @ptrv(p, u8, colon) != ':' : throw .invalid
+        while colon < index && is_tchar(@ptrv(p, u8, colon)) : colon++
+        if colon == pos || colon >= index || @ptrv(p, u8, colon) != ':' : throw .invalid
         if !is_header_value(input.view(colon + 1, index - colon - 1)) : throw .invalid
-        if max_header_size > 0 && index + 2 - context.request_start > max_header_size : throw .http431
+        if max_header_size > 0 && lf + 1 - context.request_start > max_header_size : throw .http431
 
         // Check certain headers
         let h1 = "content-length"
@@ -198,7 +243,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
         // server answers with an interim 100; curl waits a full second for it
         if !is_response && name_len == 6 && is_header_name(name, "expect") {
             let value_start = colon + 1
-            while value_start < index && input[value_start].is_html_spacing() : value_start++
+            while value_start < index && input[value_start].is_space_or_tab() : value_start++
             let value_len = index - value_start
             while value_len > 0 && input[value_start + value_len - 1].is_space_or_tab() : value_len--
             if input.view(value_start, value_len).equals_ignore_ascii_case("100-continue") : context.expect_continue = true
@@ -206,7 +251,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
         if name_len == h1.bytes {
             if is_header_name(name, h1) {
                 let value_start = colon + 1
-                while value_start < index && input[value_start].is_html_spacing() : value_start++
+                while value_start < index && input[value_start].is_space_or_tab() : value_start++
                 let value_len = index - value_start
                 // Leading and trailing OWS is removed before a field value is read
                 // (RFC 9110 §5.5); to_uint would otherwise reject "5 " outright
@@ -238,7 +283,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 if !is_response && context.http10 : throw .invalid
                 context.has_transfer_encoding = true
                 let value_start = colon + 1
-                while value_start < index && input[value_start].is_html_spacing() : value_start++
+                while value_start < index && input[value_start].is_space_or_tab() : value_start++
                 let value_len = index - value_start
                 while value_len > 0 && input[value_start + value_len - 1].is_space_or_tab() : value_len--
                 let value = input.view(value_start, value_len)
@@ -267,7 +312,17 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 let host_end = index
                 while host_end > host_start && input[host_end - 1].is_space_or_tab() : host_end--
                 let host = input.view(host_start, host_end - host_start)
-                if !is_response && !is_host_value(host) : throw .invalid
+                if !is_response {
+                    if context.absolute_host_len > 0 {
+                        // RFC 9112 §3.2.2: authority comes from absolute-form; allow empty Host,
+                        // reject a non-empty Host that disagrees with the target authority
+                        if host.length > 0 && !host.equals_ignore_ascii_case(input.view(context.absolute_host_start, context.absolute_host_len)) {
+                            throw .invalid
+                        }
+                    } else if !is_host_value(host) {
+                        throw .invalid
+                    }
+                }
                 context.has_host = true
             }
         } else if name_len == h4.bytes {
@@ -276,7 +331,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             }
         }
 
-        pos = index + 2
+        pos = lf + 1
         context.parsed_index = pos
     }
 
@@ -296,18 +351,24 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 // a blank line of their own. They are skipped, not stored.
                 if context.chunk_trailers {
                     while true {
-                        let t = input.index_of('\r', pos) ! {
-                            input.index_of('\n', pos) -> _ : throw .invalid
+                        let lf = input.index_of('\n', pos) ! {
+                            let cr = input.index_of('\r', pos) !? input.length
+                            if cr + 1 < input.length : throw .invalid
                             // A trailer line that never ends must not grow the input forever
                             if max_header_size > 0 && (context.header_size >= max_header_size || input.length - context.trailer_start > max_header_size - context.header_size) : throw .http431
                             throw .incomplete
                         }
-                        if t + 1 >= input.length : throw .incomplete
-                        if input[t + 1] != '\n' : throw .invalid
-                        // A bare LF would end the line for a front-end that is lenient about it
-                        if !is_header_value(input.view(pos, t - pos)) : throw .invalid
+                        if lf == pos || input[lf - 1] != '\r' : throw .invalid
+                        let t = lf - 1
                         let is_last = t == pos
-                        pos = t + 2
+                        if !is_last {
+                            // RFC 9112 §7.1.2: trailer-section = *( field-line CRLF )
+                            let colon = pos
+                            while colon < t && is_tchar(input[colon]) : colon++
+                            if colon == pos || colon >= t || input[colon] != ':' : throw .invalid
+                            if !is_header_value(input.view(colon + 1, t - colon - 1)) : throw .invalid
+                        }
+                        pos = lf + 1
                         context.parsed_index = pos
                         let trailer_size = pos - context.trailer_start
                         if max_header_size > 0 && (context.header_size >= max_header_size || trailer_size > max_header_size - context.header_size) : throw .http431
@@ -318,19 +379,17 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                 // Read length line
                 let chlen = context.chunk_bytes
                 if chlen == 0 {
-                    let index = input.index_of('\r', pos) ! {
-                        input.index_of('\n', pos) -> _ : throw .invalid
+                    let lf = input.index_of('\n', pos) ! {
+                        let cr = input.index_of('\r', pos) !? input.length
+                        if cr + 1 < input.length : throw .invalid
                         // Nor may a chunk size line, whatever extensions it carries
                         if input.length - pos > CHUNK_LINE_LIMIT : throw .invalid
                         chunked_clear(input, context, keep, pos)
                         throw .incomplete
                     }
+                    if lf == pos || input[lf - 1] != '\r' : throw .invalid
+                    let index = lf - 1
                     if index - pos > CHUNK_LINE_LIMIT : throw .invalid
-                    if index + 1 >= input.length {
-                        chunked_clear(input, context, keep, pos)
-                        throw .incomplete
-                    }
-                    if input[index + 1] != '\n' : throw .invalid
                     let line = input.view(pos, index - pos)
                     if !is_header_value(line) : throw .invalid
                     // Validate chunk extensions per RFC 9112 §7.1.1 before stripping them
@@ -354,7 +413,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
                     }
                     context.body_expected = expected
 
-                    pos = index + 2
+                    pos = lf + 1
                     context.parsed_index = pos
                     // Live length: a previous chunk in this same call already
                     // cleared its bytes, so the snapshot is too long
