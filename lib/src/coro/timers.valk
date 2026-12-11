@@ -93,9 +93,142 @@ fn cb_timer_down(index: uint, timer: CallbackTimer) {
     timer.slot = index + 1
 }
 
-fn run_cb_timers() {
-    if cb_timers.length == 0 : return
+fn has_cb_timers() bool $inline {
+    return cb_timers.length > 0 || local_timer_heap.length > 0
+}
+
+// Per-thread pooled one-shot callback timers with a raw-pointer min-heap (zero GC barriers on sift)
+global local_timer_slots: Array[LocalTimer] (.new(16))
+global local_timer_free: Array[uint] (.new(16))
+global local_timer_heap: Array[ptr] (.new(16))
+
+class LocalTimer {
+    deadline_ns: uint (0)
+    heap_slot: uint (0)
+    slot_id: uint (0)
+    gen: uint (1)
+    cb: ?fn()() (null)
+}
+
+fn local_timer_start(delay_ms: uint, cb: fn()()) (uint, uint) {
     let now = time.mono_ns()
+    let delay_ns = delay_ms > (uint.$max - now) / 1_000_000 ? uint.$max - now : delay_ms * 1_000_000
+    let free_id = local_timer_free.pop_last() !? uint.$max
+    let found = free_id != uint.$max ? (local_timer_slots.get(free_id) !? null) : null
+    let timer: LocalTimer = @undefined
+    if isset(found) {
+        timer = found
+    } else {
+        timer = LocalTimer { slot_id: local_timer_slots.length }
+        local_timer_slots.append(timer)
+    }
+    timer.deadline_ns = now + delay_ns
+    timer.cb = cb
+    timer.gen++
+    local_timer_insert(timer)
+    return (timer.slot_id, timer.gen)
+}
+
+fn local_timer_cancel(slot_id: uint, gen: uint) {
+    let timer = local_timer_slots.get(slot_id) ! return
+    if timer.gen != gen || timer.heap_slot == 0 : return
+    local_timer_remove(timer)
+    timer.cb = null
+    timer.gen++
+    local_timer_free.append(slot_id)
+}
+
+fn local_timer_insert(timer: LocalTimer) {
+    @unsafe
+    local_timer_heap.append(timer.@cast(ptr))
+    local_timer_up(local_timer_heap.length - 1, timer)
+}
+
+fn local_timer_remove(timer: LocalTimer) {
+    let slot = timer.heap_slot
+    if slot == 0 : return
+    timer.heap_slot = 0
+    let last_p = local_timer_heap.pop_last() ! return
+    let last = last_p.@cast(LocalTimer)
+    if last == timer : return
+    local_timer_down(local_timer_up(slot - 1, last), last)
+}
+
+fn local_timer_up(index: uint, timer: LocalTimer) uint {
+    @unsafe
+    let deadline = timer.deadline_ns
+    while index > 0 {
+        let above = (index - 1) >> 1
+        let parent_p = local_timer_heap.get(above) ! break
+        let parent = parent_p.@cast(LocalTimer)
+        if parent.deadline_ns <= deadline : break
+        local_timer_heap.set(index, parent_p) _
+        parent.heap_slot = index + 1
+        index = above
+    }
+    local_timer_heap.set(index, timer.@cast(ptr)) _
+    timer.heap_slot = index + 1
+    return index
+}
+
+fn local_timer_down(index: uint, timer: LocalTimer) {
+    @unsafe
+    let deadline = timer.deadline_ns
+    let len = local_timer_heap.length
+    while true {
+        let below = (index << 1) + 1
+        if below >= len : break
+        let child_p = local_timer_heap.get(below) ! break
+        let child = child_p.@cast(LocalTimer)
+        let right = below + 1
+        if right < len {
+            let other_p = local_timer_heap.get(right) !? child_p
+            let other = other_p.@cast(LocalTimer)
+            if other.deadline_ns < child.deadline_ns {
+                child = other
+                child_p = other_p
+                below = right
+            }
+        }
+        if deadline <= child.deadline_ns : break
+        local_timer_heap.set(index, child_p) _
+        child.heap_slot = index + 1
+        index = below
+    }
+    local_timer_heap.set(index, timer.@cast(ptr)) _
+    timer.heap_slot = index + 1
+}
+
+value LOCAL_TIMER_BATCH (16)
+
+fn run_cb_timers(max_local: uint (LOCAL_TIMER_BATCH)) bool {
+    if cb_timers.length == 0 && local_timer_heap.length == 0 : return false
+    let now = time.mono_ns()
+    let ran: uint = 0
+    let more_local = false
+    while local_timer_heap.length > 0 {
+        let top_p = local_timer_heap.get(0) ! break
+        let timer = top_p.@cast(LocalTimer)
+        if timer.deadline_ns > now {
+            now = time.mono_ns()
+            if timer.deadline_ns > now : break
+        }
+        if ran >= max_local {
+            more_local = true
+            break
+        }
+        timer.heap_slot = 0
+        let last_p = local_timer_heap.pop_last() ! break
+        if local_timer_heap.length > 0 {
+            local_timer_down(0, last_p.@cast(LocalTimer))
+        }
+        let cb = timer.cb
+        timer.cb = null
+        timer.gen++
+        local_timer_free.append(timer.slot_id)
+        ran++
+        if isset(cb) : cb()
+    }
     while cb_timers.length > 0 {
         let timer = cb_timers.get(0) ! break
         if atomic_load(timer.active) == 0 {
@@ -132,23 +265,35 @@ fn run_cb_timers() {
             }
         }
     }
+    return more_local
 }
 
 fn cb_timer_wait_ns(now: uint) uint {
+    let best: uint = uint.$max
+    if local_timer_heap.length > 0 {
+        let top_p = local_timer_heap.get(0) !? null
+        if isset(top_p) {
+            let dl = top_p.@cast(LocalTimer).deadline_ns
+            if dl <= now : return 0
+            best = dl - now
+        }
+    }
     while cb_timers.length > 0 {
-        let top = cb_timers.get(0) ! return uint.$max
+        let top = cb_timers.get(0) ! break
         if atomic_load(top.active) == 0 {
             cb_timer_remove(top)
             continue
         }
         if top.deadline_ns <= now : return 0
-        return top.deadline_ns - now
+        let rem = top.deadline_ns - now
+        if rem < best : best = rem
+        break
     }
-    return uint.$max
+    return best
 }
 
 fn cb_timer_wait_ms() uint {
-    if cb_timers.length == 0 : return uint.$max
+    if cb_timers.length == 0 && local_timer_heap.length == 0 : return uint.$max
     let rem = cb_timer_wait_ns(time.mono_ns())
     if rem == uint.$max : return uint.$max
     if rem == 0 : return 0
@@ -156,6 +301,15 @@ fn cb_timer_wait_ms() uint {
 }
 
 fn cb_timers_clear() {
+    while local_timer_heap.length > 0 {
+        let top_p = local_timer_heap.pop_last() ! break
+        let timer = top_p.@cast(LocalTimer)
+        timer.heap_slot = 0
+        timer.cb = null
+        timer.gen++
+    }
+    local_timer_free.clear()
+    local_timer_slots.clear()
     while cb_timers.length > 0 {
         let timer = cb_timers.pop_last() ! break
         timer.slot = 0

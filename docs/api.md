@@ -4021,6 +4021,16 @@ type RequestHandler (atomic fn(Request)(Response))
 ```
 
 ```js
+// Handle returned by `ResponseWriter.defer()` for completing a response asynchronously on the worker's event loop without holding a coroutine stack while waiting.
++ struct PendingResponse {
+    // Cancels the deferred response if it has not been sent yet.
+    + fn cancel() void
+    // Sends the deferred response. Subsequent calls after the first are ignored.
+    + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+}
+```
+
+```js
 // A request passed to a server handler.
 + class Request {
     // The SHA-256 fingerprint of that certificate as 64 lowercase hex characters; `null` when the client sent none.
@@ -4175,6 +4185,8 @@ type RequestHandler (atomic fn(Request)(Response))
 
     // Returns the reason phrase for `code`, such as `Bad Request`.
     + static fn code_name(code: u16) String
+    // Defers sending this response until the returned `PendingResponse` is completed, releasing the serving coroutine immediately (e.g. for `sync.delay` or async callbacks).
+    + fn defer() PendingResponse
     // Responds with status `code`, `content_type` and `body`.
     + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
     // Responds with status `code` and the file at `path`; responds 404 when it cannot be opened.
@@ -5895,6 +5907,8 @@ type c_long (int)
 ```js
 // Returns a channel that receives `true` once, `ms` milliseconds from now.
 + fn after(ms: uint) Channel[bool] !SyncError
+// Schedules `cb` to run once on the calling thread's event loop after `ms` milliseconds, without holding a coroutine stack while waiting.
++ fn delay(ms: uint, cb: fn()()) Delay
 // Waits until one of `channels` has a value to receive or is closed, and returns its index.
 + fn select(channels: Array[Selectable], timeout_ms: uint (0), cancel: ?CancelToken (null)) uint !SyncError
 // Returns a `Ticker` whose channel receives every `interval_ms` milliseconds until `stop`.
@@ -5994,6 +6008,14 @@ type c_long (int)
     + fn signal() void
     // Releases `mutex`, waits for `signal` or `broadcast`, and re-acquires `mutex` before returning.
     + fn wait(mutex: atomic Mutex, timeout_ms: uint (0)) void !SyncError
+}
+```
+
+```js
+// A handle to a one-shot callback timer created by `delay`.
++ struct Delay {
+    // Cancels the pending callback if it has not fired yet. Must be called on the same thread.
+    + fn cancel() void
 }
 ```
 

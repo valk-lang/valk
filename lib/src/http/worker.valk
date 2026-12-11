@@ -339,6 +339,10 @@ class Worker {
     spare_input_objs: Array[ByteBuffer] (.{})
     spare_contexts: Array[Context] (.{})
     spare_writers: Array[ResponseWriter] (.{})
+    spare_pending: Array[PendingSlot] (.{})
+    inline_input: ?ByteBuffer (null)
+    inline_context: ?Context (null)
+    inline_res: ?ResponseWriter (null)
     spare_input_bytes: uint (0)
     spare_output_bytes: uint (0)
     avg_input_size: uint (HEAD_READ_SIZE)
@@ -387,6 +391,13 @@ class Worker {
     // Plain WebSocket connections use io_uring multishot recv + async send through `side`
     uring_ws: bool (false)
     uring_tls: bool (false)
+    #if OS == "linux"
+    watch_parked_gen: uint (0)
+    inline_http_conn: ?Connection (null)
+    inline_epoll_buf: ?ptr (null)
+    inline_epoll_idx: uint (0)
+    inline_epoll_count: uint (0)
+    #end
     #if URING
     side: ?coro.SideChannel (null)
     ws_sends: Array[WsSendSlot] (.{})
@@ -755,6 +766,10 @@ class Worker {
             pooled.in_parked_list = false
             pooled.read_size = HEAD_READ_SIZE
             pooled.active = false
+            pooled.deferred = false
+            pooled.deferred_flush = false
+            pooled.deferred_close_after = false
+            pooled.deferred_raw_out = null
             pooled.rejected = rejected
             pooled.finished = false
             pooled.list_index = 0
@@ -896,6 +911,10 @@ class Worker {
         this.spare_input_objs.clear()
         this.spare_contexts.clear()
         this.spare_writers.clear()
+        this.spare_pending.clear()
+        this.inline_input = null
+        this.inline_context = null
+        this.inline_res = null
         this.spare_input_bytes = 0
         this.spare_output_bytes = 0
         this.spare_connections.clear()
@@ -1001,7 +1020,7 @@ class Worker {
         let i = this.parked_list.length
         while i-- > 0 {
             let connection = this.parked_at(i) ?! continue
-            if isset(connection.ws) : continue
+            if isset(connection.ws) || connection.deferred || !connection.parked : continue
             let since = connection.idle_since
             if since > 0 && (!isset(victim) || since < victim.idle_since) : victim = connection
         }
@@ -1144,7 +1163,439 @@ class Worker {
         out.release_storage()
     }
 
+    fn take_pending() PendingSlot {
+        return this.spare_pending.pop_last() !? PendingSlot {}
+    }
+
+    fn give_pending(p: PendingSlot) {
+        if this.spare_pending.length < SPARE_STATE_MAX : this.spare_pending.append(p)
+    }
+
+    fn get_inline_input(min_size: uint (HEAD_READ_SIZE)) ByteBuffer {
+        let existing = this.inline_input
+        if isset(existing) {
+            existing.clear()
+            if existing.size < min_size : existing.reserve(min_size)
+            return existing
+        }
+        let buf = this.take_input_obj(min_size)
+        this.inline_input = buf
+        return buf
+    }
+
+    fn get_inline_context(input: ByteBuffer) Context {
+        let existing = this.inline_context
+        if isset(existing) {
+            existing.parsed_index = 0
+            return existing
+        }
+        let ctx = this.take_context(input)
+        this.inline_context = ctx
+        return ctx
+    }
+
+    fn get_inline_res(listener: atomic ServerListenerData) ResponseWriter {
+        let existing = this.inline_res
+        if isset(existing) {
+            existing.alt_svc = listener.alt_svc
+            return existing
+        }
+        let server = this.server
+        let rw = this.take_writer()
+        rw.compress = server.compress
+        rw.compress_level = server.compress_level
+        rw.websocket_compression = server.websocket_compression
+        rw.alt_svc = listener.alt_svc
+        rw.stop = server.stop
+        this.inline_res = rw
+        return rw
+    }
+
+    fn wake_deferred_flush(connection: Connection) {
+        if connection.in_parked_list {
+            this.unlink(connection)
+            this.link(connection, false)
+        }
+        #if OS == "linux"
+        this.ready.push_back(connection)
+        this.dispatch_ready()
+        #else
+        co connection.flush_deferred()
+        #end
+    }
+
     #if OS == "linux"
+    fn wants_uring_park(connection: Connection) bool $inline {
+        #if URING
+        return connection.netcon.direct
+            || (this.uring_ws && isset(connection.ws) && !isset(connection.netcon.ssl))
+            || (this.uring_tls && !isset(connection.ws) && (!isset(connection.netcon.ssl) || connection.netcon.ssl_is_tls13()))
+        #else
+        return false
+        #end
+    }
+
+    // Re-parks a connection that is already in `parked_list` without unlink/link or pool churn.
+    fn repark_inline(connection: Connection, now: uint, force_park: bool (false)) bool {
+        if this.server.stopping != 0 || !this.parking : return false
+        if !force_park && !connection.can_park() : return false
+        let ssl = connection.netcon.ssl
+        if isset(ssl) && ssl.has_pending() : return false
+        #if URING
+        if this.wants_uring_park(connection) {
+            if connection.input_signaled : return false
+            if connection.slot + 1 >= (1 << SLOT_BITS) : return false
+            if !connection.polled {
+                let ring: uint = connection.netcon.direct ? connection.netcon.direct_ring : 0
+                let direct = connection.netcon.direct
+                if !io.recv_select(ring, connection.fd, direct, this.poll_payload(connection.slot)) : return false
+                connection.polled = true
+                connection.uring_polled = true
+            }
+        } else {
+            if connection.input_signaled || isset(ssl) {
+                let entry = ext.libc_pollfd { fd: connection.fd, events: ext.POLLIN.to(i16), revents: 0 }
+                if ext.poll(@ref(entry), 1, 0) != 0 {
+                    connection.input_signaled = true
+                    return false
+                }
+                connection.input_signaled = false
+            }
+            if !connection.polled {
+                if !this.ensure_epoll() : return false
+                let events: u32 = io.EPOLLIN | io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP | io.EPOLLET
+                if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, connection.fd, events, connection.slot) != 0 : return false
+                connection.polled = true
+            }
+        }
+        #else
+        if connection.input_signaled || isset(ssl) {
+            let entry = ext.libc_pollfd { fd: connection.fd, events: ext.POLLIN.to(i16), revents: 0 }
+            if ext.poll(@ref(entry), 1, 0) != 0 {
+                connection.input_signaled = true
+                return false
+            }
+            connection.input_signaled = false
+        }
+        if !connection.polled {
+            if !this.ensure_epoll() : return false
+            let events: u32 = io.EPOLLIN | io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP | io.EPOLLET
+            if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, connection.fd, events, connection.slot) != 0 : return false
+            connection.polled = true
+        }
+        #end
+        let timeout = connection.served ? this.server.idle_timeout_ms : this.server.header_timeout_ms
+        let dl = timeout == 0 ? 0 : now.checked_add(timeout) !? uint.$max
+        connection.head_started = 0
+        connection.idle_since = now
+        connection.deadline_ms = dl
+        connection.active = false
+        connection.parked = true
+        connection.read_size = WOKEN_READ_SIZE
+        if connection.in_parked_list {
+            this.parked_list.set(connection.list_index, Parked { slot: connection.slot, deadline_ms: dl }) _
+            if dl > 0 && (this.min_parked_deadline == 0 || dl < this.min_parked_deadline) {
+                this.min_parked_deadline = dl
+            }
+        }
+        return true
+    }
+
+    // Serves a single complete keep-alive HTTP/1.1 request directly on the watcher coroutine,
+    // avoiding unlink/link, ready queue, serve_loop wakeup, and pool churn. Returns false when
+    // the request needs full `Connection.serve()` (incomplete, pipelined, body, close, HTTP/1.0).
+    fn try_serve_parked_inline(connection: Connection, input: ByteBuffer, context: Context, res: ResponseWriter, now: uint, use_uring: bool) bool {
+        let server = this.server
+        parse_http(input, context, false, server.max_request_header_size, server.max_request_body_size, server.body_limits, false) ! {
+            context.reset()
+            context.parsed_index = 0
+            context.drop_views(input)
+            return false
+        }
+        if context.parsed_index < input.length || !context.keep_alive || context.http10
+            || context.body_expected > 0 || context.chunked || context.expect_continue {
+            context.reset()
+            context.parsed_index = 0
+            context.drop_views(input)
+            return false
+        }
+        if now - this.last_sweep >= this.sweep_interval_ms() : refresh_date_header()
+        let prev_idle = connection.idle_since
+        connection.last_gap_ms = prev_idle > 0 && now >= prev_idle ? now - prev_idle : uint.$max
+        connection.parked = false
+        connection.active = true
+        connection.head_started = 0
+        connection.idle_since = 0
+        connection.deadline_ms = 0
+
+        context.peer_address = connection.peer_address
+        res.allow_new_response()
+        res.close = false
+        res.keep_alive = false
+        res.head = context.method.equals("HEAD")
+        res.request_context = context
+        res.h1_conn = connection
+        res.deferred = false
+        res.pending_slot = null
+
+        let self_coro = coro.current_coro.@cast(coro.Coro)
+        this.inline_http_conn = connection
+        #if URING
+        self_coro.on_yield_fn = use_uring ? worker_watch_direct_on_yield : worker_watch_parked_on_yield
+        #else
+        self_coro.on_yield_fn = worker_watch_parked_on_yield
+        #end
+        self_coro.on_yield_arg = this.@cast(ptr)
+
+        let is_file = false
+        let path_str: ?String = null
+        if isset(server.static_dirs) && context.path.length > 0 && static_dirs_may_match(server.static_dirs, context.path) {
+            let found = static_file_view(server.static_dirs, context.path, server.static_watch)
+            if isset(found) {
+                if found.redirect {
+                    let p = context.path.to_string()
+                    path_str = p
+                    let q = context.query_string.length == 0 ? "" : context.query_string.to_string()
+                    res.send_response(Response.redirect(static_redirect_location(p, q), 301))
+                } else : res.send_file_as(found.path, found.info, null, null, 200, found.cached, found.watched)
+                is_file = true
+            }
+        }
+        if !is_file {
+            let direct_handler = server.direct_handler
+            if isset(direct_handler) {
+                let req = RequestView {
+                    method: context.method
+                    path: context.path
+                    query_string: context.query_string
+                    body: context.body_data
+                    header_data: context.header_data
+                    peer_address: connection.peer_address
+                    client_subject: connection.client_subject
+                    client_certificate_sha256: connection.client_certificate_sha256
+                }
+                direct_handler(&req, res)
+                if !res.responded && !res.deferred {
+                    connection.send_error(400, res)
+                }
+            } else {
+                let request = Request {
+                    method: http_method_string(context.method)
+                    path: path_str ?? context.path.to_string()
+                    header_data: context.header_data.length == 0 ? "" : context.header_data.to_string()
+                    query_string: context.query_string.length == 0 ? "" : context.query_string.to_string()
+                    body_data: context.body
+                    peer_address: connection.peer_address
+                    client_subject: connection.client_subject
+                    client_certificate_sha256: connection.client_certificate_sha256
+                }
+                let resp = server.handler(request)
+                res.send_response(resp)
+            }
+        }
+        res.h1_conn = null
+
+        let yielded = !isset(self_coro.on_yield_fn)
+        if res.deferred {
+            if !yielded {
+                self_coro.on_yield_fn = null
+                self_coro.on_yield_arg = null
+                this.inline_http_conn = null
+            }
+            let pending = res.pending_slot
+            if isset(pending) : pending.writer = null
+            context.reset()
+            context.parsed_index = 0
+            context.drop_views(input)
+            input.clear()
+            res.reset()
+            connection.deferred = true
+            connection.active = true
+            connection.parked = false
+            connection.deadline_ms = 0
+            if connection.in_parked_list {
+                this.parked_list.set(connection.list_index, Parked { slot: connection.slot, deadline_ms: 0 }) _
+            }
+            if yielded : connection.release_io_state()
+            return true
+        }
+
+        // WebSocket upgrades on a reused keep-alive connection detach from the watcher
+        if isset(res.websocket_handler) || isset(res.websocket_on_message) {
+            if !yielded {
+                self_coro.on_yield_fn = null
+                self_coro.on_yield_arg = null
+                #if URING
+                if use_uring : this.watch_direct_yielded()
+                else : this.watch_parked_yielded()
+                #else
+                this.watch_parked_yielded()
+                #end
+            }
+            this.finish_inline_ws_upgrade(connection, input, context, res)
+            return true
+        }
+
+        context.reset()
+        context.parsed_index = 0
+        context.drop_views(input)
+        input.clear()
+
+        let send_ok = true
+        res.send_bytes(connection.netcon) ! { send_ok = false }
+        if !yielded && !isset(self_coro.on_yield_fn) {
+            yielded = true
+        } else if !yielded {
+            self_coro.on_yield_fn = null
+            self_coro.on_yield_arg = null
+            this.inline_http_conn = null
+        }
+
+        let should_close = !send_ok || res.close || server.stopping != 0
+        res.reset()
+        connection.active = false
+        if should_close {
+            connection.finish()
+            return true
+        }
+        if !isset(connection.netcon.ssl) {
+            if connection.rebalance_seen_epoch != this.rebalance_epoch {
+                connection.rebalance_seen_epoch = this.rebalance_epoch
+                this.rebalance_active++
+            }
+            this.rebalance_reqs++
+            if (this.rebalance_reqs & 255) == 0 : this.check_rebalance()
+            if this.rebalance_budget > 0 && connection.can_migrate() {
+                if connection.migrate() : return true
+            }
+        }
+        if yielded {
+            res.allow_new_response()
+            connection.serve()
+            return true
+        }
+        if this.repark_inline(connection, now, false) : return true
+        if connection.in_parked_list {
+            this.unlink(connection)
+            this.link(connection, false)
+        }
+        connection.woken = false
+        this.ready.push_back(connection)
+        return true
+    }
+
+    fn finish_inline_ws_upgrade(connection: Connection, input: ByteBuffer, context: Context, res: ResponseWriter) {
+        let server = this.server
+        let ws_handler = res.websocket_handler
+        if isset(ws_handler) {
+            res.websocket_handler = null
+            res.send_bytes(connection.netcon) ! {
+                connection.finish()
+                return
+            }
+            let deflate_bits = res.websocket_deflate_bits
+            let protocol = res.websocket_protocol
+            res.reset()
+            let leftover = context.parsed_index
+            let socket = WebSocket.from_server(connection.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
+            socket.async_worker = this
+            socket.deflate_level = server.websocket_compression_level
+            socket.deflate_min_size = server.websocket_compression_min_size
+            connection.release_body()
+            input.clear()
+            connection.release_io_state()
+            connection.active = false
+            ws_handler(socket)
+            socket.abandon()
+            connection.finish()
+            return
+        }
+        let ws_on_msg = res.websocket_on_message
+        if isset(ws_on_msg) {
+            let ws_on_open = res.websocket_on_open
+            let ws_on_close = res.websocket_on_close
+            res.websocket_on_message = null
+            res.websocket_on_open = null
+            res.websocket_on_close = null
+            res.send_bytes(connection.netcon) ! {
+                connection.finish()
+                return
+            }
+            let deflate_bits = res.websocket_deflate_bits
+            let protocol = res.websocket_protocol
+            res.reset()
+            let leftover = context.parsed_index
+            let socket = WebSocket.from_server(connection.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
+            socket.async_worker = this
+            socket.deflate_level = server.websocket_compression_level
+            socket.deflate_min_size = server.websocket_compression_min_size
+            connection.release_body()
+            input.clear()
+            connection.release_io_state()
+            connection.ws = socket
+            connection.ws_on_message = ws_on_msg
+            connection.ws_on_close = ws_on_close
+            connection.active = false
+            if isset(ws_on_open) : ws_on_open(socket)
+            connection.serve_ws()
+        }
+    }
+
+    fn detach_inline_http_conn() {
+        let hconn = this.inline_http_conn
+        if isset(hconn) {
+            this.inline_http_conn = null
+            hconn.input = this.inline_input
+            hconn.context = this.inline_context
+            hconn.res = this.inline_res
+            this.inline_input = null
+            this.inline_context = null
+            this.inline_res = null
+            if hconn.in_parked_list {
+                this.unlink(hconn)
+                this.link(hconn, false)
+            }
+        }
+    }
+
+    fn watch_parked_yielded() {
+        this.detach_inline_http_conn()
+        let base = this.inline_epoll_buf
+        let idx = this.inline_epoll_idx
+        let count = this.inline_epoll_count
+        this.inline_epoll_buf = null
+        this.inline_epoll_idx = 0
+        this.inline_epoll_count = 0
+        if isset(base) && idx < count {
+            let now: uint = 0
+            while idx < count {
+                let event = base + idx * io.EPOLL_EVENT_SIZE
+                let events = event.read_u32_le()
+                let slot = (event + io.EPOLL_DATA_OFFSET).read_uint_le()
+                idx++
+                if slot == uint.$max : continue
+                if slot == STATIC_WATCH_SLOT {
+                    let sw = this.server.static_watch
+                    if isset(sw) : sw.drain()
+                    continue
+                }
+                let connection = (this.parked.get(slot) !? null) ?! continue
+                if connection.uring_polled : continue
+                if events & (io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP) != 0 : connection.input_signaled = true
+                if !connection.parked {
+                    connection.input_signaled = true
+                    continue
+                }
+                if now == 0 : now = time.mono_ms()
+                this.wake(connection, now)
+            }
+        }
+        if this.ready.length > 0 : this.dispatch_ready()
+        this.watch_parked_gen++
+        let gen = this.watch_parked_gen
+        co this.watch_parked(gen)
+    }
+
     fn ensure_epoll() bool {
         if this.epoll_fd >= 0 : return true
         this.epoll_fd = ext.epoll_create1(io.EPOLL_CLOEXEC)
@@ -1175,7 +1626,7 @@ class Worker {
         #if URING
         let use_uring = connection.netcon.direct
             || (this.uring_ws && isset(connection.ws) && !isset(connection.netcon.ssl))
-            || (this.uring_tls && !isset(connection.ws) && connection.netcon.ssl_is_tls13())
+            || (this.uring_tls && !isset(connection.ws) && (!isset(connection.netcon.ssl) || connection.netcon.ssl_is_tls13()))
         if use_uring {
             // Checking through the ring would yield while the connection counts as parked, and
             // a wake meanwhile would serve it twice: it reads on its coroutine instead
@@ -1226,20 +1677,21 @@ class Worker {
 
     // Wakes parked connections as their descriptors become readable, on its own coroutine;
     // the parked connections hold none
-    fn watch_parked() {
+    fn watch_parked(my_gen: uint (0)) {
         @unsafe
         let buffer: [u8 x (io.EPOLL_EVENT_SIZE * WATCH_BATCH)] = @undefined
         let base = @ref(buffer[0]).@cast(ptr)
         let wait_ms: uint = this.watch_efd >= 0 ? 0 : WATCH_POLL_MS
-        while !this.ended {
+        while !this.ended && my_gen == this.watch_parked_gen {
             let ready = io.await_fd(this.epoll_fd, true, false, wait_ms)
-            if this.ended : break
+            if this.ended || my_gen != this.watch_parked_gen : break
             if ready.is_timeout() : continue
             if !ready.is_readable() : continue
             let count = ext.epoll_wait(this.epoll_fd, base, WATCH_BATCH, 0)
             let now: uint = 0
             let i = 0
             let woken: uint = 0
+            let inline_served: uint = 0
             let ws_woke: uint = 0
             while i < count {
                 // Both Linux targets are little-endian; packed event data may be unaligned
@@ -1256,32 +1708,69 @@ class Worker {
                 let connection = (this.parked.get(slot) !? null) ?! continue
                 if connection.uring_polled : continue
                 // The client's end gets no later edge, and a read of its last request stops before it
-                if events & (io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP) != 0 : connection.input_signaled = true
+                let closed_edge = (events & (io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP)) != 0
+                if closed_edge : connection.input_signaled = true
                 if !connection.parked {
                     // Input for a busy connection: its next park checks for it
                     connection.input_signaled = true
                     continue
                 }
                 if now == 0 : now = time.mono_ms()
+                // Inline fast path for plain keep-alive HTTP/1.1 requests: avoids ready queue and serve_loop switch
+                if !closed_edge && !isset(connection.ws) && !isset(connection.h2) && !isset(connection.netcon.ssl)
+                    && connection.served && !connection.rejected && this.server.stopping == 0 && !this.over_memory() {
+                    let inp = this.get_inline_input(HEAD_READ_SIZE)
+                    let got = ext.recv(connection.fd, inp.data, HEAD_READ_SIZE, ext.MSG_DONTWAIT)
+                    if got < 0 {
+                        let err = ext.get_errno()
+                        if err == ext.EAGAIN : continue
+                    } else if got > 0 {
+                        inp.skip(got.to(uint))
+                        if got.to(uint) == HEAD_READ_SIZE : connection.input_signaled = true
+                        let ctx = this.get_inline_context(inp)
+                        let rw = this.get_inline_res(connection.listener)
+                        this.inline_epoll_buf = base
+                        this.inline_epoll_idx = i.to(uint)
+                        this.inline_epoll_count = count.to(uint)
+                        let handled = this.try_serve_parked_inline(connection, inp, ctx, rw, now, false)
+                        this.inline_epoll_buf = null
+                        if handled {
+                            if my_gen != this.watch_parked_gen : return
+                            inline_served++
+                            if this.ready.length > 0 : woken++
+                            continue
+                        }
+                        // Incomplete/pipelined/close/body request: transfer read bytes and wake serve_loop
+                        let c_in = connection.take_input(inp.length)
+                        c_in.reserve(inp.length)
+                        mem.copy_bytes(inp.data, c_in.view_spare(inp.length).data, inp.length)
+                        c_in.skip(inp.length)
+                        connection.recv_bytes = inp.length
+                        inp.clear()
+                    }
+                }
                 if isset(connection.ws) : ws_woke++
                 woken++
                 this.wake(connection, now)
             }
-            if woken > 0 {
+            if woken > 0 || this.ready.length > 0 {
                 this.dispatch_ready()
-                if ws_woke == 0 : this.batch_wait(woken, now)
             }
+            let total_woken = woken + inline_served
+            if total_woken > 0 && ws_woke == 0 : this.batch_wait(total_woken, now)
         }
-        if this.watch_efd >= 0 {
-            io.close(this.watch_efd) ! {}
-            this.watch_efd = -1
-        }
-        io.close(this.epoll_fd) ! {}
-        this.epoll_fd = -1
-        // The worker ended: the waiting serving coroutines end too
-        while true {
-            let idle = this.idle_servers.pop_last() ! break
-            coro.schedule(idle)
+        if my_gen == this.watch_parked_gen {
+            if this.watch_efd >= 0 {
+                io.close(this.watch_efd) ! {}
+                this.watch_efd = -1
+            }
+            io.close(this.epoll_fd) ! {}
+            this.epoll_fd = -1
+            // The worker ended: the waiting serving coroutines end too
+            while true {
+                let idle = this.idle_servers.pop_last() ! break
+                coro.schedule(idle)
+            }
         }
     }
 
@@ -1425,6 +1914,7 @@ class Worker {
     // replacement watcher coroutine so other connections never stall.
     fn watch_direct_yielded() {
         @unsafe
+        this.detach_inline_http_conn()
         let conn = this.inline_ws_conn
         let buf = this.inline_ws_buf
         this.inline_ws_conn = null
@@ -1481,6 +1971,7 @@ class Worker {
             }
             if events.length == 0 : continue
             let woken: uint = 0
+            let inline_served: uint = 0
             let ws_woke: uint = 0
             let now: uint = 0
             let idx: uint = 0
@@ -1608,6 +2099,58 @@ class Worker {
                         }
                     }
                 }
+                if buffered && event.res > 0 && connection.parked && this.server.stopping == 0
+                    && !connection.netcon.direct && !isset(connection.ws) && !isset(connection.h2)
+                    && connection.served && !connection.rejected && !this.over_memory() {
+                    @unsafe
+                    let data = io.recv_buffer_data(event.ring, bid)
+                    if isset(data) {
+                        let bytes = event.res.to(uint)
+                        let inp = this.get_inline_input(bytes)
+                        let ssl = connection.netcon.ssl
+                        let got_plain: uint = 0
+                        if isset(ssl) {
+                            let t13 = ssl.tls13
+                            if isset(t13) {
+                                got_plain = t13.feed_raw_into(data, bytes, inp)
+                            }
+                        } else {
+                            inp.reserve(bytes)
+                            mem.copy_bytes(data, inp.view_spare(bytes).data, bytes)
+                            inp.skip(bytes)
+                            got_plain = bytes
+                        }
+                        if !more && bytes == io.RECV_BUFFER_SIZE : connection.input_signaled = true
+                        io.give_recv_buffer(event.ring, bid)
+                        if got_plain > 0 {
+                            if now == 0 : now = time.mono_ms()
+                            let ctx = this.get_inline_context(inp)
+                            let rw = this.get_inline_res(connection.listener)
+                            this.inline_events = events
+                            this.inline_event_idx = idx
+                            let handled = this.try_serve_parked_inline(connection, inp, ctx, rw, now, true)
+                            this.inline_events = null
+                            if handled {
+                                if my_gen != this.watch_gen : return
+                                inline_served++
+                                if this.ready.length > 0 : woken++
+                                idx++
+                                continue
+                            }
+                            let c_in = connection.take_input(inp.length)
+                            c_in.reserve(inp.length)
+                            mem.copy_bytes(inp.data, c_in.view_spare(inp.length).data, inp.length)
+                            c_in.skip(inp.length)
+                            connection.recv_bytes = inp.length
+                            inp.clear()
+                        }
+                        if now == 0 : now = time.mono_ms()
+                        woken++
+                        this.wake(connection, now)
+                        idx++
+                        continue
+                    }
+                }
                 if buffered {
                     if event.res > 0 : this.take_received(connection, event.ring, bid, event.res.to(uint), more)
                     io.give_recv_buffer(event.ring, bid)
@@ -1635,8 +2178,9 @@ class Worker {
             io.grow_recv_buffers()
             if woken > 0 {
                 this.dispatch_ready()
-                if ws_woke == 0 : this.batch_wait(woken, now)
             }
+            let total_woken = woken + inline_served
+            if total_woken > 0 && ws_woke == 0 : this.batch_wait(total_woken, now)
         }
         if my_gen == this.watch_gen {
             while true {
@@ -1831,7 +2375,8 @@ class Worker {
             self_coro.on_yield_fn = worker_serve_on_yield
             self_coro.on_yield_arg = this.@cast(ptr)
             let ws = connection.ws
-            if isset(ws) : connection.serve_ws()
+            if connection.deferred_flush : connection.flush_deferred()
+            else if isset(ws) : connection.serve_ws()
             else : connection.serve()
             let heavy = connection.body_window_bytes >= 16384 || (isset(ws) && (ws.fragment_count > 0 || ws.closed))
             let should_yield = false
@@ -1952,6 +2497,13 @@ class Worker {
     fn dispatch_h2(conn: H2Connection) {
         if conn.ready_streams.length == 0 || conn.stalled_streams >= 4 : return
         this.enqueue_h2(conn)
+        if this.h2_runners == 0 && this.h2_waking == 0 {
+            this.wake_one_h2()
+        }
+    }
+
+    fn dispatch_h2_flush(conn: H2Connection) {
+        this.enqueue_h2_any(conn)
         if this.h2_runners == 0 && this.h2_waking == 0 {
             this.wake_one_h2()
         }
@@ -2329,6 +2881,10 @@ class Worker {
             pooled.in_parked_list = false
             pooled.read_size = HEAD_READ_SIZE
             pooled.active = false
+            pooled.deferred = false
+            pooled.deferred_flush = false
+            pooled.deferred_close_after = false
+            pooled.deferred_raw_out = null
             pooled.rejected = false
             pooled.finished = false
             pooled.list_index = 0
@@ -2382,12 +2938,22 @@ class Worker {
             while i-- > 0 {
                 let connection = this.parked_at(i) ?! continue
                 if !connection.parked {
+                    if connection.deferred {
+                        if expired : connection.cancel_deferred()
+                        continue
+                    }
                     if expired || !connection.active : connection.netcon.interrupt()
                     continue
                 }
                 this.close_parked(connection)
             }
-            each this.clients as connection {
+            let j = this.clients.length
+            while j-- > 0 {
+                let connection = this.clients.get(j) ! continue
+                if connection.deferred {
+                    if expired : connection.cancel_deferred()
+                    continue
+                }
                 let h2 = connection.h2
                 if isset(h2) : h2.request_shutdown()
                 if expired || (!isset(h2) && !connection.active) : connection.netcon.interrupt()
@@ -2408,6 +2974,11 @@ fn worker_h2_on_yield(arg: ptr) {
 fn worker_serve_on_yield(arg: ptr) {
     let worker = arg.@cast(Worker)
     worker.serve_runner_yielded()
+}
+
+fn worker_watch_parked_on_yield(arg: ptr) {
+    let worker = arg.@cast(Worker)
+    worker.watch_parked_yielded()
 }
 
 #if URING

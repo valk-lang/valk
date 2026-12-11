@@ -30,7 +30,7 @@ extend Coro {
             return
         }
         let ring = io.uring() ! panic(io.uring_failure(io.uring_error))
-        expire_parks()
+        let more_cb = expire_parks(LOCAL_TIMER_BATCH)
         let cached_now: uint = 0
         if timers.length > 0 {
             cached_now = time.mono_ns()
@@ -38,58 +38,77 @@ extend Coro {
         }
         // With nothing to run, the entries go out with the wait below, in one system call.
         // Run timers and parks first so queued SQEs still go out when a timer wakes coros.
-        if io.uring_unsubmitted > 0 && run_coros.length > 0 : io.uring_submit(ring)
+        if io.uring_unsubmitted > 0 && (run_coros.length > 0 || more_cb) : io.uring_submit(ring)
         if io.extra_rings.length > 0 : io.submit_extra_rings()
         while true {
             let cqe: ?*ext.io_uring_cqe = null
             if run_coros.length == 0 {
-                // Completions of the extra rings first: they only ring the doorbell once per read
-                if io.extra_rings.length > 0 && reap_extra_rings() > 0 : continue
-                // The nearest deadline, of a timer or a park, bounds the wait
-                let wait_ns: uint = uint.$max
-                if timers.length > 0 || cb_timers.length > 0 {
-                    let now = cached_now != 0 ? cached_now : time.mono_ns()
-                    cached_now = 0
-                    if timers.length > 0 {
-                        wait_ns = timer_wait_ns(now)
-                        if wait_ns == 0 {
-                            run_timers(now)
-                            if io.uring_unsubmitted > 0 && run_coros.length > 0 : io.uring_submit(ring)
-                            continue
-                        }
+                if more_cb {
+                    io.io_uring_peek_cqe(ring, @ref(cqe))
+                    if !isset(cqe) {
+                        more_cb = run_cb_timers(LOCAL_TIMER_BATCH)
+                        if io.uring_unsubmitted > 0 : io.uring_submit(ring)
+                        if run_coros.length > 0 || more_cb : continue
+                        io.io_uring_peek_cqe(ring, @ref(cqe))
                     }
-                    if cb_timers.length > 0 {
-                        let cb_ns = cb_timer_wait_ns(now)
-                        if cb_ns == 0 {
-                            run_cb_timers()
-                            if run_coros.length > 0 {
-                                if io.uring_unsubmitted > 0 : io.uring_submit(ring)
+                }
+                if !isset(cqe) && run_coros.length == 0 {
+                    // Completions of the extra rings first: they only ring the doorbell once per read
+                    if io.extra_rings.length > 0 && reap_extra_rings() > 0 : continue
+                    // The nearest deadline, of a timer or a park, bounds the wait
+                    let wait_ns: uint = uint.$max
+                    if timers.length > 0 || has_cb_timers() {
+                        let now = cached_now != 0 ? cached_now : time.mono_ns()
+                        cached_now = 0
+                        if timers.length > 0 {
+                            wait_ns = timer_wait_ns(now)
+                            if wait_ns == 0 {
+                                run_timers(now)
+                                if io.uring_unsubmitted > 0 && run_coros.length > 0 : io.uring_submit(ring)
                                 continue
                             }
-                            cb_ns = cb_timer_wait_ns(now)
                         }
-                        if cb_ns < wait_ns : wait_ns = cb_ns
+                        if has_cb_timers() {
+                            let cb_ns = cb_timer_wait_ns(now)
+                            if cb_ns == 0 {
+                                more_cb = run_cb_timers(LOCAL_TIMER_BATCH)
+                                if io.uring_unsubmitted > 0 && (run_coros.length > 0 || more_cb) : io.uring_submit(ring)
+                                if run_coros.length > 0 || more_cb : continue
+                                now = time.mono_ns()
+                                cb_ns = cb_timer_wait_ns(now)
+                                if cb_ns == 0 {
+                                    more_cb = true
+                                    continue
+                                }
+                            }
+                            if cb_ns < wait_ns : wait_ns = cb_ns
+                        }
                     }
+                    let park_ms = park_wait_ms()
+                    if park_ms != uint.$max && park_ms < wait_ns / 1_000_000 : wait_ns = park_ms * 1_000_000
+                    gc.unlock()
+                    if wait_ns == uint.$max && io.uring_unsubmitted > 0 {
+                        // The doorbell read may have been queued again in this loop
+                        let submitted = ext.io_uring_submit_and_wait(ring, 1)
+                        if submitted == 0 - ext.EINTR || submitted == 0 - ext.EBUSY : submitted = 0
+                        io.uring_record_submitted(ring, submitted)
+                        io.io_uring_peek_cqe(ring, @ref(cqe))
+                    } else if wait_ns == uint.$max {
+                        io.io_uring_wait_cqe(ring, @ref(cqe))
+                    } else {
+                        let ts = io.kernel_timespec { tv_sec: (wait_ns / 1_000_000_000).to(i64), tv_nsec: (wait_ns % 1_000_000_000).to(i64) }
+                        let err = io.uring_submit_and_wait_timeout(ring, @ref(cqe), @ref(ts), 1)
+                        if err < 0 && err != 0 - ext.ETIME && err != 0 - ext.EINTR : panic("Failed to wait for an io_uring completion")
+                    }
+                    gc.lock()
+                    if timers.length > 0 : run_timers(time.mono_ns())
+                    more_cb = expire_parks(LOCAL_TIMER_BATCH)
+                    if !isset(cqe) && more_cb {
+                        if io.uring_unsubmitted > 0 : io.uring_submit(ring)
+                        continue
+                    }
+                    if !isset(cqe) && run_coros.length == 0 && io.uring_unsubmitted > 0 : continue
                 }
-                let park_ms = park_wait_ms()
-                if park_ms != uint.$max && park_ms < wait_ns / 1_000_000 : wait_ns = park_ms * 1_000_000
-                gc.unlock()
-                if wait_ns == uint.$max && io.uring_unsubmitted > 0 {
-                    // The doorbell read may have been queued again in this loop
-                    let submitted = ext.io_uring_submit_and_wait(ring, 1)
-                    if submitted == 0 - ext.EINTR || submitted == 0 - ext.EBUSY : submitted = 0
-                    io.uring_record_submitted(ring, submitted)
-                    io.io_uring_peek_cqe(ring, @ref(cqe))
-                } else if wait_ns == uint.$max {
-                    io.io_uring_wait_cqe(ring, @ref(cqe))
-                } else {
-                    let ts = io.kernel_timespec { tv_sec: (wait_ns / 1_000_000_000).to(i64), tv_nsec: (wait_ns % 1_000_000_000).to(i64) }
-                    let err = io.uring_submit_and_wait_timeout(ring, @ref(cqe), @ref(ts), 1)
-                    if err < 0 && err != 0 - ext.ETIME && err != 0 - ext.EINTR : panic("Failed to wait for an io_uring completion")
-                }
-                gc.lock()
-                if timers.length > 0 : run_timers(time.mono_ns())
-                expire_parks()
             } else {
                 io.io_uring_peek_cqe(ring, @ref(cqe))
             }
@@ -135,6 +154,7 @@ fn dispatch_completion(user_data: u64, res: i32, flags: u32, ring: uint) {
         home_event(res)
         return
     }
+    if user_data == IGNORE_EVENT.to(u64) : return
     let timeout_tag = user_data & 3
     let coro = take_kernel_event(user_data.to(uint)) ?! return
     // Read `done` before disarming: the last event may release the

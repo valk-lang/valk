@@ -93,6 +93,11 @@ class Connection {
     // large heads), back to WOKEN_READ_SIZE when the connection parks
     read_size: uint (HEAD_READ_SIZE)
     active: bool (false)
+    // Waiting for an async `PendingResponse` to complete without holding a coroutine stack
+    deferred: bool (false)
+    deferred_flush: bool (false)
+    deferred_close_after: bool (false)
+    deferred_raw_out: ?ByteBuffer (null)
     rejected: bool (false)
     // `finish` ran: closing can yield, and the worker's sweeps must not finish it again
     finished: bool (false)
@@ -382,7 +387,43 @@ class Connection {
                         client_subject: this.client_subject
                         client_certificate_sha256: this.client_certificate_sha256
                     }
+                    res.h1_conn = this
                     direct_handler(&req, res)
+                    res.h1_conn = null
+                    if res.deferred {
+                        let pending = res.pending_slot
+                        if isset(pending) : pending.writer = null
+                        this.release_body()
+                        context.reset()
+                        let input_len = input.length
+                        if input_len > this.peak_input_len : this.peak_input_len = input_len
+                        let reached_end = context.parsed_index >= input_len
+                        if reached_end {
+                            input.clear()
+                            context.parsed_index = 0
+                        } else {
+                            input.clear_until(context.parsed_index)
+                            context.parsed_index = 0
+                        }
+                        this.body_window_start = 0
+                        res.reset()
+                        this.served = true
+                        this.active = true
+                        this.deferred = true
+                        this.parked = false
+                        this.deadline_ms = 0
+                        if reached_end {
+                            this.release_io_state()
+                        } else {
+                            let ctx_ref = this.context
+                            let rw_ref = this.res
+                            this.context = null
+                            this.res = null
+                            if isset(ctx_ref) : worker.give_context(ctx_ref, input)
+                            if isset(rw_ref) : worker.give_writer(rw_ref)
+                        }
+                        return
+                    }
                     if !res.responded {
                         this.send_error(400, res)
                     }
@@ -746,6 +787,15 @@ class Connection {
     fn finish() {
         if this.finished : return
         this.finished = true
+        this.deferred = false
+        this.deferred_flush = false
+        this.deferred_close_after = false
+        let raw_out = this.deferred_raw_out
+        if isset(raw_out) {
+            this.deferred_raw_out = null
+            raw_out.clear()
+            raw_out.release_storage()
+        }
         this.release_body()
         this.release_io_state()
         this.worker.unregister(this)
@@ -759,6 +809,136 @@ class Connection {
             this.client_certificate_sha256 = null
             spares.append(this)
         }
+    }
+
+    // Completes a deferred HTTP/1.1 response; sends directly via MSG_DONTWAIT when possible
+    // so timer callbacks finish without waking a coroutine, falling back to `flush_deferred`.
+    fn complete_deferred(body: local &[u8], code: u16, content_type: String, headers: ?Headers, close_after: bool, keep_alive: bool, head: bool) {
+        if this.finished || !this.deferred : return
+        this.deferred = false
+        this.active = false
+        let worker = this.worker
+        let rw = worker.get_inline_res(this.listener)
+        rw.allow_new_response()
+        rw.close = close_after || worker.server.stopping != 0
+        rw.keep_alive = keep_alive && !rw.close
+        rw.head = head
+        rw.send(body, code, content_type, headers)
+        let close_now = rw.close || worker.server.stopping != 0
+        let out = rw.unsent_output()
+        #if OS == "linux"
+        if !isset(this.netcon.ssl) && !this.netcon.direct {
+            @unsafe
+            let sent: int = out.length > 0 ? ext.send(this.fd, out.data, out.length, ext.MSG_DONTWAIT | ext.MSG_NOSIGNAL) : 0
+            if sent >= 0 && sent.to(uint) == out.length {
+                rw.reset()
+                if close_now {
+                    this.finish()
+                    return
+                }
+                if this.rebalance_seen_epoch != worker.rebalance_epoch {
+                    this.rebalance_seen_epoch = worker.rebalance_epoch
+                    worker.rebalance_active++
+                }
+                worker.rebalance_reqs++
+                if (worker.rebalance_reqs & 255) == 0 : worker.check_rebalance()
+                let inp = this.input
+                if isset(inp) && inp.length > 0 {
+                    if this.in_parked_list {
+                        worker.unlink(this)
+                        worker.link(this, false)
+                    }
+                    this.woken = true
+                    this.recv_bytes = inp.length
+                    worker.ready.push_back(this)
+                    worker.dispatch_ready()
+                    return
+                }
+                if worker.rebalance_budget > 0 && this.can_migrate() {
+                    if this.migrate() : return
+                }
+                let now = time.mono_ms()
+                worker.now = now
+                if this.in_parked_list {
+                    if worker.repark_inline(this, now, true) : return
+                } else if worker.parking && this.park() {
+                    return
+                }
+                if this.in_parked_list {
+                    worker.unlink(this)
+                    worker.link(this, false)
+                }
+                this.woken = false
+                worker.ready.push_back(this)
+                worker.dispatch_ready()
+                return
+            }
+            if sent < 0 {
+                let err = ext.get_errno()
+                if err != ext.EAGAIN && err != ext.EINTR {
+                    rw.reset()
+                    this.finish()
+                    return
+                }
+                sent = 0
+            }
+            let rem = out.view(sent.to(uint), out.length - sent.to(uint))
+            let buf = worker.take_input_obj(rem.length)
+            buf.write(rem)
+            rw.reset()
+            this.deferred_raw_out = buf
+            this.deferred_flush = true
+            this.deferred_close_after = close_now
+            worker.wake_deferred_flush(this)
+            return
+        }
+        #end
+        let buf = worker.take_input_obj(out.length)
+        buf.write(out)
+        rw.reset()
+        this.deferred_raw_out = buf
+        this.deferred_flush = true
+        this.deferred_close_after = close_now
+        worker.wake_deferred_flush(this)
+    }
+
+    fn cancel_deferred() {
+        if this.finished || !this.deferred : return
+        this.deferred = false
+        this.finish()
+    }
+
+    fn flush_deferred() {
+        this.deferred_flush = false
+        let raw = this.deferred_raw_out
+        this.deferred_raw_out = null
+        let close_now = this.deferred_close_after
+        this.deferred_close_after = false
+        if this.finished {
+            if isset(raw) : this.worker.give_input_obj(raw, 0)
+            return
+        }
+        let ok = true
+        if isset(raw) {
+            if raw.length > 0 {
+                this.netcon.write(raw.view(0, raw.length)) ! { ok = false }
+            }
+            raw.clear()
+            this.worker.give_input_obj(raw, 0)
+        }
+        if !ok || close_now || this.worker.server.stopping != 0 {
+            this.finish()
+            return
+        }
+        let inp = this.input
+        if isset(inp) && inp.length > 0 {
+            this.woken = true
+            this.recv_bytes = inp.length
+            this.serve()
+            return
+        }
+        if this.can_park() && this.park() : return
+        this.serve()
     }
 
     fn read_more(buffer: ByteBuffer, request: Context, res: ResponseWriter) uint !net.NetError {

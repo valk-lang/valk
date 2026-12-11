@@ -308,6 +308,9 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     -+ h2_stream: ?H2Stream (null)
     -+ h2_head: bool (false)
     -+ h2_sent: bool (false)
+    -+ h1_conn: ?Connection (null)
+    -+ deferred: bool (false)
+    -+ pending_slot: ?PendingSlot (null)
     -+ peak_output_len: uint (0)
 
     -+ fn reset_direct() {
@@ -333,6 +336,9 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.h2_stream = null
         this.h2_head = false
         this.h2_sent = false
+        this.h1_conn = null
+        this.deferred = false
+        this.pending_slot = null
     }
 
     // The output buffer, which a parked connection lends to its worker
@@ -342,6 +348,9 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
 
     -+ fn reset() {
         this.request_context = null
+        this.h1_conn = null
+        this.deferred = false
+        this.pending_slot = null
         let out = this.output
         if out.length > this.peak_output_len : this.peak_output_len = out.length
         out.clear()
@@ -550,6 +559,26 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.close = false
         this.keep_alive = false
         this.send("", 101, "text/plain", headers)
+    }
+
+    /// Defers sending this response until the returned `PendingResponse` is completed,
+    /// releasing the serving coroutine immediately (e.g. for `sync.delay` or async callbacks).
+    + fn defer() PendingResponse {
+        let existing = this.pending_slot
+        if isset(existing) : return PendingResponse { slot: existing, gen: existing.gen }
+        this.responded = true
+        this.deferred = true
+        let c = this.h1_conn
+        let s = isset(c) ? c.worker.take_pending() : PendingSlot {}
+        s.writer = this
+        s.conn = c
+        s.h2_conn = this.h2_conn
+        s.h2_stream = this.h2_stream
+        s.close_after = this.close
+        s.keep_alive = this.keep_alive
+        s.head = this.buffered_mode ? this.h2_head : this.head
+        this.pending_slot = s
+        return PendingResponse { slot: s, gen: s.gen }
     }
 
     /// Responds with `code` and an empty `text/plain` body.
@@ -1245,6 +1274,96 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
 
             writer.write(out.view(pos, bytes)) !>
             this.output_pos += bytes
+        }
+    }
+}
+
+class PendingSlot {
+    writer: ?ResponseWriter (null)
+    conn: ?Connection (null)
+    h2_conn: ?H2Connection (null)
+    h2_stream: ?H2Stream (null)
+    close_after: bool (false)
+    keep_alive: bool (false)
+    head: bool (false)
+    gen: uint (1)
+}
+
+/// Handle returned by `ResponseWriter.defer()` for completing a response asynchronously
+/// on the worker's event loop without holding a coroutine stack while waiting.
++ struct PendingResponse {
+    slot: ?PendingSlot (null)
+    gen: uint (0)
+
+    /// Sends the deferred response. Subsequent calls after the first are ignored.
+    + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) {
+        let s = this.slot ?! return
+        if s.gen != this.gen : return
+        s.gen++
+        let rw = s.writer
+        if isset(rw) {
+            // Completed synchronously before the handler returned
+            let c = s.conn
+            s.writer = null
+            s.conn = null
+            s.h2_conn = null
+            s.h2_stream = null
+            rw.deferred = false
+            rw.pending_slot = null
+            rw.responded = false
+            rw.send(body, code, content_type, headers, trailers)
+            if isset(c) : c.worker.give_pending(s)
+            return
+        }
+        let h2c = s.h2_conn
+        let h2s = s.h2_stream
+        if isset(h2c) && isset(h2s) {
+            s.h2_conn = null
+            s.h2_stream = null
+            h2c.complete_deferred(h2s, body, code, content_type, headers, trailers, s.head)
+            return
+        }
+        let c = s.conn
+        s.conn = null
+        if isset(c) {
+            let worker = c.worker
+            c.complete_deferred(body, code, content_type, headers, s.close_after, s.keep_alive, s.head)
+            worker.give_pending(s)
+        }
+    }
+
+    /// Cancels the deferred response if it has not been sent yet.
+    + fn cancel() {
+        let s = this.slot ?! return
+        if s.gen != this.gen : return
+        s.gen++
+        let rw = s.writer
+        if isset(rw) {
+            let c = s.conn
+            s.writer = null
+            s.conn = null
+            s.h2_conn = null
+            s.h2_stream = null
+            rw.deferred = false
+            rw.pending_slot = null
+            rw.responded = false
+            if isset(c) : c.worker.give_pending(s)
+            return
+        }
+        let h2c = s.h2_conn
+        let h2s = s.h2_stream
+        if isset(h2c) && isset(h2s) {
+            s.h2_conn = null
+            s.h2_stream = null
+            h2c.cancel_deferred(h2s)
+            return
+        }
+        let c = s.conn
+        s.conn = null
+        if isset(c) {
+            let worker = c.worker
+            c.cancel_deferred()
+            worker.give_pending(s)
         }
     }
 }
