@@ -779,7 +779,7 @@ class Worker {
 
         // Under high concurrency or scheduler backlog, park plain HTTP/1.1 connections directly
         // into io_uring/epoll instead of spawning per-connection coroutine stacks and yielding accept_loop
-        if this.parking && (this.clients.length >= SERVE_POOL_MAX || coro.runnable_count() >= 32) && !rejected && !isset(listener.tls_context) && listener.http1 {
+        if this.parking && (this.clients.length >= SERVE_POOL_MAX || coro.turn_count() >= 32) && !rejected && !isset(listener.tls_context) && listener.http1 {
             http_con.init_plain()
             if http_con.park() : return
         }
@@ -1045,7 +1045,7 @@ class Worker {
     fn give_input_obj(buf: ByteBuffer) {
         let sz = buf.size
         if buf.length == 0 && sz <= INPUT_POOL_MAX {
-            if this.spare_input_objs.length < SERVE_POOL_MAX {
+            if this.spare_input_objs.length < SPARE_BUFFERS {
                 this.spare_input_objs.append(buf)
                 return
             }
@@ -1069,7 +1069,7 @@ class Worker {
         ctx.reset()
         ctx.parsed_index = 0
         ctx.drop_views(input)
-        if this.spare_contexts.length < SERVE_POOL_MAX : this.spare_contexts.append(ctx)
+        if this.spare_contexts.length < SPARE_BUFFERS : this.spare_contexts.append(ctx)
     }
 
     fn take_writer() ResponseWriter {
@@ -1091,8 +1091,12 @@ class Worker {
         rw.reset()
         rw.request_context = null
         let out = rw.output_buffer()
-        if out.size > SEND_WITH_READ_MAX : out.release_storage()
-        if this.spare_writers.length < SERVE_POOL_MAX : this.spare_writers.append(rw)
+        if this.spare_writers.length < SPARE_BUFFERS {
+            if out.size > OUTPUT_SMALL_SIZE * 2 : out.release_storage()
+            this.spare_writers.append(rw)
+            return
+        }
+        out.release_storage()
     }
 
     #if OS == "linux"
@@ -1683,6 +1687,10 @@ class Worker {
         return this.over_memory_body()
     }
 
+    fn wake_backlog() uint $inline {
+        return coro.has_timers() ? coro.runnable_count() : coro.turn_count()
+    }
+
     // Serving coroutines that wait get the woken connections; one runner drains a synchronous
     // batch without waking extra coroutines, and `worker_serve_on_yield` ramps up wakes
     // exponentially when handlers suspend (on I/O, timers, or database work).
@@ -1694,11 +1702,11 @@ class Worker {
         if this.serve_runners == 0 && this.serve_waking == 0 {
             this.wake_one_server()
         }
-        if coro.runnable_count() >= 64 || this.body_pressure() : return
+        if this.body_pressure() || this.wake_backlog() >= 64 : return
         let want = this.serve_burst
         if want > avail : want = avail
         let active = this.serve_runners + this.serve_waking
-        while active < want {
+        while active < want && this.wake_backlog() < 64 {
             let idle = this.idle_servers.pop_last() ! break
             this.serve_waking++
             active++
@@ -1733,10 +1741,9 @@ class Worker {
         this.serve_runners--
         let avail = this.ready.length
         if avail == 0 : return
-        // When the scheduler already has plenty of runnable coroutines for this thread,
-        // avoid waking hundreds more serving coroutines: that only stretches event-loop
-        // turns and starves accept/liveness without increasing throughput.
-        if coro.runnable_count() >= 64 || this.body_pressure() {
+        // Under body/memory pressure or a heavy runnable backlog, keep at least one runner
+        // alive without waking hundreds of extra coroutines that would starve accept/liveness.
+        if this.body_pressure() || this.wake_backlog() >= 64 {
             if this.serve_runners == 0 && this.serve_waking == 0 && this.serve_yielding == 0 : this.wake_one_server()
             return
         }
@@ -1746,7 +1753,7 @@ class Worker {
         }
         let want = this.serve_burst
         if want > avail : want = avail
-        while this.serve_runners + this.serve_waking < want {
+        while this.serve_runners + this.serve_waking < want && this.wake_backlog() < 64 {
             if !this.wake_one_server() : break
         }
     }
@@ -1804,7 +1811,7 @@ class Worker {
             if should_yield {
                 // Collapse excess serving coroutines when the scheduler is already saturated
                 // and other serving coroutines are yielded ready to drain `this.ready`.
-                if coro.runnable_count() >= 32 && this.serve_yielding >= 4 : break
+                if coro.turn_count() >= 32 && this.serve_yielding >= 4 : break
                 sync_budget = 64
                 this.serve_runners--
                 this.serve_yielding++
