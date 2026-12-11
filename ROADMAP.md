@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.14
+
 + Release 0.10.13
 + Performance (`http`): switched Linux HTTP/1.1 cross-worker keep-alive rebalancing from request counts to per-thread CPU time (`CLOCK_THREAD_CPUTIME_ID`), with selective heavy-cost connection shedding when overloaded workers run expensive handlers alongside cheap requests
 
