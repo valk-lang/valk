@@ -64,7 +64,11 @@ value ACCEPT_BURST_HELPERS (63)
 value STATIC_WATCH_SLOT (uint.$max - 1)
 // Periodic cross-worker load balancing for active plain HTTP/1.1 keep-alive connections
 value REBALANCE_INTERVAL_MS (500)
-value REBALANCE_MIN_RATE (1000)
+value REBALANCE_PUBLISH_MS (50)
+// Minimum worker CPU utilization (permille, 1000 = 100% of one core) before rebalancing
+value REBALANCE_MIN_UTIL (150)
+// Average CPU cost per request (ns) above which rebalancing sheds only heavy connections
+value REBALANCE_HEAVY_REQ_NS (50_000)
 #end
 
 #if URING
@@ -85,11 +89,11 @@ shared finish_again_for_test: bool (false)
 #if OS == "linux"
 shared rebalance_migrations_for_test: uint (0)
 shared rebalance_interval_for_test: uint (0)
-shared rebalance_min_rate_for_test: uint (0)
-/// Test hook: overrides rebalance interval/min-rate and resets the migration counter.
-+ fn set_rebalance_for_test(interval_ms: uint, min_rate: uint) {
+shared rebalance_min_util_for_test: uint (0)
+/// Test hook: overrides rebalance interval/min-util (permille) and resets the migration counter.
++ fn set_rebalance_for_test(interval_ms: uint, min_util: uint) {
     rebalance_interval_for_test = interval_ms
-    rebalance_min_rate_for_test = min_rate
+    rebalance_min_util_for_test = min_util
     rebalance_migrations_for_test = 0
 }
 /// Test hook: returns how many connections migrated across workers since the last reset.
@@ -146,9 +150,12 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     let bs = server.balance_head
     while isset(bs) {
         worker.balance_slots.append(bs)
-        worker.rebalance_peer_reqs.append(0)
-        worker.rebalance_peer_rates.append(0)
-        if bs.id == worker_id : worker.balance_slot = bs
+        worker.rebalance_peer_cpu.append(0)
+        worker.rebalance_peer_util.append(0)
+        if bs.id == worker_id {
+            worker.balance_slot = bs
+            bs.total_cpu_ns = thread_cpu_ns()
+        }
         bs = bs.next
     }
     #end
@@ -453,13 +460,17 @@ class Worker {
     worker_id: uint (0)
     balance_slot: ?atomic WorkerBalanceSlot (null)
     balance_slots: Array[atomic WorkerBalanceSlot] (.{})
-    rebalance_peer_reqs: Array[uint] (.{})
-    rebalance_peer_rates: Array[uint] (.{})
+    rebalance_peer_cpu: Array[uint] (.{})
+    rebalance_peer_util: Array[uint] (.{})
     rebalance_targets: Array[atomic WorkerBalanceSlot] (.{})
     rebalance_reqs: uint (0)
+    rebalance_last_reqs: uint (0)
     rebalance_epoch: u32 (1)
     rebalance_active: uint (0)
+    rebalance_heavy_active: uint (0)
+    rebalance_min_req_ns: uint (0)
     last_rebalance: uint (0)
+    last_rebalance_publish: uint (0)
     last_rebalance_shed: uint (0)
     rebalance_budget: uint (0)
     rebalance_cursor: uint (0)
@@ -781,6 +792,7 @@ class Worker {
             pooled.ws_on_close = null
             #if OS == "linux"
             pooled.rebalance_seen_epoch = 0
+            pooled.rebalance_heavy_epoch = 0
             #end
             http_con = pooled
         } else {
@@ -829,7 +841,7 @@ class Worker {
         }
         this.release_idle_memory(now)
         #if OS == "linux"
-        this.maybe_rebalance(now)
+        this.check_rebalance_at(now)
         #end
         let idle = this.server.idle_timeout_ms
         let parked_sweep = idle > 0 && idle < PARKED_SWEEP_MS ? SWEEP_MS : PARKED_SWEEP_MS
@@ -1364,6 +1376,7 @@ class Worker {
         #end
         self_coro.on_yield_arg = this.@cast(ptr)
 
+        let req_t0: uint = this.rebalance_min_req_ns > 0 ? thread_cpu_ns() : 0
         let path_str: ?String = null
         if isset(static_match) {
             if static_match.redirect {
@@ -1475,9 +1488,10 @@ class Worker {
                 connection.rebalance_seen_epoch = this.rebalance_epoch
                 this.rebalance_active++
             }
+            let heavy = req_t0 > 0 && !yielded && this.rebalance_finish_heavy(connection, req_t0)
             this.rebalance_reqs++
-            if (this.rebalance_reqs & 255) == 0 : this.check_rebalance()
-            if this.rebalance_budget > 0 && connection.can_migrate() {
+            this.maybe_check_rebalance()
+            if this.rebalance_budget > 0 && (this.rebalance_min_req_ns == 0 || heavy) && connection.can_migrate() {
                 if connection.migrate() : return true
             }
         }
@@ -1775,6 +1789,7 @@ class Worker {
             if woken > 0 || this.ready.length > 0 {
                 this.dispatch_ready()
             }
+            if now > 0 : this.check_rebalance_at(now)
             let total_woken = woken + inline_served
             if total_woken > 0 && ws_woke == 0 : this.batch_wait(total_woken, now)
         }
@@ -2198,6 +2213,7 @@ class Worker {
             if woken > 0 {
                 this.dispatch_ready()
             }
+            if now > 0 : this.check_rebalance_at(now)
             let total_woken = woken + inline_served
             if total_woken > 0 && ws_woke == 0 : this.batch_wait(total_woken, now)
         }
@@ -2717,15 +2733,50 @@ class Worker {
     }
 
     #if OS == "linux"
+    fn rebalance_finish_heavy(connection: Connection, req_t0: uint) bool {
+        let min_req = this.rebalance_min_req_ns
+        if min_req == 0 : return false
+        let now_cpu = thread_cpu_ns()
+        if now_cpu < req_t0 || now_cpu - req_t0 < min_req : return false
+        if connection.rebalance_heavy_epoch != this.rebalance_epoch {
+            connection.rebalance_heavy_epoch = this.rebalance_epoch
+            this.rebalance_heavy_active++
+        }
+        return true
+    }
+
+    fn maybe_check_rebalance() {
+        #if TEST
+        if rebalance_interval_for_test > 0 {
+            this.check_rebalance()
+            return
+        }
+        #end
+        if (this.rebalance_reqs & 255) == 0 : this.check_rebalance()
+    }
+
     fn check_rebalance() {
-        let slot = this.balance_slot
-        if isset(slot) : slot.total_reqs = this.rebalance_reqs
-        if (this.rebalance_reqs & 1023) == 0 : this.maybe_rebalance(time.mono_ms())
+        this.check_rebalance_at(time.mono_ms())
+    }
+
+    fn check_rebalance_at(now: uint) {
+        let slot = this.balance_slot ?! return
+        let publish_iv: uint = REBALANCE_PUBLISH_MS
+        #if TEST
+        let test_iv = rebalance_interval_for_test
+        if test_iv > 0 {
+            publish_iv = test_iv / 2
+            if publish_iv == 0 : publish_iv = 1
+        }
+        #end
+        if now < this.last_rebalance_publish || now - this.last_rebalance_publish < publish_iv : return
+        this.last_rebalance_publish = now
+        slot.total_cpu_ns = thread_cpu_ns()
+        this.maybe_rebalance(now)
     }
 
     fn maybe_rebalance(now: uint) {
         let slot = this.balance_slot ?! return
-        slot.total_reqs = this.rebalance_reqs
         let interval: uint = REBALANCE_INTERVAL_MS
         #if TEST
         let test_iv = rebalance_interval_for_test
@@ -2737,85 +2788,124 @@ class Worker {
         this.last_rebalance = now
 
         let active = this.rebalance_active
+        let heavy_active = this.rebalance_heavy_active
+        let prev_reqs = this.rebalance_last_reqs
+        let cur_reqs = this.rebalance_reqs
+        let delta_reqs = cur_reqs >= prev_reqs ? cur_reqs - prev_reqs : 0
+        this.rebalance_last_reqs = cur_reqs
         this.rebalance_active = 0
+        this.rebalance_heavy_active = 0
         this.rebalance_epoch++
 
         let n = this.balance_slots.length
         if !this.rebalance_primed {
             this.rebalance_primed = true
             each this.balance_slots as s, i {
-                this.rebalance_peer_reqs.set(i, s.total_reqs) _
+                this.rebalance_peer_cpu.set(i, s.total_cpu_ns) _
             }
             this.rebalance_budget = 0
+            this.rebalance_min_req_ns = 0
             this.rebalance_over_streak = 0
             return
         }
 
-        // Compute every worker's delta over this exact [now - elapsed, now] window
-        let rate: uint = 0
-        let total_rate: uint = 0
+        // Compute every worker's CPU utilization (permille, 1000 = 100% of one core) over `elapsed` ms
+        let my_cpu_ns: uint = 0
+        let util: uint = 0
+        let total_util: uint = 0
         each this.balance_slots as s, i {
-            let cur = s.total_reqs
-            let prev = this.rebalance_peer_reqs.get(i) !? cur
-            this.rebalance_peer_reqs.set(i, cur) _
+            let cur = s.total_cpu_ns
+            let prev = this.rebalance_peer_cpu.get(i) !? cur
+            this.rebalance_peer_cpu.set(i, cur) _
             let d = cur >= prev ? cur - prev : 0
-            let r = d * 1000 / elapsed
-            this.rebalance_peer_rates.set(i, r) _
-            total_rate += r
-            if s == slot : rate = r
+            let u = d / (elapsed * 1000)
+            if u > 1000 : u = 1000
+            this.rebalance_peer_util.set(i, u) _
+            total_util += u
+            if s == slot {
+                util = u
+                my_cpu_ns = d
+            }
         }
 
         if this.server.stopping != 0 {
             this.rebalance_budget = 0
+            this.rebalance_min_req_ns = 0
             this.rebalance_over_streak = 0
             return
         }
         let cooldown = interval * 2
         if this.last_rebalance_shed > 0 && now - this.last_rebalance_shed < cooldown {
-            this.rebalance_budget = 0
+            // Keep any remaining approved shed budget draining during cooldown
             this.rebalance_over_streak = 0
             return
         }
-        let min_rate: uint = REBALANCE_MIN_RATE
+        let min_util: uint = REBALANCE_MIN_UTIL
         #if TEST
-        let test_min = rebalance_min_rate_for_test
-        if test_min > 0 : min_rate = test_min
+        let test_min = rebalance_min_util_for_test
+        if test_min > 0 : min_util = test_min
         #end
-        if rate < min_rate || active < 2 || n < 2 {
+        if util < min_util || active < 2 || n < 2 {
             this.rebalance_budget = 0
+            this.rebalance_min_req_ns = 0
             this.rebalance_over_streak = 0
             return
         }
-        let avg_rate = total_rate / n
-        if rate * 2 <= avg_rate * 3 {
+        let avg_util = total_util / n
+        if util * 2 <= avg_util * 3 {
             this.rebalance_budget = 0
+            this.rebalance_min_req_ns = 0
             this.rebalance_over_streak = 0
             return
         }
         this.rebalance_targets.clear()
         each this.balance_slots as s, i {
             if s == slot : continue
-            let r = this.rebalance_peer_rates.get(i) !? 0
-            if r * 2 < rate && r * 4 <= avg_rate * 3 {
+            let u = this.rebalance_peer_util.get(i) !? 0
+            if u * 2 < util && u * 4 <= avg_util * 3 {
                 this.rebalance_targets.append(s)
             }
         }
         if this.rebalance_targets.length == 0 {
             this.rebalance_budget = 0
+            this.rebalance_min_req_ns = 0
             this.rebalance_over_streak = 0
             return
         }
+
+        let avg_req_ns: uint = delta_reqs > 0 ? my_cpu_ns / delta_reqs : 0
+        let heavy_min_ns: uint = avg_req_ns >= REBALANCE_HEAVY_REQ_NS ? avg_req_ns / 2 : 0
+
         // Require two consecutive imbalanced intervals so startup bursts and brief jitter
-        // never trigger unnecessary migrations
+        // never trigger unnecessary migrations; on heavy handlers, arm cost filtering on
+        // the first imbalanced interval so only heavy connections are counted and shed
         this.rebalance_over_streak++
         if this.rebalance_over_streak < 2 {
             this.rebalance_budget = 0
+            this.rebalance_min_req_ns = heavy_min_ns
             return
         }
         this.rebalance_over_streak = 0
-        let shed = active * (rate - avg_rate) / rate
+
+        let pool = active
+        if heavy_min_ns > 0 {
+            if heavy_active >= 2 {
+                pool = heavy_active
+                this.rebalance_min_req_ns = heavy_min_ns
+            } else if heavy_active == 1 {
+                this.rebalance_budget = 0
+                this.rebalance_min_req_ns = 0
+                return
+            } else {
+                this.rebalance_min_req_ns = 0
+            }
+        } else {
+            this.rebalance_min_req_ns = 0
+        }
+
+        let shed = pool * (util - avg_util) / util
         if shed == 0 : shed = 1
-        if shed >= active : shed = active - 1
+        if shed >= pool : shed = pool - 1
         this.rebalance_budget = shed
         this.rebalance_cursor = (this.worker_id * 7) % this.rebalance_targets.length
         this.last_rebalance_shed = now
@@ -2914,6 +3004,7 @@ class Worker {
             pooled.ws_on_message = null
             pooled.ws_on_close = null
             pooled.rebalance_seen_epoch = 0
+            pooled.rebalance_heavy_epoch = 0
             http_con = pooled
         } else {
             http_con = Connection {
@@ -3057,6 +3148,12 @@ fn read_cgroup_memory(fd: i32) uint {
         i++
     }
     return val
+}
+
+fn thread_cpu_ns() uint {
+    let ts: ext.libc_timespec = @undefined
+    if ext.clock_gettime(ext.CLOCK_THREAD_CPUTIME_ID, @ref(ts)) != 0 : return 0
+    return ts.tv_sec.to(uint) * 1_000_000_000 + ts.tv_nsec.to(uint)
 }
 #end
 

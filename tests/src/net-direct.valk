@@ -361,7 +361,7 @@ fn rebalance_read_body(client: net.TcpConnection) String {
 }
 
 fn run_rebalance_test(port: u16, direct: bool) {
-    http.set_rebalance_for_test(50, 10)
+    http.set_rebalance_for_test(50, 1)
     defer http.set_rebalance_for_test(0, 0)
     let server = http.Server.new("127.0.0.1", port, rebalance_test_handler)
     server.direct_descriptors = direct
@@ -443,7 +443,7 @@ synctest "HTTP: skewed keep-alive connections rebalance across workers" {
 }
 
 synctest "HTTP: balanced keep-alive connections do not trigger false-positive rebalancing" {
-    http.set_rebalance_for_test(50, 10)
+    http.set_rebalance_for_test(50, 1)
     defer http.set_rebalance_for_test(0, 0)
     let server = http.Server.new("127.0.0.1", 9360, rebalance_test_handler)
     server.reuse_port = true
@@ -489,5 +489,125 @@ synctest "HTTP: balanced keep-alive connections do not trigger false-positive re
         time.sleep_ms(5)
     }
     assert(http.rebalance_migrations_count_for_test() == 0)
+}
+
+fn rebalance_cost_test_handler(req: http.Request) http.Response {
+    if rebalance_worker_tag == 0 {
+        rebalance_worker_tag = ++rebalance_next_tag
+    }
+    if req.path == "/spin" {
+        let stop = time.mono_ns() + 4_000_000
+        let acc: uint = 1
+        while time.mono_ns() < stop {
+            acc = acc * 6364136223846793005 + 1
+        }
+        if acc == 0 : return http.Response.text("0")
+    }
+    return http.Response.text("" + rebalance_worker_tag)
+}
+
+fn run_rebalance_cost_test(port: u16, direct: bool) {
+    http.set_rebalance_for_test(50, 20)
+    defer http.set_rebalance_for_test(0, 0)
+    let server = http.Server.new("127.0.0.1", port, rebalance_cost_test_handler)
+    server.direct_descriptors = direct
+    server.reuse_port = true
+    server.idle_timeout_ms = 10000 * TIME_SCALE
+    let running = co server.start(2)
+    defer stop_http_test_server(server, running)
+    time.sleep_ms(30)
+
+    let clients = Array[net.TcpConnection].new()
+    defer {
+        each clients as c : c.close() ! {}
+    }
+    let owners = Array[String].new()
+    each 0 .. 24 as _ {
+        let c = net.tcp_client("127.0.0.1", port) ! {
+            assert(false)
+            return
+        }
+        clients.append(c)
+        c.write("GET /fast HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+        let tag = rebalance_read_body(c)
+        assert(tag.bytes > 0)
+        owners.append(tag)
+    }
+
+    let heavy_tag = ""
+    let light_tag = ""
+    each owners as tag {
+        let count: uint = 0
+        each owners as other {
+            if other == tag : count++
+        }
+        if heavy_tag.bytes == 0 && count >= 5 {
+            heavy_tag = tag
+        } else if light_tag.bytes == 0 && tag != heavy_tag && count >= 2 {
+            light_tag = tag
+        }
+    }
+    assert(heavy_tag.bytes > 0 && light_tag.bytes > 0)
+
+    let heavy = Array[net.TcpConnection].new()
+    let cheap_on_heavy = Array[net.TcpConnection].new()
+    let light = Array[net.TcpConnection].new()
+    each clients as c, idx {
+        let tag = owners.get(idx) !? ""
+        if tag == heavy_tag {
+            if heavy.length < 3 : heavy.append(c)
+            else if cheap_on_heavy.length < 2 : cheap_on_heavy.append(c)
+        } else if tag == light_tag && light.length < 2 {
+            light.append(c)
+        }
+    }
+    assert(heavy.length == 3 && cheap_on_heavy.length == 2 && light.length == 2)
+
+    // Light worker serves MORE requests/sec than heavy worker, yet heavy worker burns
+    // far more CPU time; only the /spin connections should migrate to the light worker.
+    let heavy_moved = false
+    let cheap_moved = false
+    let deadline = time.mono_ms() + 3000 * TIME_SCALE
+    while time.mono_ms() < deadline {
+        each heavy as c {
+            c.write("GET /spin HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+            let tag = rebalance_read_body(c)
+            assert(tag.bytes > 0)
+            if tag != heavy_tag : heavy_moved = true
+        }
+        each cheap_on_heavy as c {
+            c.write("GET /fast HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+            let tag = rebalance_read_body(c)
+            assert(tag.bytes > 0)
+            if tag != heavy_tag : cheap_moved = true
+        }
+        each light as c {
+            each 0 .. 3 as _ {
+                c.write("GET /fast HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+                assert(rebalance_read_body(c).bytes > 0)
+            }
+        }
+        if heavy_moved && http.rebalance_migrations_count_for_test() > 0 : break
+    }
+
+    if !direct || http.rebalance_direct_supported_for_test() {
+        assert(http.rebalance_migrations_count_for_test() > 0)
+        assert(heavy_moved)
+        assert(!cheap_moved)
+    }
+
+    each heavy as c {
+        c.write("GET /fast HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+        assert(rebalance_read_body(c).bytes > 0)
+    }
+    each cheap_on_heavy as c {
+        c.write("GET /fast HTTP/1.1\r\nHost: a\r\n\r\n") ! assert(false)
+        assert(rebalance_read_body(c).bytes > 0)
+    }
+}
+
+synctest "HTTP: uneven CPU-cost connections rebalance across workers" {
+    run_rebalance_cost_test(9361, true)
+    run_rebalance_cost_test(9362, false)
 }
 #end
