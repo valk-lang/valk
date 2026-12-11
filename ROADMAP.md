@@ -4,7 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.11
++ Release 0.10.11
++ Performance (`http`, `coro`): removed artificial timed `io_uring` CQE batch delay in `Coro.wait_for_events`; fixed `coro.runnable_count()` to track exact remaining coroutines in the current turn (separating `turn_count()` for synchronous workloads and `has_timers()` for async timer workloads); capped parked HTTP connection state pools (`spare_input_objs`, `spare_contexts`, `spare_writers`) at `SPARE_BUFFERS` (`64`) and released oversized writer output buffers on return
 
 + Release 0.10.10
 + Performance (`http`, `coro`, `io`): added periodic cross-worker HTTP/1.1 keep-alive connection rebalancing on Linux (`SO_REUSEPORT` / `IORING_OP_FIXED_FD_INSTALL`); pooled parked connection `input`, `Context`, and `ResponseWriter` state with `min_parked_deadline` sweep skipping and lock-free `coro.schedule()` worker wakes; added single-syscall timed `io_uring` waits (`IORING_ENTER_EXT_ARG`) with adaptive dense-timer CQE batching and combined `IORING_SQ_TASKRUN` submit+getevents; added `http.RequestView.header_iter()` (`HeaderIter`/`HeaderView`), zero-copy HTTP/2 `RequestView.header()`/`body_string()`, per-thread HPACK Huffman decode caching, and dynamic-table HPACK indexing for `grpc-status` trailers
