@@ -40,6 +40,8 @@ value SERVE_ACTIVE_MAX (4096)
 value H2_SERVE_POOL_MAX (32)
 value H2_SERVE_ACTIVE_MAX (256)
 value SPARE_CONNECTIONS (64)
+value SPARE_STATE_MAX (256)
+value SPARE_POOL_BYTES_MAX (8 * 1024 * 1024)
 // How often a worker checks whether it went idle. It is idle when it allocated less than
 // IDLE_ALLOCATED since the last check; it then gives back memory when it held IDLE_RELEASE more
 // than after the last time
@@ -144,6 +146,8 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     let bs = server.balance_head
     while isset(bs) {
         worker.balance_slots.append(bs)
+        worker.rebalance_peer_reqs.append(0)
+        worker.rebalance_peer_rates.append(0)
         if bs.id == worker_id : worker.balance_slot = bs
         bs = bs.next
     }
@@ -335,6 +339,10 @@ class Worker {
     spare_input_objs: Array[ByteBuffer] (.{})
     spare_contexts: Array[Context] (.{})
     spare_writers: Array[ResponseWriter] (.{})
+    spare_input_bytes: uint (0)
+    spare_output_bytes: uint (0)
+    avg_input_size: uint (HEAD_READ_SIZE)
+    avg_output_size: uint (OUTPUT_SMALL_SIZE)
     spare_connections: Array[Connection] (.{})
     connections: uint (0)
     // The worker's clock (`time.mono_ms`), updated by `tick`; reads use it for deadlines
@@ -434,9 +442,10 @@ class Worker {
     worker_id: uint (0)
     balance_slot: ?atomic WorkerBalanceSlot (null)
     balance_slots: Array[atomic WorkerBalanceSlot] (.{})
+    rebalance_peer_reqs: Array[uint] (.{})
+    rebalance_peer_rates: Array[uint] (.{})
     rebalance_targets: Array[atomic WorkerBalanceSlot] (.{})
     rebalance_reqs: uint (0)
-    rebalance_prev_reqs: uint (0)
     rebalance_epoch: u32 (1)
     rebalance_active: uint (0)
     last_rebalance: uint (0)
@@ -444,6 +453,7 @@ class Worker {
     rebalance_budget: uint (0)
     rebalance_cursor: uint (0)
     rebalance_over_streak: uint (0)
+    rebalance_primed: bool (false)
     #end
 
     fn sweep_interval_ms() uint {
@@ -726,6 +736,7 @@ class Worker {
             pooled.client_subject = null
             pooled.client_certificate_sha256 = null
             pooled.reserved_body_size = 0
+            pooled.peak_input_len = 0
             pooled.input = null
             pooled.context = null
             pooled.res = null
@@ -885,6 +896,8 @@ class Worker {
         this.spare_input_objs.clear()
         this.spare_contexts.clear()
         this.spare_writers.clear()
+        this.spare_input_bytes = 0
+        this.spare_output_bytes = 0
         this.spare_connections.clear()
         gc.release_memory()
         let left = gc.gc.mem_usage_thread
@@ -1037,15 +1050,29 @@ class Worker {
         let buf = this.spare_input_objs.pop_last() ! {
             return ByteBuffer.new(size)
         }
+        let sz = buf.size
+        if sz <= this.spare_input_bytes : this.spare_input_bytes -= sz
+        else : this.spare_input_bytes = 0
         buf.clear()
-        if buf.size < size : buf.ensure_capacity(size)
+        if sz < size : buf.ensure_capacity(size)
         return buf
     }
 
-    fn give_input_obj(buf: ByteBuffer) {
+    fn give_input_obj(buf: ByteBuffer, peak_len: uint (0)) {
+        if peak_len > 0 {
+            let sample = peak_len < HEAD_READ_SIZE ? HEAD_READ_SIZE : (peak_len > INPUT_POOL_MAX ? INPUT_POOL_MAX : peak_len)
+            this.avg_input_size = this.avg_input_size - (this.avg_input_size >> 4) + (sample >> 4)
+        }
         let sz = buf.size
         if buf.length == 0 && sz <= INPUT_POOL_MAX {
-            if this.spare_input_objs.length < SPARE_BUFFERS {
+            if this.spare_input_objs.length < SPARE_STATE_MAX {
+                let max_keep = this.avg_input_size * 2
+                if max_keep < HEAD_READ_SIZE : max_keep = HEAD_READ_SIZE
+                if sz > HEAD_READ_SIZE && (sz > max_keep || this.spare_input_bytes + sz > SPARE_POOL_BYTES_MAX) {
+                    buf.release_storage()
+                } else {
+                    this.spare_input_bytes += sz
+                }
                 this.spare_input_objs.append(buf)
                 return
             }
@@ -1069,7 +1096,7 @@ class Worker {
         ctx.reset()
         ctx.parsed_index = 0
         ctx.drop_views(input)
-        if this.spare_contexts.length < SPARE_BUFFERS : this.spare_contexts.append(ctx)
+        if this.spare_contexts.length < SPARE_STATE_MAX : this.spare_contexts.append(ctx)
     }
 
     fn take_writer() ResponseWriter {
@@ -1078,21 +1105,39 @@ class Worker {
             created.output_buffer().ensure_capacity(OUTPUT_SMALL_SIZE)
             return created
         }
+        let out = rw.output_buffer()
+        let sz = out.size
+        if sz <= this.spare_output_bytes : this.spare_output_bytes -= sz
+        else : this.spare_output_bytes = 0
         rw.reset()
+        rw.peak_output_len = 0
         rw.allow_new_response()
         rw.close = false
         rw.keep_alive = false
         rw.head = false
-        if rw.output_buffer().size <= PARKED_BUFFER_SIZE : rw.output_buffer().ensure_capacity(OUTPUT_SMALL_SIZE)
+        if out.size <= PARKED_BUFFER_SIZE : out.ensure_capacity(OUTPUT_SMALL_SIZE)
         return rw
     }
 
     fn give_writer(rw: ResponseWriter) {
         rw.reset()
         rw.request_context = null
+        let peak = rw.peak_output_len
+        rw.peak_output_len = 0
+        if peak > 0 {
+            let sample = peak < OUTPUT_SMALL_SIZE ? OUTPUT_SMALL_SIZE : (peak > SEND_WITH_READ_MAX ? SEND_WITH_READ_MAX : peak)
+            this.avg_output_size = this.avg_output_size - (this.avg_output_size >> 4) + (sample >> 4)
+        }
         let out = rw.output_buffer()
-        if this.spare_writers.length < SPARE_BUFFERS {
-            if out.size > OUTPUT_SMALL_SIZE * 2 : out.release_storage()
+        let sz = out.size
+        if this.spare_writers.length < SPARE_STATE_MAX {
+            let max_keep = this.avg_output_size * 2
+            if max_keep < OUTPUT_SMALL_SIZE : max_keep = OUTPUT_SMALL_SIZE
+            if sz > SEND_WITH_READ_MAX || (sz > OUTPUT_SMALL_SIZE && (sz > max_keep || this.spare_output_bytes + sz > SPARE_POOL_BYTES_MAX)) {
+                out.release_storage()
+            } else {
+                this.spare_output_bytes += sz
+            }
             this.spare_writers.append(rw)
             return
         }
@@ -1702,7 +1747,7 @@ class Worker {
         let want = this.serve_burst
         if want > avail : want = avail
         let active = this.serve_runners + this.serve_waking
-        while active < want && coro.runnable_count() < 64 {
+        while active < want {
             let idle = this.idle_servers.pop_last() ! break
             this.serve_waking++
             active++
@@ -1749,7 +1794,7 @@ class Worker {
         }
         let want = this.serve_burst
         if want > avail : want = avail
-        while this.serve_runners + this.serve_waking < want && coro.runnable_count() < 64 {
+        while this.serve_runners + this.serve_waking < want {
             if !this.wake_one_server() : break
         }
     }
@@ -2102,11 +2147,14 @@ class Worker {
 
     #if OS == "linux"
     fn check_rebalance() {
-        this.maybe_rebalance(time.mono_ms())
+        let slot = this.balance_slot
+        if isset(slot) : slot.total_reqs = this.rebalance_reqs
+        if (this.rebalance_reqs & 1023) == 0 : this.maybe_rebalance(time.mono_ms())
     }
 
     fn maybe_rebalance(now: uint) {
         let slot = this.balance_slot ?! return
+        slot.total_reqs = this.rebalance_reqs
         let interval: uint = REBALANCE_INTERVAL_MS
         #if TEST
         let test_iv = rebalance_interval_for_test
@@ -2117,14 +2165,34 @@ class Worker {
         if elapsed < interval : return
         this.last_rebalance = now
 
-        let delta = this.rebalance_reqs - this.rebalance_prev_reqs
-        this.rebalance_prev_reqs = this.rebalance_reqs
-        let rate = delta * 1000 / elapsed
         let active = this.rebalance_active
         this.rebalance_active = 0
         this.rebalance_epoch++
-        slot.last_reqs = rate
-        slot.last_ms = now
+
+        let n = this.balance_slots.length
+        if !this.rebalance_primed {
+            this.rebalance_primed = true
+            each this.balance_slots as s, i {
+                this.rebalance_peer_reqs.set(i, s.total_reqs) _
+            }
+            this.rebalance_budget = 0
+            this.rebalance_over_streak = 0
+            return
+        }
+
+        // Compute every worker's delta over this exact [now - elapsed, now] window
+        let rate: uint = 0
+        let total_rate: uint = 0
+        each this.balance_slots as s, i {
+            let cur = s.total_reqs
+            let prev = this.rebalance_peer_reqs.get(i) !? cur
+            this.rebalance_peer_reqs.set(i, cur) _
+            let d = cur >= prev ? cur - prev : 0
+            let r = d * 1000 / elapsed
+            this.rebalance_peer_rates.set(i, r) _
+            total_rate += r
+            if s == slot : rate = r
+        }
 
         if this.server.stopping != 0 {
             this.rebalance_budget = 0
@@ -2142,24 +2210,10 @@ class Worker {
         let test_min = rebalance_min_rate_for_test
         if test_min > 0 : min_rate = test_min
         #end
-        if rate < min_rate || active < 2 {
+        if rate < min_rate || active < 2 || n < 2 {
             this.rebalance_budget = 0
             this.rebalance_over_streak = 0
             return
-        }
-        let n = this.balance_slots.length
-        if n < 2 {
-            this.rebalance_budget = 0
-            this.rebalance_over_streak = 0
-            return
-        }
-        let stale = interval * 3
-        let total_rate: uint = 0
-        each this.balance_slots as s {
-            let r = s.last_reqs
-            let ms = s.last_ms
-            if ms == 0 || (now > ms && now - ms > stale) : r = 0
-            total_rate += r
         }
         let avg_rate = total_rate / n
         if rate * 2 <= avg_rate * 3 {
@@ -2168,11 +2222,9 @@ class Worker {
             return
         }
         this.rebalance_targets.clear()
-        each this.balance_slots as s {
+        each this.balance_slots as s, i {
             if s == slot : continue
-            let r = s.last_reqs
-            let ms = s.last_ms
-            if ms == 0 || (now > ms && now - ms > stale) : r = 0
+            let r = this.rebalance_peer_rates.get(i) !? 0
             if r * 2 < rate && r * 4 <= avg_rate * 3 {
                 this.rebalance_targets.append(s)
             }
@@ -2258,6 +2310,7 @@ class Worker {
             pooled.client_subject = null
             pooled.client_certificate_sha256 = null
             pooled.reserved_body_size = 0
+            pooled.peak_input_len = 0
             pooled.input = null
             pooled.context = null
             pooled.res = null

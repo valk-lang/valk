@@ -914,4 +914,58 @@ synctest "HTTP server parked connections serve concurrent async delays without s
     // Sequential execution of 16 x 20ms would take >= 320ms; concurrent wake finishes well under that
     assert(time.mono_ms() - t0 < 250 * TIME_SCALE)
 }
+
+synctest "HTTP server adaptive spare input/output pools handle mixed request and response sizes" {
+    let reply_buf = ByteBuffer.new(16384)
+    each 0 .. 16384 as _ : reply_buf.write_byte('R')
+    let big_reply = reply_buf.into_string()
+    let handler: atomic fn(http.Request)(http.Response) = fn(req: http.Request) http.Response {
+        if req.path == "/big" : return http.Response.text(big_reply)
+        return http.Response.text("len=" + req.body.bytes)
+    }
+    let server = http.Server.new("127.0.0.1", 19656, handler)
+    let running = co server.start(1)
+    defer stop_http_test_server(server, running)
+
+    http.set_park_min_connections_for_test(1)
+    defer http.set_park_min_connections_for_test(0)
+
+    let c = net.tcp_client("127.0.0.1", 19656) !!
+    defer c.close() _
+    c.read_timeout_ms = 2000 * TIME_SCALE
+
+    let body_buf = ByteBuffer.new(12000)
+    each 0 .. 12000 as _ : body_buf.write_byte('B')
+    let big_body = body_buf.into_string()
+
+    // Large response and large request body followed by park/wake cycles and small requests
+    c.write("GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n") !!
+    let rbuf = ByteBuffer.new(20000)
+    let tmp = [u8]{ 0 x 4096 }
+    let need: uint = 0
+    while need == 0 || rbuf.length < need {
+        let n = c.read(tmp) ! break
+        if n == 0 : break
+        rbuf.write(tmp.view(0, n))
+        if need == 0 {
+            let s = rbuf.to_string()
+            let sep = s.index_of("\r\n\r\n") !? uint.$max
+            if sep != uint.$max : need = sep + 4 + 16384
+        }
+    }
+    let r1 = rbuf.to_string()
+    assert(r1.contains("200 OK") && r1.bytes == need)
+    time.sleep_ms(15)
+
+    c.write("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + big_body.bytes + "\r\n\r\n" + big_body) !!
+    assert(http_limit_response(c).contains("len=12000"))
+    time.sleep_ms(15)
+
+    // Subsequent small requests reuse pooled shells cleanly after outlier buffers are trimmed
+    each 0 .. 4 as _ {
+        c.write("POST /small HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nping") !!
+        assert(http_limit_response(c).contains("len=4"))
+        time.sleep_ms(10)
+    }
+}
 #end
