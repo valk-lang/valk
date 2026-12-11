@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.12
+
 + Release 0.10.11
 + Performance (`http`, `coro`): switched `coro` run queues (`run_coros`, `next_run_coros`) and Linux `timers` min-heap to raw-pointer storage (`Array[ptr]`, skipping GC write barriers and O(N) clear barriers); reused `time.mono_ns()` across `Coro.wait_for_events` and removed the artificial timed `io_uring` CQE batch delay; capped parked HTTP connection state pools (`spare_input_objs`, `spare_contexts`, `spare_writers`) at `SPARE_BUFFERS` (`64`) and released oversized writer output buffers on return
 
