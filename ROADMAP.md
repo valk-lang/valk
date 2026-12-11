@@ -4,7 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.13
++ Release 0.10.13
++ Performance (`http`): switched Linux HTTP/1.1 cross-worker keep-alive rebalancing from request counts to per-thread CPU time (`CLOCK_THREAD_CPUTIME_ID`), with selective heavy-cost connection shedding when overloaded workers run expensive handlers alongside cheap requests
 
 + Release 0.10.12
 + Standard library (`http`, `sync`): added stackless deferred HTTP responses (`ResponseWriter.defer()` / `PendingResponse`, supporting HTTP/1.1, HTTP/2, pipelining, cancellation, and graceful drain) and per-thread pooled callback timers (`sync.delay()` / `Delay`) with convoy-breaking `io_uring` timer batching
