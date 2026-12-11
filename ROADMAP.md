@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.13
+
 + Release 0.10.12
 + Standard library (`http`, `sync`): added stackless deferred HTTP responses (`ResponseWriter.defer()` / `PendingResponse`, supporting HTTP/1.1, HTTP/2, pipelining, cancellation, and graceful drain) and per-thread pooled callback timers (`sync.delay()` / `Delay`) with convoy-breaking `io_uring` timer batching
 + Performance (`http`, `net`, `coro`): moved parked regular-fd plain HTTP/1.1 connections onto `io_uring` provided-buffer `recv_select` and added an inline parked HTTP/1.1 fast path on both `watch_direct` and `watch_parked` (with yielding handler handoff and TLS 1.3 support); added `IOSQE_CQE_SKIP_SUCCESS` to linked `send_then_recv`; fixed false-positive worker rebalancing using monotonic peer request counters and added adaptive `2x` average spare input/output buffer pools (512 shells / 64 MiB per worker)
