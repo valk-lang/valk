@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.12
+
 + Release 0.10.11
 + Performance (`http`, `coro`): removed artificial timed `io_uring` CQE batch delay in `Coro.wait_for_events`; fixed `coro.runnable_count()` to track exact remaining coroutines in the current turn (separating `turn_count()` for synchronous workloads and `has_timers()` for async timer workloads); capped parked HTTP connection state pools (`spare_input_objs`, `spare_contexts`, `spare_writers`) at `SPARE_BUFFERS` (`64`) and released oversized writer output buffers on return
 
