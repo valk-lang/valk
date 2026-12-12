@@ -176,16 +176,22 @@ struct SchedWorker $align(64) {
     }
 }
 
+value SCHED_GLOBAL_SHARDS (16)
+value SCHED_GLOBAL_MASK (15)
+
 struct SchedPool {
     worker_count: uint (0)
     workers: ptr (@undefined)
-    global_q: GlobalTaskQueue (.{})
+    global_qs: ptr (@undefined)
     // Sleeping / timed-parked tasks (doubly-linked list guarded by sleep_guard)
     sleep_guard: uint (0)
     sleep_head: ?*Task (null)
     sleep_tail: ?*Task (null)
     sleep_count: uint (0)
-    // Idle worker parking
+    sleep_seq: uint (0)
+    // Idle worker parking: `idle_pad` sits on its own cache line so hot `sched_wake_one`
+    // reads never false-share with sleep_guard or wake_mutex.
+    idle_pad: DequeSlot (.{})
     #if OS == "win"
     wake_cs: ext.CRITICAL_SECTION (@undefined)
     wake_cond: ext.CONDITION_VARIABLE (@undefined)
@@ -193,22 +199,24 @@ struct SchedPool {
     wake_mutex: ext.pthread_mutex_t ({})
     wake_cond: ext.pthread_cond_t ({})
     #end
-    idle_workers: uint (0)
-    wake_seq: uint (0)
 
     fn worker_at(index: uint) *SchedWorker $inline {
         return (this.workers + index * size_of(SchedWorker)).@cast(*SchedWorker)
+    }
+
+    fn global_q_at(index: uint) *GlobalTaskQueue $inline {
+        return (this.global_qs + index * size_of(GlobalTaskQueue)).@cast(*GlobalTaskQueue)
     }
 }
 
 global current_task: ?*Task (null)
 global current_worker: ?*SchedWorker (null)
+global tls_submit_rr: uint (0)
 
 @shared sched_init_lock: uint (0)
 @shared sched_started: uint (0)
 @shared sched_configured_workers: uint (0)
 @shared sched_pool: ?*SchedPool (null)
-@shared sched_total_steals: uint (0)
 
 //////////////////////////
 // Task Lifecycle & Shared Slots
@@ -325,9 +333,12 @@ fn sched_ensure_started() *SchedPool {
         return existing
     }
 
-    let pool = mem.new[SchedPool](.{
-        worker_count: n
-    })
+    let pool_raw = mem.calloc(size_of(SchedPool) + 64)
+    let pool = ((pool_raw.@cast(uint) + 63) & (~63).to(uint)).@cast(*SchedPool)
+    pool.worker_count = n
+
+    let gq_raw = mem.calloc(SCHED_GLOBAL_SHARDS * size_of(GlobalTaskQueue) + 64)
+    pool.global_qs = ((gq_raw.@cast(uint) + 63) & (~63).to(uint)).@cast(ptr)
 
     #if OS == "win"
     ext.InitializeCriticalSection(@ref(pool.wake_cs))
@@ -347,9 +358,8 @@ fn sched_ensure_started() *SchedPool {
     #end
 
     let workers_bytes = n * size_of(SchedWorker)
-    let workers_mem = mem.alloc(workers_bytes)
-    mem.clear_bytes(workers_mem, workers_bytes)
-    pool.workers = workers_mem
+    let workers_raw = mem.calloc(workers_bytes + 64)
+    pool.workers = ((workers_raw.@cast(uint) + 63) & (~63).to(uint)).@cast(ptr)
 
     let i: uint = 0
     while i < n {
@@ -388,8 +398,7 @@ fn sched_ensure_started() *SchedPool {
 }
 
 fn sched_wake_one(pool: *SchedPool) $inline {
-    atomic(pool.wake_seq + 1)
-    if atomic_load(pool.idle_workers) == 0 : return
+    if atomic_load(pool.idle_pad.val) == 0 : return
     #if OS == "win"
     ext.EnterCriticalSection(@ref(pool.wake_cs))
     ext.WakeConditionVariable(@ref(pool.wake_cond))
@@ -402,8 +411,7 @@ fn sched_wake_one(pool: *SchedPool) $inline {
 }
 
 fn sched_wake_all(pool: *SchedPool) {
-    atomic(pool.wake_seq + 1)
-    if atomic_load(pool.idle_workers) == 0 : return
+    if atomic_load(pool.idle_pad.val) == 0 : return
     #if OS == "win"
     ext.EnterCriticalSection(@ref(pool.wake_cs))
     ext.WakeAllConditionVariable(@ref(pool.wake_cond))
@@ -475,12 +483,15 @@ fn task_enqueue(task: *Task) {
     }
     let w = current_worker
     if isset(w) {
-        if w.deque.push_bottom(task) {
+        if w.deque.push_bottom_sync(task) {
             sched_wake_one(pool)
             return
         }
     }
-    pool.global_q.push(task)
+    let rr = tls_submit_rr
+    tls_submit_rr = rr + 1
+    let shard = (rr ^ ((@ref(tls_submit_rr).@cast(uint)) >> 6)) & SCHED_GLOBAL_MASK
+    pool.global_q_at(shard).push(task)
     sched_wake_one(pool)
 }
 
@@ -517,6 +528,7 @@ fn task_sleep_insert(pool: *SchedPool, task: *Task) {
         atomic(pool.sleep_count + 1)
     }
     spin_release(@ref(pool.sleep_guard))
+    atomic(pool.sleep_seq + 1)
     // Wake an idle worker so it re-evaluates its timedwait deadline
     sched_wake_one(pool)
 }
@@ -797,16 +809,63 @@ fn sched_run_task(worker: *SchedWorker, task: *Task) {
     }
 }
 
+fn sched_global_pop_any(pool: *SchedPool, home: uint) ?*Task {
+    let i: uint = 0
+    while i < SCHED_GLOBAL_SHARDS {
+        let q = pool.global_q_at((home + i) & SCHED_GLOBAL_MASK)
+        if atomic_load(q.count) > 0 {
+            let t = q.pop()
+            if isset(t) : return t
+        }
+        i++
+    }
+    return null
+}
+
+fn sched_global_pop_batch_any(pool: *SchedPool, home: uint, dest: *WorkDeque, max_take: uint) ?*Task {
+    let i: uint = 0
+    while i < SCHED_GLOBAL_SHARDS {
+        let q = pool.global_q_at((home + i) & SCHED_GLOBAL_MASK)
+        if atomic_load(q.count) > 0 {
+            let t = q.pop_batch(dest, max_take)
+            if isset(t) : return t
+        }
+        i++
+    }
+    return null
+}
+
+fn sched_has_any_work(pool: *SchedPool, worker: *SchedWorker) bool {
+    if atomic_load(worker.pinned_count) > 0 : return true
+    let s: uint = 0
+    while s < SCHED_GLOBAL_SHARDS {
+        if atomic_load(pool.global_q_at(s).count) > 0 : return true
+        s++
+    }
+    let n = pool.worker_count
+    let i: uint = 0
+    while i < n {
+        let pw = pool.worker_at(i)
+        let t = atomic_load(pw.deque.top_pad.val)
+        let b = atomic_load(pw.deque.bot_pad.val)
+        if t < b : return true
+        i++
+    }
+    return false
+}
+
 fn sched_find_task(worker: *SchedWorker, pool: *SchedPool, full_scan: bool) ?*Task {
     // 1. Thread-pinned tasks (holding an OS lock on this worker)
     let pinned = worker.pop_pinned()
     if isset(pinned) : return pinned
 
-    // 2. Fairness: periodically check global queue and expired timers
+    let home = (worker.id - 1) & SCHED_GLOBAL_MASK
+
+    // 2. Fairness: periodically check global queues and expired timers
     worker.tick++
     if worker.tick % 61 == 0 {
         sched_expire_sleepers(pool)
-        let g = pool.global_q.pop()
+        let g = sched_global_pop_any(pool, home)
         if isset(g) : return g
     }
 
@@ -814,8 +873,8 @@ fn sched_find_task(worker: *SchedWorker, pool: *SchedPool, full_scan: bool) ?*Ta
     let local = worker.deque.pop_bottom()
     if isset(local) : return local
 
-    // 4. Global queue batch pop
-    let batch = pool.global_q.pop_batch(&worker.deque, 16)
+    // 4. Sharded global queue batch pop
+    let batch = sched_global_pop_batch_any(pool, home, &worker.deque, 16)
     if isset(batch) : return batch
 
     // 5. Expire any ready sleeping tasks
@@ -824,7 +883,7 @@ fn sched_find_task(worker: *SchedWorker, pool: *SchedPool, full_scan: bool) ?*Ta
         if isset(p2) : return p2
         let l2 = worker.deque.pop_bottom()
         if isset(l2) : return l2
-        let g2 = pool.global_q.pop()
+        let g2 = sched_global_pop_any(pool, home)
         if isset(g2) : return g2
     }
 
@@ -840,8 +899,7 @@ fn sched_find_task(worker: *SchedWorker, pool: *SchedPool, full_scan: bool) ?*Ta
             if victim != worker {
                 let stolen = victim.deque.steal_top()
                 if isset(stolen) {
-                    worker.steals++
-                    atomic(sched_total_steals + 1)
+                    atomic_store(worker.steals, worker.steals + 1)
                     return stolen
                 }
             }
@@ -859,8 +917,8 @@ fn sched_worker_idle_wait(worker: *SchedWorker, pool: *SchedPool) {
         gc.collect_if_threshold_almost_reached()
     }
 
-    let seq = atomic_load(pool.wake_seq)
-    if atomic_load(pool.global_q.count) > 0 || atomic_load(worker.pinned_count) > 0 : return
+    let sseq = atomic_load(pool.sleep_seq)
+    if sched_has_any_work(pool, worker) : return
     let nearest_ns = sched_nearest_sleep_ns(pool)
     if nearest_ns > 0 && time.mono_ns() >= nearest_ns : return
 
@@ -869,8 +927,8 @@ fn sched_worker_idle_wait(worker: *SchedWorker, pool: *SchedPool) {
 
     #if OS == "win"
     ext.EnterCriticalSection(@ref(pool.wake_cs))
-    atomic(pool.idle_workers + 1)
-    if atomic_load(pool.wake_seq) == seq && atomic_load(pool.global_q.count) == 0 && atomic_load(worker.pinned_count) == 0 {
+    atomic(pool.idle_pad.val + 1)
+    if atomic_load(pool.sleep_seq) == sseq && !sched_has_any_work(pool, worker) {
         let wait_ms: u32 = ext.INFINITE
         if nearest_ns > 0 {
             let now = time.mono_ns()
@@ -885,12 +943,12 @@ fn sched_worker_idle_wait(worker: *SchedWorker, pool: *SchedPool) {
         }
         if wait_ms > 0 : ext.SleepConditionVariableCS(@ref(pool.wake_cond), @ref(pool.wake_cs), wait_ms)
     }
-    atomic(pool.idle_workers - 1)
+    atomic(pool.idle_pad.val - 1)
     ext.LeaveCriticalSection(@ref(pool.wake_cs))
     #else
     ext.pthread_mutex_lock(@ref(pool.wake_mutex))
-    atomic(pool.idle_workers + 1)
-    if atomic_load(pool.wake_seq) == seq && atomic_load(pool.global_q.count) == 0 && atomic_load(worker.pinned_count) == 0 {
+    atomic(pool.idle_pad.val + 1)
+    if atomic_load(pool.sleep_seq) == sseq && !sched_has_any_work(pool, worker) {
         if nearest_ns == 0 {
             ext.pthread_cond_wait(@ref(pool.wake_cond), @ref(pool.wake_mutex))
         } else {
@@ -913,7 +971,7 @@ fn sched_worker_idle_wait(worker: *SchedWorker, pool: *SchedPool) {
             #end
         }
     }
-    atomic(pool.idle_workers - 1)
+    atomic(pool.idle_pad.val - 1)
     ext.pthread_mutex_unlock(@ref(pool.wake_mutex))
     #end
 
@@ -1023,7 +1081,14 @@ fn sleep_current_task_ns(ns: uint) bool {
 
 /// Returns the total number of work-stealing steals performed across all scheduler workers.
 + fn total_steals() uint {
-    return atomic_load(sched_total_steals)
+    let p = sched_pool ?! return 0
+    let sum: uint = 0
+    let i: uint = 0
+    while i < p.worker_count {
+        sum += atomic_load(p.worker_at(i).steals)
+        i++
+    }
+    return sum
 }
 
 /// Returns how many times the currently executing stealable coroutine migrated between workers.

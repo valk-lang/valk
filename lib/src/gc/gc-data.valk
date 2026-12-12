@@ -31,6 +31,9 @@ value ISLAND_SHARED (0xFFFFFF)
 value ISLAND_SHIFT (40)
 value ISLAND_RECYCLE_DEFAULT_THRESHOLD (65536)
 value ISLAND_ID_INIT_CAP (1024)
+value ISLAND_ID_FRESH_BATCH (64)
+value ISLAND_ID_CACHE_CAP (64)
+value ISLAND_ID_RECYCLE_BATCH (32)
 
 // Initialized in island_id_init() via blocks_init(); global defaults run after thread_init(true)
 shared next_island_id: u32 (@undefined)
@@ -42,6 +45,13 @@ shared island_id_recycled_count: uint (@undefined)
 @shared island_id_ring_cap: uint (@undefined)
 @shared island_id_ring_head: uint (@undefined)
 @shared island_id_ring_tail: uint (@undefined)
+// Per-thread island ID caches (initialized in island_id_thread_init() before Gc.init())
+global tls_island_fresh_cur: u32 (@undefined)
+global tls_island_fresh_end: u32 (@undefined)
+global tls_island_rec_buf: [u32 x ISLAND_ID_CACHE_CAP] (@undefined)
+global tls_island_rec_len: uint (@undefined)
+global tls_island_free_buf: [u32 x ISLAND_ID_CACHE_CAP] (@undefined)
+global tls_island_free_len: uint (@undefined)
 // Pre-split island ID bytes stamped by Pool.get() without touching co_count (+0..3) or flags (+4)
 global current_island_lo: u8 (@undefined)
 global current_island_hi: u16 (@undefined)
@@ -58,6 +68,13 @@ fn island_id_init() {
     island_id_ring_tail = 0
 }
 
+fn island_id_thread_init() {
+    tls_island_fresh_cur = 0
+    tls_island_fresh_end = 0
+    tls_island_rec_len = 0
+    tls_island_free_len = 0
+}
+
 fn island_id_acquire() {
     while atomic(island_id_lock | 1) != 0 {
         $pause()
@@ -68,51 +85,17 @@ fn island_id_release() {
     atomic_store(island_id_lock, 0)
 }
 
-fn alloc_island_id() u32 {
+fn island_id_push_batch(ids: *u32, batch_len: uint) {
     @unsafe
-    let threshold = atomic_load(island_id_recycle_threshold)
-    if atomic_load(island_id_free_count) < threshold {
-        let cur = atomic_load(next_island_id)
-        if cur < ISLAND_SHARED - 1024 {
-            let id = atomic(next_island_id + 1)
-            if id < ISLAND_SHARED : return id
-        }
-    }
-
-    island_id_acquire()
-    let count = atomic_load(island_id_free_count)
-    let cur = atomic_load(next_island_id)
-    if count > 0 && (count >= threshold || cur >= ISLAND_SHARED) {
-        let ring = island_id_ring
-        if isset(ring) {
-            let head = island_id_ring_head
-            let id = @ptrv(ring, u32, head)
-            island_id_ring_head = (head + 1) & (island_id_ring_cap - 1)
-            atomic(island_id_free_count - 1)
-            atomic(island_id_recycled_count + 1)
-            island_id_release()
-            return id
-        }
-    }
-    if cur < ISLAND_SHARED {
-        let id = atomic(next_island_id + 1)
-        island_id_release()
-        if id < ISLAND_SHARED : return id
-    } else {
-        island_id_release()
-    }
-    panic("GC island ID space exhausted")
-}
-
-fn free_island_id(id: u32) {
-    @unsafe
-    if id < ISLAND_FIRST_ID || id >= ISLAND_SHARED : return
+    if batch_len == 0 : return
     island_id_acquire()
     let cap = island_id_ring_cap
     let count = atomic_load(island_id_free_count)
     let ring = island_id_ring
-    if !isset(ring) || count >= cap {
+    let needed = count + batch_len
+    if !isset(ring) || needed > cap {
         let new_cap: uint = cap == 0 ? ISLAND_ID_INIT_CAP : cap * 2
+        while new_cap < needed : new_cap = new_cap * 2
         let new_ring = mem.alloc(new_cap * size_of(u32))
         if isset(ring) {
             if count > 0 {
@@ -138,14 +121,158 @@ fn free_island_id(id: u32) {
         return
     }
     let tail = island_id_ring_tail
-    @ptrv(r, u32, tail) = id
-    island_id_ring_tail = (tail + 1) & (cap - 1)
-    atomic(island_id_free_count + 1)
+    let first = cap - tail
+    if first > batch_len : first = batch_len
+    mem.copy_bytes(ids.@cast(ptr), r + tail * size_of(u32), first * size_of(u32))
+    if batch_len > first {
+        mem.copy_bytes(ids.@cast(ptr) + first * size_of(u32), r, (batch_len - first) * size_of(u32))
+    }
+    island_id_ring_tail = (tail + batch_len) & (cap - 1)
+    atomic(island_id_free_count + batch_len)
     island_id_release()
+}
+
+fn island_id_flush_free_local() {
+    @unsafe
+    let flen = tls_island_free_len
+    if flen > 0 {
+        tls_island_free_len = 0
+        island_id_push_batch(@ref(tls_island_free_buf[0]), flen)
+    }
+}
+
+fn island_id_thread_flush() {
+    @unsafe
+    island_id_flush_free_local()
+    let rlen = tls_island_rec_len
+    if rlen > 0 {
+        tls_island_rec_len = 0
+        island_id_push_batch(@ref(tls_island_rec_buf[0]), rlen)
+    }
+    let cur = tls_island_fresh_cur
+    let end = tls_island_fresh_end
+    tls_island_fresh_cur = 0
+    tls_island_fresh_end = 0
+    if cur < end {
+        let rem = (end - cur).to(uint)
+        let buf: [u32 x ISLAND_ID_FRESH_BATCH] = @undefined
+        let i: uint = 0
+        while i < rem && i < ISLAND_ID_FRESH_BATCH {
+            buf[i] = cur + i.to(u32)
+            i++
+        }
+        island_id_push_batch(@ref(buf[0]), i)
+    }
+}
+
+fn alloc_island_id(batched: bool) u32 {
+    @unsafe
+    if batched {
+        let rlen = tls_island_rec_len
+        if rlen > 0 {
+            rlen--
+            tls_island_rec_len = rlen
+            return tls_island_rec_buf[rlen]
+        }
+    }
+
+    let threshold = atomic_load(island_id_recycle_threshold)
+    if atomic_load(island_id_free_count) < threshold {
+        if batched {
+            let lcur = tls_island_fresh_cur
+            if lcur < tls_island_fresh_end {
+                tls_island_fresh_cur = lcur + 1
+                return lcur
+            }
+            let gcur = atomic_load(next_island_id)
+            if gcur < ISLAND_SHARED - 65536 {
+                let base = atomic(next_island_id + ISLAND_ID_FRESH_BATCH)
+                if base < ISLAND_SHARED {
+                    let end = base + ISLAND_ID_FRESH_BATCH
+                    if end > ISLAND_SHARED : end = ISLAND_SHARED
+                    tls_island_fresh_cur = base + 1
+                    tls_island_fresh_end = end
+                    return base
+                }
+            }
+        } else {
+            let cur = atomic_load(next_island_id)
+            if cur < ISLAND_SHARED - 1024 {
+                let id = atomic(next_island_id + 1)
+                if id < ISLAND_SHARED : return id
+            }
+        }
+    }
+
+    island_id_acquire()
+    let count = atomic_load(island_id_free_count)
+    let cur = atomic_load(next_island_id)
+    if count > 0 && (count >= threshold || cur >= ISLAND_SHARED) {
+        let ring = island_id_ring
+        if isset(ring) {
+            let mask = island_id_ring_cap - 1
+            let head = island_id_ring_head
+            let first = @ptrv(ring, u32, head)
+            let take: uint = 1
+            if batched {
+                let max_take: uint = ISLAND_ID_RECYCLE_BATCH
+                if max_take > count : max_take = count
+                take = max_take
+                let extra = take - 1
+                if extra > 0 {
+                    // Store remaining IDs in reverse so LIFO pop preserves FIFO order
+                    let k: uint = 0
+                    while k < extra {
+                        let slot = (head + 1 + k) & mask
+                        tls_island_rec_buf[extra - 1 - k] = @ptrv(ring, u32, slot)
+                        k++
+                    }
+                    tls_island_rec_len = extra
+                }
+            }
+            island_id_ring_head = (head + take) & mask
+            atomic(island_id_free_count - take)
+            atomic(island_id_recycled_count + take)
+            island_id_release()
+            return first
+        }
+    }
+    if cur < ISLAND_SHARED {
+        let id = atomic(next_island_id + 1)
+        island_id_release()
+        if id < ISLAND_SHARED : return id
+    } else {
+        island_id_release()
+    }
+    panic("GC island ID space exhausted")
+}
+
+fn free_island_id(id: u32) {
+    @unsafe
+    if id < ISLAND_FIRST_ID || id >= ISLAND_SHARED : return
+    let flen = tls_island_free_len
+    tls_island_free_buf[flen] = id
+    flen++
+    let threshold = atomic_load(island_id_recycle_threshold)
+    let limit: uint = threshold < ISLAND_ID_CACHE_CAP ? threshold : ISLAND_ID_CACHE_CAP
+    if limit < 1 : limit = 1
+    if flen < limit {
+        tls_island_free_len = flen
+        return
+    }
+    tls_island_free_len = 0
+    island_id_push_batch(@ref(tls_island_free_buf[0]), flen)
 }
 
 #if TEST
 + fn island_id_set_recycle_threshold_for_test(n: uint) {
+    @unsafe
+    island_id_flush_free_local()
+    let rlen = tls_island_rec_len
+    if rlen > 0 {
+        tls_island_rec_len = 0
+        island_id_push_batch(@ref(tls_island_rec_buf[0]), rlen)
+    }
     atomic_store(island_id_recycle_threshold, n)
 }
 + fn island_id_get_recycle_threshold_for_test() uint {
@@ -155,6 +282,7 @@ fn free_island_id(id: u32) {
     return atomic_load(island_id_recycled_count)
 }
 + fn island_id_free_count_for_test() uint {
+    island_id_flush_free_local()
     return atomic_load(island_id_free_count)
 }
 #end

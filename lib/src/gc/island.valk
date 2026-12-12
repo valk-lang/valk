@@ -67,9 +67,14 @@ fn worker_mail_release(m: *WorkerMail) {
     // Optional per-island GC-traced scratch root (used by `core.clone` on detached islands)
     aux_root: ?ptr (null)
 
+    // Intrusive doubly-linked registry links in `detached_shards[reg_shard]`
+    reg_prev: ?*IslandGc (null)
+    reg_next: ?*IslandGc (null)
+    reg_shard: uint (0)
+
     static fn new(detached: bool) *IslandGc {
         let isl = mem.new[IslandGc](.{
-            id: alloc_island_id()
+            id: alloc_island_id(detached)
             is_detached: detached
         })
         if !detached {
@@ -330,62 +335,82 @@ fn block_drain_remote_slow(block: ptr) bool $noinline {
     return changed
 }
 
-// Detached island registry protected by a lightweight spinlock so STW `collect_shared`
-// can visit every live detached island's stack and shared_roots.
-@shared detached_islands_lock: uint (@undefined)
-@shared detached_islands: ?*Bump (@undefined)
+// 64-way sharded detached island registry so STW `collect_shared` can visit every live
+// detached island's stack and shared_roots with O(1) register/unregister and zero 64-core contention.
+value DETACHED_SHARDS (64)
+value DETACHED_SHARD_MASK (63)
+
+struct DetachedShard $align(64) {
+    lock: uint (0)
+    head: ?*IslandGc (null)
+    count: uint (0)
+}
+
+@shared detached_shards_raw: ?ptr (@undefined)
+@shared detached_shards: ?*DetachedShard (@undefined)
+// Count of non-empty shards (0..DETACHED_SHARDS): updated only on shard 0->1 and 1->0 transitions
 shared detached_island_count: uint (@undefined)
+// Sequential thread slot counter for collision-free shard indexing across worker threads
+shared next_thread_slot: uint (@undefined)
 // Set to 1 once any detached island is created; lets non-stealing apps skip remote-block cache lines.
 @shared ever_detached_island: uint (@undefined)
 
 fn detached_islands_init() {
     active_remote_ops = 0
-    detached_islands_lock = 0
     detached_island_count = 0
+    next_thread_slot = 0
     ever_detached_island = 0
-    detached_islands = Bump.new(64)
+    let raw = mem.calloc(DETACHED_SHARDS * size_of(DetachedShard) + 64)
+    let aligned = ((raw.@cast(uint) + 63) & (~63).to(uint)).@cast(ptr)
+    detached_shards_raw = raw
+    detached_shards = aligned.@cast(*DetachedShard)
 }
 
-fn detached_lock() {
-    while atomic(detached_islands_lock | 1) != 0 {
+fn detached_shard_at(idx: uint) *DetachedShard $inline {
+    return (detached_shards.@cast(ptr) + idx * size_of(DetachedShard)).@cast(*DetachedShard)
+}
+
+fn detached_shard_lock(s: *DetachedShard) $inline {
+    while atomic(s.lock | 1) != 0 {
         $pause()
     }
 }
 
-fn detached_unlock() {
-    atomic_store(detached_islands_lock, 0)
+fn detached_shard_unlock(s: *DetachedShard) $inline {
+    atomic_store(s.lock, 0)
 }
 
 fn register_detached_island(isl: *IslandGc) {
-    atomic_store(ever_detached_island, 1)
-    detached_lock()
-    let list = detached_islands
-    if isset(list) {
-        list.add_ptr(isl.@cast(ptr))
-        atomic(detached_island_count + 1)
-    }
-    detached_unlock()
+    if atomic_load(ever_detached_island) == 0 : atomic_store(ever_detached_island, 1)
+    let idx = gc.thread_slot & DETACHED_SHARD_MASK
+    isl.reg_shard = idx
+    let s = detached_shard_at(idx)
+    detached_shard_lock(s)
+    let old_head = s.head
+    isl.reg_prev = null
+    isl.reg_next = old_head
+    if isset(old_head) : old_head.reg_prev = isl
+    s.head = isl
+    let prev_count = s.count
+    s.count = prev_count + 1
+    if prev_count == 0 : atomic(detached_island_count + 1)
+    detached_shard_unlock(s)
 }
 
 fn unregister_detached_island(isl: *IslandGc) {
-    detached_lock()
-    let list = detached_islands
-    if isset(list) {
-        let base = list.data
-        let count = list.index / size_of(ptr)
-        let i: uint = 0
-        while i < count {
-            if @ptrv(base, ptr, i) == isl.@cast(ptr) {
-                let last = count - 1
-                if i != last : @ptrv(base, ptr, i) = @ptrv(base, ptr, last)
-                list.index = last * size_of(ptr)
-                atomic(detached_island_count - 1)
-                break
-            }
-            i++
-        }
-    }
-    detached_unlock()
+    let s = detached_shard_at(isl.reg_shard)
+    detached_shard_lock(s)
+    let prev = isl.reg_prev
+    let next = isl.reg_next
+    if isset(prev) : prev.reg_next = next
+    else : s.head = next
+    if isset(next) : next.reg_prev = prev
+    isl.reg_prev = null
+    isl.reg_next = null
+    let next_count = s.count - 1
+    s.count = next_count
+    if next_count == 0 : atomic(detached_island_count - 1)
+    detached_shard_unlock(s)
 }
 
 //////////////////////////
@@ -459,8 +484,8 @@ fn unregister_detached_island(isl: *IslandGc) {
     let prev = g.island
     let current = @ptrv(g.current_coro, ?coro.Coro)
     g.saved_detached_top = prev.stack_top ?? (isset(current) ? current.stack_top : g.stack_top)
-    g.saved_dont_stop = g.dont_stop
-    g.dont_stop = true
+    g.saved_state = g.state
+    g.state = GcState.disabled
     g.sync_island_out(prev)
     let root = g.root_island
     g.island = root
@@ -484,7 +509,7 @@ fn unregister_detached_island(isl: *IslandGc) {
     g.island = prev
     g.sync_island_in(prev)
     set_current_island(prev.id)
-    g.dont_stop = g.saved_dont_stop
+    g.state = g.saved_state
     g.saved_detached_top = null
 }
 

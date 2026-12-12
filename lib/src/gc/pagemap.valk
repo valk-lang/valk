@@ -35,9 +35,18 @@ value PM_L2_MASK (2047)
 @shared pagemap_min: uint (@undefined)
 @shared pagemap_max: uint (@undefined)
 
-// Threads currently executing scan_stacks(); prevents freeing a block while
-// another thread's conservative stack scan may still be inspecting it.
-shared active_scans: uint (@undefined)
+// 64-way sharded active stack scan counters; prevents freeing a block while
+// another thread's conservative stack scan may still be inspecting it, without
+// cross-core cache-line contention on every local GC scan.
+value SCAN_SHARDS (64)
+value SCAN_SHARD_MASK (63)
+
+struct ScanShard $align(64) {
+    count: uint (0)
+}
+
+@shared scan_shards_raw: ?ptr (@undefined)
+@shared scan_shards: ?*ScanShard (@undefined)
 shared pagemap_unreg_seq: uint (@undefined)
 
 // Deferred free kinds stored in deferred_frees
@@ -64,8 +73,36 @@ fn pagemap_init() {
     pagemap_root = mem.calloc(PM_L0_SIZE * size_of(ptr))
     pagemap_min = 0xFFFFFFFFFFFFFFFF
     pagemap_max = 0
-    active_scans = 0
+    let raw = mem.calloc(SCAN_SHARDS * size_of(ScanShard) + 64)
+    let aligned = ((raw.@cast(uint) + 63) & (~63).to(uint)).@cast(ptr)
+    scan_shards_raw = raw
+    scan_shards = aligned.@cast(*ScanShard)
     pagemap_unreg_seq = 0
+}
+
+fn scan_shard_at(idx: uint) *ScanShard $inline {
+    return (scan_shards.@cast(ptr) + idx * size_of(ScanShard)).@cast(*ScanShard)
+}
+
+fn active_scan_enter(slot: uint) $inline {
+    let s = scan_shard_at(slot & SCAN_SHARD_MASK)
+    atomic(s.count + 1)
+}
+
+fn active_scan_leave(slot: uint) $inline {
+    let s = scan_shard_at(slot & SCAN_SHARD_MASK)
+    atomic(s.count - 1)
+}
+
+fn has_active_scans() bool {
+    let base = scan_shards
+    if !isset(base) : return false
+    let i: uint = 0
+    while i < SCAN_SHARDS {
+        if atomic_load(scan_shard_at(i).count) != 0 : return true
+        i++
+    }
+    return false
 }
 
 fn slab_map_anon_flag() i32 {
@@ -341,7 +378,7 @@ fn flush_deferred_frees(list: *Bump) {
 
 fn drain_deferred_frees(list: *Bump) {
     if list.index == 0 : return
-    if atomic_load(active_scans) != 0 : return
+    if has_active_scans() : return
     let adr = list.data
     let end = adr + list.index
     list.reset()
