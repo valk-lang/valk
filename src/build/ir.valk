@@ -5,7 +5,6 @@
 fn generate_unit_modules(build: Build) !Error {
     mark_reachable(build) !>
     let non_susp_tls_funcs = compute_tls_effects(build)
-    compute_steal_effects(build)
 
     each build.lists.units as unit {
         each unit.functions as func {
@@ -139,15 +138,6 @@ fn generate_unit_module(build: Build, unit: Unit, non_susp_tls_funcs: Map[bool])
         out.append_text("\n")
     }
     out.append_text("\n")
-
-    each unit.steal_sites as site {
-        if !site.caller.info_used : continue
-        out.append_text("@\"")
-        out.append_text(site.flag_name)
-        out.append_text("\" = internal constant i1 ")
-        out.append_text((site.callee.pins_to_thread || site.caller.in_global_init) ? "0\n" : "1\n")
-    }
-    if unit.steal_sites.length > 0 : out.append_text("\n")
 
     ir_write_allocator_helpers(out, build, unit) !>
 
@@ -1505,11 +1495,18 @@ fn is_steal_safe_global(g: Global) bool {
     return isset(gt) && !gt.has_gc_refs()
 }
 
-// Whole-program pinning analysis: marks functions that touch user thread-local globals,
-// thread-bound I/O / event-loop state, non-isolated stdlib GC caches, or non-stealable `co`
-// launches so only provably isolated coroutines lower to work-stealing Tasks.
-fn compute_steal_effects(build: Build) {
-    if build.options.target.os == "wasm" : return
+// Whole-program pinning verification for explicit `co atomic` call sites.
+// Reports a compile error with the exact offending global/call/local-co if any
+// `co atomic` target touches thread-bound state or runs inside a global initializer.
+fn check_steal_effects(build: Build) !Error {
+    let has_sites = false
+    each build.lists.units as unit {
+        if unit.steal_sites.length > 0 {
+            has_sites = true
+            break
+        }
+    }
+    if !has_sites : return
 
     let queue = Array[Func]{}
     let init_queue = Array[Func]{}
@@ -1518,6 +1515,7 @@ fn compute_steal_effects(build: Build) {
     each build.lists.units as unit {
         each unit.functions as func {
             func.pins_to_thread = false
+            func.pin_reason = ""
             func.in_global_init = false
             func.called_by.clear()
         }
@@ -1525,7 +1523,7 @@ fn compute_steal_effects(build: Build) {
 
     each build.lists.units as unit {
         each unit.functions as func {
-            if func.is_extern || func.is_generic_base || !func.info_used : continue
+            if func.is_extern || func.is_generic_base || !func.parsed_ast : continue
             if isset(func.global_init) {
                 func.in_global_init = true
                 init_queue.append(func)
@@ -1545,11 +1543,17 @@ fn compute_steal_effects(build: Build) {
             }
             if is_steal_barrier_func(func) : continue
 
-            let pinned = func.is_entrance || func.has_pinned_co
-            if !pinned && func.ns.pkg.name == "valk" {
+            let reason = ""
+            if func.is_entrance {
+                reason = "calls $entrance function '" + func.name + "'"
+            } else if func.has_pinned_co {
+                reason = "launches a thread-local 'co' in '" + func.name + "' (use 'co atomic' instead)"
+            }
+            if reason.bytes == 0 && func.ns.pkg.name == "valk" {
                 let ns = func.ns.name
-                if ns == "coro" : pinned = true
-                else if ns == "io" {
+                if ns == "coro" {
+                    reason = "calls thread-bound 'coro." + func.name + "'"
+                } else if ns == "io" {
                     let n = func.name
                     if n.starts_with("uring") || n.starts_with("sqe") || n.starts_with("linked_sqe")
                         || n == "detached_sqe" || n == "link_timeout" || n == "close_direct"
@@ -1559,7 +1563,7 @@ fn compute_steal_effects(build: Build) {
                         || n == "arm_kqueue_timer" || n == "cancel_kqueue_wait_events"
                         || n == "await_process_exit" || n.starts_with("overlap") || n == "associate"
                         || n.starts_with("await_overlap") || n == "cancel_overlap" || n == "completion_event" {
-                        pinned = true
+                        reason = "calls thread-bound 'io." + n + "'"
                     }
                 } else if ns == "net" {
                     let n = func.name
@@ -1568,27 +1572,28 @@ fn compute_steal_effects(build: Build) {
                         || n == "direct_op" || n == "direct_send" || n == "send_then_recv"
                         || n == "shutdown_direct" || n == "recv_direct" || n == "send_direct"
                         || n == "wrap_direct" || n == "detach_for_migrate" {
-                        pinned = true
+                        reason = "calls thread-bound 'net." + n + "'"
                     }
                 }
             }
-            if !pinned {
+            if reason.bytes == 0 {
                 each func.globals_used as g {
                     if !is_steal_safe_global(g) {
-                        pinned = true
+                        reason = "accesses thread-local global '" + g.name + "' in '" + func.name + "'"
                         break
                     }
                 }
             }
-            if pinned {
+            if reason.bytes > 0 {
                 func.pins_to_thread = true
+                func.pin_reason = reason
                 queue.append(func)
             }
         }
     }
 
-    // Propagate `in_global_init` downward from global default initializers so a `co`
-    // launched during `#loop globals` stays local and never deadlocks worker startup.
+    // Propagate `in_global_init` downward from global default initializers so `co atomic`
+    // is rejected during `#loop globals` (before scheduler startup).
     while true {
         let func = init_queue.pop_last() ! break
         each func.effect_callees as callee {
@@ -1599,7 +1604,7 @@ fn compute_steal_effects(build: Build) {
         }
     }
 
-    let pinned_ifaces = Map[bool]{}
+    let pinned_ifaces = Map[String]{}
     let changed = true
     while changed {
         changed = false
@@ -1608,6 +1613,7 @@ fn compute_steal_effects(build: Build) {
             each func.called_by as caller {
                 if !caller.pins_to_thread && !is_steal_barrier_func(caller) {
                     caller.pins_to_thread = true
+                    caller.pin_reason = func.pin_reason + (func.pin_reason.contains(" (via ") ? "" : " (via '" + func.name + "')")
                     queue.append(caller)
                 }
             }
@@ -1621,7 +1627,7 @@ fn compute_steal_effects(build: Build) {
                 let concrete = adapter.interface_concrete ?! continue
                 let impl = concrete.get_func(ifunc.name) ?? ifunc
                 if impl.pins_to_thread {
-                    pinned_ifaces.set(key, true)
+                    pinned_ifaces.set(key, impl.pin_reason)
                     changed = true
                     break
                 }
@@ -1630,29 +1636,17 @@ fn compute_steal_effects(build: Build) {
         if changed {
             each build.lists.units as unit {
                 each unit.functions as func {
-                    if func.pins_to_thread || func.is_extern || func.is_generic_base || !func.info_used : continue
+                    if func.pins_to_thread || func.is_extern || func.is_generic_base || !func.parsed_ast : continue
                     if is_steal_barrier_func(func) : continue
                     let ifaces = func.indirect_iface_calls
                     if !isset(ifaces) : continue
                     each ifaces as ifunc {
-                        if pinned_ifaces.has(region_iface_key(ifunc)) {
-                            func.pins_to_thread = true
-                            queue.append(func)
-                            break
-                        }
+                        let ireason = pinned_ifaces.get(region_iface_key(ifunc)) ! continue
+                        func.pins_to_thread = true
+                        func.pin_reason = ireason
+                        queue.append(func)
+                        break
                     }
-                }
-            }
-        }
-        // A steal site whose callee turns out pinned falls back to local `Coro.new`,
-        // which pins its caller so a detached Task never launches a local thread-bound Coro.
-        each build.lists.units as unit {
-            each unit.steal_sites as site {
-                if !site.caller.info_used : continue
-                if site.callee.pins_to_thread && !site.caller.pins_to_thread && !is_steal_barrier_func(site.caller) {
-                    site.caller.pins_to_thread = true
-                    queue.append(site.caller)
-                    changed = true
                 }
             }
         }
@@ -1661,6 +1655,21 @@ fn compute_steal_effects(build: Build) {
     each build.lists.units as unit {
         each unit.functions as func {
             func.called_by.clear()
+        }
+    }
+
+    each build.lists.units as unit {
+        each unit.steal_sites as site {
+            if !site.caller.parsed_ast : continue
+            if site.caller.in_global_init {
+                site.exp.error("Cannot use 'co atomic' inside a global initializer") ! {
+                    if !build.options.keep_going : throw E
+                }
+            } else if site.callee.pins_to_thread {
+                site.exp.error("Cannot run '" + site.callee.name + "' with 'co atomic': " + site.callee.pin_reason) ! {
+                    if !build.options.keep_going : throw E
+                }
+            }
         }
     }
 }
