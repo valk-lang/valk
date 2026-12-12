@@ -1,4 +1,5 @@
 use core
+use gc
 use io
 
 // Every thread of the matcher carries a capture slot per program counter, and the two
@@ -6,15 +7,114 @@ use io
 // be more than this is refused at compile time rather than allocated: a few thousand
 // groups in one pattern are an attack, not a regex.
 value CAPTURE_SLOT_LIMIT (8000000)
+value REGEX_CACHE_SLOTS (16)
+
+shared regex_next_id: u64 (1)
+global thread_regex_cache: ?RegexCacheRing (null)
+
+class RegexCache {
+    id: u64 (0)
+    forward: ?Dfa (null)
+    backward: ?Dfa (null)
+    inner_dfa: ?Dfa (null)
+    vm: ?Vm (null)
+}
+
+class RegexCacheRing {
+    last: ?RegexCache (null)
+    entries: Array[RegexCache] (.{})
+    hand: uint (0)
+
+    fn get(id: u64) RegexCache {
+        let last = this.last
+        if isset(last) && last.id == id : return last
+        each this.entries as entry {
+            if entry.id == id {
+                this.last = entry
+                return entry
+            }
+        }
+        let created = RegexCache { id: id }
+        if this.entries.length < REGEX_CACHE_SLOTS {
+            this.entries.append(created)
+        } else {
+            this.entries[this.hand] = created
+            this.hand = (this.hand + 1) & (REGEX_CACHE_SLOTS - 1)
+        }
+        this.last = created
+        return created
+    }
+}
+
+fn regex_get_cache(id: u64) RegexCache {
+    if gc.is_detached_island() {
+        @unsafe
+        let raw = gc.island_get_cache_root()
+        if isset(raw) : return raw.@cast(RegexCacheRing).get(id)
+        let ring = RegexCacheRing {}
+        gc.island_set_cache_root(ring.@cast(ptr))
+        return ring.get(id)
+    }
+    let ring = thread_regex_cache
+    if !isset(ring) {
+        ring = RegexCacheRing {}
+        thread_regex_cache = ring
+    }
+    return ring.get(id)
+}
+
+fn pack_group_names(names: Array[String]) String {
+    let any = false
+    each names as name {
+        if name.bytes > 0 {
+            any = true
+            break
+        }
+    }
+    if !any : return ""
+    let buf = ByteBuffer.new(names.length * 8)
+    each names as name {
+        if name.bytes > 0 : buf.write(name)
+        buf.write_byte(0)
+    }
+    return buf.into_string()
+}
+
+fn group_name_index(packed: String, name: String) uint !LookupError {
+    if packed.bytes == 0 || name.bytes == 0 : throw .missing
+    let len = packed.bytes
+    let nlen = name.bytes
+    let idx: uint = 1
+    let pos: uint = 0
+    while pos < len {
+        let end = pos
+        while end < len && packed[end] != 0 : end++
+        if end - pos == nlen {
+            let eq = true
+            let i: uint = 0
+            while i < nlen {
+                if packed[pos + i] != name[i] {
+                    eq = false
+                    break
+                }
+                i++
+            }
+            if eq : return idx
+        }
+        idx++
+        pos = end + 1
+    }
+    throw .missing
+}
 
 /// A compiled regular expression, matched without backtracking.
 ///
 /// The engine builds a DFA as it searches and runs a Pike VM only to fill in capture groups:
 /// matching takes time proportional to the text length times the pattern size, and
 /// backreferences and lookaround are not supported. Offsets are byte offsets into the text. `$` without the `m` flag matches only
-/// at the very end of the text, and `\b`, `\w` and `\d` are ASCII-only. A `Regex` keeps a
-/// matcher cache that every match call reuses, so do not use one object from several
-/// threads at once.
+/// at the very end of the text, and `\b`, `\w` and `\d` are ASCII-only. A `Regex` is
+/// immutable once compiled, and its matcher caches live per thread / detached task, so an
+/// `atomic Regex` can be shared freely across threads and `co atomic` tasks.
 ///
 /// ```valk
 /// let re = regex.Regex.new("(?P<user>\\w+)@(?P<host>[\\w.]+)") ! panic("bad pattern")
@@ -24,19 +124,17 @@ value CAPTURE_SLOT_LIMIT (8000000)
 + class Regex {
     /// The source pattern the regex was compiled from.
     + pattern: String
-    - program: Array[Inst]
+    - id: u64
+    - program: Program
     - groups: uint
-    - names: Array[String]
+    - group_names_packed: String
     - anchored: bool (false)
-    - vm: ?Vm (null)
     // The DFAs find where a match ends and where it starts; the VM only fills in groups
-    - reverse_program: Array[Inst]
+    - reverse_program: Program
     // What a search skips past
     - filter: StartFilter
     // Where each group's slots lie relative to the match, when the pattern fixes that
     - fixed_slots: ?Array[uint] (null)
-    - forward: ?Dfa (null)
-    - backward: ?Dfa (null)
 
     /// Compiles `pattern` with the given `flags`.
     ///
@@ -63,10 +161,11 @@ value CAPTURE_SLOT_LIMIT (8000000)
         }
         let regex = SELF {
             pattern: pattern
-            program: program
+            id: atomic(regex_next_id + 1)
+            program: Program { insts: program }
             groups: groups
-            names: names
-            reverse_program: Compiler.compile_reverse(node) !>
+            group_names_packed: pack_group_names(names)
+            reverse_program: Program { insts: Compiler.compile_reverse(node) !> }
             filter: StartFilter.build(node, program)
         }
         regex.anchored = starts_anchored(node)
@@ -82,8 +181,22 @@ value CAPTURE_SLOT_LIMIT (8000000)
     /// Index 0 is the whole match and is always `null`; the array is a fresh copy.
     + fn group_names() Array[?String] {
         let out = Array[?String]{ null }
-        each this.names as name {
-            out.append(name.bytes == 0 ? null : name)
+        let packed = this.group_names_packed
+        if packed.bytes == 0 {
+            let i: uint = 0
+            while i < this.groups {
+                out.append(null)
+                i++
+            }
+            return out
+        }
+        let pos: uint = 0
+        let len = packed.bytes
+        while pos < len {
+            let end = pos
+            while end < len && packed[end] != 0 : end++
+            out.append(end == pos ? null : packed.range(pos, end - pos))
+            pos = end + 1
         }
         return out
     }
@@ -92,25 +205,25 @@ value CAPTURE_SLOT_LIMIT (8000000)
     ///
     /// Throws `LookupError` when no group has that name.
     + fn group_index(name: String) uint !LookupError {
-        let i: uint = 0
-        while i < this.names.length {
-            if this.names[i] == name : return i + 1
-            i++
-        }
-        throw .missing
+        return group_name_index(this.group_names_packed, name) !>
     }
 
     /// Returns whether the pattern matches anywhere in `text`.
     + fn is_match(text: String) bool {
+        let cache = regex_get_cache(this.id)
         let end = DFA_NONE
         if isset(this.filter.inner) && !this.anchored {
-            let _, found = this.span(text, 0, false)
+            let _, found = this.span(text, 0, false, cache)
             end = found
         } else {
-            end = this.forward_dfa().find_end(text, 0, this.anchored, true, this.filter)
+            this.ensure_forward(cache)
+            let forward = cache.forward ?! panic("missing forward dfa")
+            end = this.find_end(forward, text, 0, this.anchored, true)
         }
         if end != DFA_FAIL : return end != DFA_NONE
-        return isset(this.run_vm(text, 0, this.anchored))
+        this.ensure_vm(cache)
+        let vm = cache.vm ?! panic("missing vm")
+        return this.program.exec_vm(vm, text, 0, this.anchored, this.filter.prefix)
     }
 
     /// Returns the leftmost match that starts at or after byte offset `start`, or `null`.
@@ -119,16 +232,12 @@ value CAPTURE_SLOT_LIMIT (8000000)
     /// with `^` (without `m`) or `\A` finds nothing when `start` is above 0. Returns `null`
     /// when `start` is past the end of `text`.
     + fn find(text: String, start: uint (0)) ?Match {
-        let slots = this.run(text, start, false)
-        if !isset(slots) : return null
-        return Match { text: text, slots: slots, regex: this }
+        return this.match_cached(text, start, false, regex_get_cache(this.id))
     }
 
     /// Returns the match that begins exactly at byte offset `start`, or `null`.
     + fn match_at(text: String, start: uint (0)) ?Match {
-        let slots = this.run(text, start, true)
-        if !isset(slots) : return null
-        return Match { text: text, slots: slots, regex: this }
+        return this.match_cached(text, start, true, regex_get_cache(this.id))
     }
 
     /// Returns every non-overlapping match from left to right, at most `limit` (0 means all).
@@ -136,9 +245,10 @@ value CAPTURE_SLOT_LIMIT (8000000)
     /// After an empty match the search continues one character further.
     + fn find_all(text: String, limit: uint (0)) Array[Match] {
         let out = Array[Match]{}
+        let cache = regex_get_cache(this.id)
         let pos: uint = 0
         while pos <= text.bytes {
-            let m = this.find(text, pos)
+            let m = this.match_cached(text, pos, false, cache)
             if !isset(m) : break
             out.append(m)
             if limit > 0 && out.length >= limit : break
@@ -163,8 +273,9 @@ value CAPTURE_SLOT_LIMIT (8000000)
         let pos: uint = 0
         let last: uint = 0
         let count: uint = 0
+        let cache = regex_get_cache(this.id)
         while pos <= text.bytes {
-            let m = this.find(text, pos)
+            let m = this.match_cached(text, pos, false, cache)
             if !isset(m) : break
             let prefix = text.view(last, m.start - last)
             if prefix.length > 0 {
@@ -228,11 +339,12 @@ value CAPTURE_SLOT_LIMIT (8000000)
     /// characters, never at either end of the text or right after the previous split.
     + fn split(text: String, limit: uint (0)) Array[String] {
         let out = Array[String]{}
+        let cache = regex_get_cache(this.id)
         let pos: uint = 0
         let last: uint = 0
         while pos <= text.bytes {
             if limit > 0 && out.length + 1 >= limit : break
-            let m = this.find(text, pos)
+            let m = this.match_cached(text, pos, false, cache)
             if !isset(m) : break
             if m.end == m.start {
                 // An empty match splits between characters, never at the
@@ -255,25 +367,122 @@ value CAPTURE_SLOT_LIMIT (8000000)
     }
 
     fn run(text: String, start: uint, anchored: bool) ?&[uint] {
+        let m = this.match_cached(text, start, anchored, regex_get_cache(this.id)) ?! return null
+        return m.slots
+    }
+
+    - fn match_cached(text: String, start: uint, anchored: bool, cache: RegexCache) ?Match {
         if start > text.bytes : return null
         if this.anchored && start > 0 && !anchored : return null
         anchored = anchored || this.anchored
-        let begin, end = this.span(text, start, anchored)
+        let begin, end = this.span(text, start, anchored, cache)
         if end == DFA_NONE : return null
-        if end == DFA_FAIL : return this.run_vm(text, start, anchored)
-        if this.groups == 0 : return [uint]{ begin, end }
+        if end == DFA_FAIL {
+            this.ensure_vm(cache)
+            let vm = cache.vm ?! panic("missing vm")
+            if !this.program.exec_vm(vm, text, start, anchored, this.filter.prefix) : return null
+            return Match { text: text, slots: vm.result.copy().view(), groups: this.groups, group_names: this.group_names_packed }
+        }
+        if this.groups == 0 {
+            return Match { text: text, slots: [uint]{ begin, end }, groups: 0, group_names: this.group_names_packed }
+        }
         let fixed = this.fixed_slots
-        if isset(fixed) : return resolve_fixed_slots(fixed, begin, end)
+        if isset(fixed) {
+            let slots = [uint]{ 0 x fixed.length }
+            fill_fixed_slots(fixed, begin, end, slots)
+            return Match { text: text, slots: slots, groups: this.groups, group_names: this.group_names_packed }
+        }
         // The match is known: only the groups are left to find
-        let slots = this.get_vm().exec_span(text, begin, end)
-        if isset(slots) : return slots
-        return this.run_vm(text, begin, true)
+        this.ensure_vm(cache)
+        let vm = cache.vm ?! panic("missing vm")
+        if this.program.exec_span_vm(vm, text, begin, end) {
+            return Match { text: text, slots: vm.scratch.copy().view(), groups: this.groups, group_names: this.group_names_packed }
+        }
+        if !this.program.exec_vm(vm, text, begin, true, this.filter.prefix) : return null
+        return Match { text: text, slots: vm.result.copy().view(), groups: this.groups, group_names: this.group_names_packed }
+    }
+
+    // The end of the leftmost-first match at or after `start` (with `earliest`, the first
+    // position where any match ends); DFA_NONE without a match, DFA_FAIL when the cache
+    // thrashes and the VM should search instead
+    fn find_end(dfa: Dfa, text: String, start: uint, anchored: bool, earliest: bool) uint {
+        if dfa.failed : return DFA_FAIL
+        let length = text.bytes
+        let data = text.data
+        let stride = dfa.stride
+        let pos = start
+        let state = dfa.start_state(start == 0 ? DFA_FLAG_NONE : dfa_flag(text[start - 1]), !anchored)
+        let row = state * stride
+        // After the start state: adding a state can move the table
+        let cells = dfa.table.items()
+        // Decided once per search, so the start-state test is predictable when skipping is off
+        let can_skip = !anchored && (isset(this.filter.prefix) || (this.filter.first.length > 0 && (dfa.skip_tries < 64 || dfa.skip_gain >= dfa.skip_tries * 4)))
+        if can_skip {
+            let skip = this.filter.skip_ahead(text, pos, dfa)
+            if skip != pos {
+                pos = skip
+                if pos < length {
+                    row = dfa.start_state(dfa_flag(@ptrv(data, u8, pos - 1)), true) * stride
+                    cells = dfa.table.items()
+                }
+            }
+        }
+        // Entries that leave the fast path: a match, the dead state (row 0), an unknown
+        // transition and, when skipping, an unanchored start state
+        let special: u32 = can_skip ? 3 : 1
+        let last = DFA_NONE
+        while pos < length {
+            let b = @ptrv(data, u8, pos)
+            let class = dfa.classes[b.to(uint)].to(uint)
+            let entry = @ptrv(cells, u32, row + class)
+            if (entry & special) == 0 && entry >= 8 {
+                row = (entry >> 3).to(uint)
+                pos++
+                continue
+            }
+            let width: uint = 1
+            if b >= 0x80 {
+                let ch = core.unicode_read(text, pos)
+                entry = this.program.high(dfa, row / stride, ch.code)
+                if dfa.failed : return DFA_FAIL
+                cells = dfa.table.items()
+                width = ch.count
+            } else if entry == 0 {
+                entry = this.program.compute(dfa, row / stride, class)
+                if dfa.failed : return DFA_FAIL
+                cells = dfa.table.items()
+            }
+            if (entry & 1) != 0 {
+                last = pos
+                if earliest : return pos
+            }
+            row = (entry >> 3).to(uint)
+            pos += width
+            if row == 0 {
+                dfa.stop = pos
+                return last
+            }
+            if (entry & special & 2) != 0 && pos < length {
+                // Nothing alive but the restart: skip to the next byte that can begin a match
+                let skip = this.filter.skip_ahead(text, pos, dfa)
+                if skip != pos {
+                    pos = skip
+                    if pos >= length : break
+                    row = dfa.start_state(dfa_flag(@ptrv(data, u8, pos - 1)), true) * stride
+                    cells = dfa.table.items()
+                }
+            }
+        }
+        dfa.stop = length
+        if this.program.final_match(dfa, row / stride, DFA_FLAG_NONE) : last = length
+        return last
     }
 
     // The leftmost match from `start` as (start, end); the end is DFA_NONE when there is
     // none and DFA_FAIL when the DFAs gave up
-    fn span(text: String, start: uint, anchored: bool) (uint, uint) {
-        let forward = this.forward_dfa()
+    fn span(text: String, start: uint, anchored: bool, cache: RegexCache) (uint, uint) {
+        this.ensure_forward(cache)
+        let forward = cache.forward ?! panic("missing forward dfa")
         let from = start
         let inner = this.filter.inner
         let prefix = this.filter.prefix
@@ -282,19 +491,16 @@ value CAPTURE_SLOT_LIMIT (8000000)
             if end != DFA_RETRY : return (begin, end)
             from = begin
         } else if isset(inner) && !anchored {
-            let begin, end = this.span_inner(inner, forward, text, start)
+            let begin, end = this.span_inner(forward, text, start, cache)
             if end != DFA_RETRY : return (begin, end)
             // The occurrences before `begin` are ruled out
             from = begin
         }
-        let end = forward.find_end(text, from, anchored, false, this.filter)
+        let end = this.find_end(forward, text, from, anchored, false)
         if end == DFA_NONE || end == DFA_FAIL || anchored : return (from, end)
-        let backward = this.backward
-        if !isset(backward) {
-            backward = Dfa.new(this.reverse_program, true)
-            this.backward = backward
-        }
-        let begin = backward.find_start(text, end, from)
+        this.ensure_backward(cache)
+        let backward = cache.backward ?! panic("missing backward dfa")
+        let begin = this.reverse_program.find_start(backward, text, end, from)
         if begin == DFA_FAIL || begin == DFA_NONE : return (from, DFA_FAIL)
         return (begin, end)
     }
@@ -308,7 +514,7 @@ value CAPTURE_SLOT_LIMIT (8000000)
         while true {
             let at = text.index_of(prefix, from) ! return (start, DFA_NONE)
             if at < stop : return (from, DFA_RETRY)
-            let end = forward.find_end(text, at, true, false, this.filter)
+            let end = this.find_end(forward, text, at, true, false)
             if end == DFA_FAIL : return (start, DFA_FAIL)
             if end != DFA_NONE : return (at, end)
             stop = forward.stop
@@ -321,9 +527,11 @@ value CAPTURE_SLOT_LIMIT (8000000)
     // confirms the match. The prefix cannot consume the literal's bytes, so no match passes
     // an occurrence inside its prefix: when the forward read fails, the match starts after the
     // occurrence, and the backward read never needs to go past the previous one
-    fn span_inner(inner: InnerLiteral, forward: Dfa, text: String, start: uint) (uint, uint) {
+    fn span_inner(forward: Dfa, text: String, start: uint, cache: RegexCache) (uint, uint) {
+        let inner = this.filter.inner ?! return (start, DFA_RETRY)
         let literal = inner.literal
-        let dfa = inner.get_dfa()
+        this.ensure_inner(cache)
+        let dfa = cache.inner_dfa ?! panic("missing inner dfa")
         let from = start
         let bound = start
         let stop: uint = 0
@@ -331,10 +539,10 @@ value CAPTURE_SLOT_LIMIT (8000000)
             let at = text.index_of(literal, from) ! return (start, DFA_NONE)
             // A forward read stopped past this occurrence: the plain search reads each byte once
             if at < stop : return (from, DFA_RETRY)
-            let begin = dfa.find_start(text, at, at < bound ? at : bound)
+            let begin = inner.program.find_start(dfa, text, at, at < bound ? at : bound)
             if begin == DFA_FAIL : return (start, DFA_FAIL)
             if begin != DFA_NONE {
-                let end = forward.find_end(text, begin, true, false, this.filter)
+                let end = this.find_end(forward, text, begin, true, false)
                 if end == DFA_FAIL : return (start, DFA_FAIL)
                 if end != DFA_NONE : return (begin, end)
                 stop = forward.stop
@@ -345,23 +553,50 @@ value CAPTURE_SLOT_LIMIT (8000000)
     }
 
     fn run_vm(text: String, start: uint, anchored: bool) ?&[uint] {
-        return this.get_vm().exec(text, start, anchored, this.filter.prefix)
+        let cache = regex_get_cache(this.id)
+        this.ensure_vm(cache)
+        let vm = cache.vm ?! return null
+        if !this.program.exec_vm(vm, text, start, anchored, this.filter.prefix) : return null
+        return vm.result.copy().view()
     }
 
-    fn get_vm() Vm {
-        let vm = this.vm
-        if isset(vm) : return vm
-        vm = Vm.new(this.program, (this.groups + 1) * 2)
-        this.vm = vm
-        return vm
+    fn ensure_vm(cache: RegexCache) {
+        if isset(cache.vm) : return
+        let slots = (this.groups + 1) * 2
+        let vm = Vm {
+            slots: slots
+            text: ""
+            current: ThreadList.new(0, 0)
+            next: ThreadList.new(0, 0)
+            stack: Array[uint]{}
+            scratch: Array[uint]{ SLOT_UNSET x slots }
+            result: Array[uint]{ SLOT_UNSET x slots }
+            first: Array[u8]{}
+        }
+        this.program.init_vm(vm)
+        cache.vm = vm
     }
 
-    fn forward_dfa() Dfa {
-        let forward = this.forward
-        if isset(forward) : return forward
-        let dfa = Dfa.new(this.program, false)
-        this.forward = dfa
-        return dfa
+    fn ensure_forward(cache: RegexCache) {
+        if isset(cache.forward) : return
+        let dfa = Dfa { longest: false, mark: Array[uint]{}, stack: Array[uint]{} }
+        this.program.init_dfa(dfa)
+        cache.forward = dfa
+    }
+
+    fn ensure_backward(cache: RegexCache) {
+        if isset(cache.backward) : return
+        let dfa = Dfa { longest: true, mark: Array[uint]{}, stack: Array[uint]{} }
+        this.reverse_program.init_dfa(dfa)
+        cache.backward = dfa
+    }
+
+    fn ensure_inner(cache: RegexCache) {
+        if isset(cache.inner_dfa) : return
+        let inner = this.filter.inner ?! panic("missing inner literal")
+        let dfa = Dfa { longest: true, mark: Array[uint]{}, stack: Array[uint]{} }
+        inner.program.init_dfa(dfa)
+        cache.inner_dfa = dfa
     }
 
     /// Returns an independent copy of the compiled pattern; its match caches start empty.
@@ -369,9 +604,10 @@ value CAPTURE_SLOT_LIMIT (8000000)
         let fixed = this.fixed_slots
         return SELF {
             pattern: this.pattern
+            id: atomic(regex_next_id + 1)
             program: this.program.clone()
             groups: this.groups
-            names: this.names.clone()
+            group_names_packed: this.group_names_packed
             anchored: this.anchored
             reverse_program: this.reverse_program.clone()
             filter: this.filter.clone()
@@ -385,7 +621,8 @@ value CAPTURE_SLOT_LIMIT (8000000)
     /// The text that was searched, not only the matched part.
     + text: String
     - slots: &[uint]
-    - regex: Regex
+    - groups: uint
+    - group_names: String
 
     /// Byte offset in `text` where the whole match starts.
     + get start: uint { return this.slots[0] }
@@ -401,7 +638,7 @@ value CAPTURE_SLOT_LIMIT (8000000)
     ///
     /// Returns `null` when the group did not take part in the match or does not exist.
     + fn get(index: uint) ?String {
-        if index > this.regex.groups : return null
+        if index > this.groups : return null
         let s = this.slots[index * 2]
         let e = this.slots[index * 2 + 1]
         if s == SLOT_UNSET || e == SLOT_UNSET : return null
@@ -412,7 +649,7 @@ value CAPTURE_SLOT_LIMIT (8000000)
     ///
     /// Returns `null` when no group has that name or the group did not take part in the match.
     + fn named(name: String) ?String {
-        let index = this.regex.group_index(name) ! return null
+        let index = group_name_index(this.group_names, name) ! return null
         return this.get(index)
     }
 
@@ -420,7 +657,7 @@ value CAPTURE_SLOT_LIMIT (8000000)
     ///
     /// Throws `LookupError` when the group does not exist or did not take part in the match.
     + fn range(index: uint) (uint, uint) !LookupError {
-        if index > this.regex.groups : throw .missing
+        if index > this.groups : throw .missing
         let s = this.slots[index * 2]
         let e = this.slots[index * 2 + 1]
         if s == SLOT_UNSET || e == SLOT_UNSET : throw .missing
@@ -428,7 +665,7 @@ value CAPTURE_SLOT_LIMIT (8000000)
     }
 
     /// Returns the number of groups including the whole match.
-    + fn count() uint { return this.regex.groups + 1 }
+    + fn count() uint { return this.groups + 1 }
 
     /// Returns `template` with group references replaced by the group texts of this match.
     ///
@@ -513,9 +750,9 @@ value CAPTURE_SLOT_LIMIT (8000000)
         return this.named(name)
     }
 
-    /// Returns an independent copy of the match and its pattern.
+    /// Returns an independent copy of the match.
     + fn clone() SELF {
-        return SELF { text: this.text, slots: this.slots.clone(), regex: this.regex.clone() }
+        return SELF { text: this.text, slots: this.slots.clone(), groups: this.groups, group_names: this.group_names }
     }
 }
 

@@ -1,4 +1,6 @@
+use valk.coro
 use valk.regex
+use valk.thread
 use valk.time
 
 // "start:end:text" for every match, joined by spaces
@@ -317,4 +319,111 @@ test "Regex: few first bytes are found with the vector scan" {
     }
     assert(ok)
     assert(!few.is_match(gap + "q9" + gap))
+}
+
+test "Regex: atomic Regex supports all read-only operations" {
+    // Prefix filter + named capture groups + VM groups
+    let re_email: atomic regex.Regex = regex.Regex.new("mail (?P<user>\\w+)@(?P<host>[\\w.]+)") !!
+    assert(re_email.group_count() == 2)
+    assert((re_email.group_index("user") !? 0) == 1)
+    assert((re_email.group_index("host") !? 0) == 2)
+    let names = re_email.group_names()
+    assert(names.length == 3 && !isset(names[0]) && (names[1] ?? "") == "user" && (names[2] ?? "") == "host")
+    assert(re_email.is_match("please mail alice@example.com today"))
+    assert(!re_email.is_match("nothing here"))
+    let m = re_email.find("please mail alice@example.com today") ?! panic("no match")
+    assert((m.named("user") ?? "") == "alice")
+    assert((m.named("host") ?? "") == "example.com")
+    assert(m.expand("$user on ${host}") == "alice on example.com")
+    let mc = m.clone()
+    assert((mc.named("host") ?? "") == "example.com")
+
+    let at_m = re_email.match_at("mail bob@valk.dev!", 0) ?! panic("no match_at")
+    assert((at_m.get(1) ?? "") == "bob")
+    assert(!isset(re_email.match_at("x mail bob@valk.dev", 0)))
+
+    // Inner literal filter (`@`) + find_all + replace + replace_with + split
+    let re_inner: atomic regex.Regex = regex.Regex.new("(\\w+)@(\\w+)\\.org") !!
+    let sample = "a@one.org, b@two.org; c@three.org"
+    let all = re_inner.find_all(sample)
+    assert(all.length == 3)
+    assert((all[0].get(1) ?? "") == "a" && (all[2].get(2) ?? "") == "three")
+    assert(re_inner.replace(sample, "$2:$1") == "one:a, two:b; three:c")
+    assert(re_inner.replace_with(sample, fn(found: regex.Match) String { return (found.get(1) ?? "").upper() }) == "A, B; C")
+    let parts = re_inner.split(sample)
+    assert(parts.length == 4 && parts[1] == ", " && parts[2] == "; ")
+
+    // Pair filter (`[a-z][0-9]+`) + fixed groups (`\\{\\{(.*?)\\}\\}`)
+    let re_pair: atomic regex.Regex = regex.Regex.new("[a-z][0-9]+") !!
+    assert(re_pair.find_all("----a12----b345----c6----").length == 3)
+    let re_fixed: atomic regex.Regex = regex.Regex.new("\\{\\{(.*?)\\}\\}") !!
+    let fm = re_fixed.find("hi {{world}}!") ?! panic("no fixed match")
+    assert((fm.get(1) ?? "") == "world")
+
+    // Clone from atomic Regex
+    let cloned = re_email.clone()
+    assert(cloned.is_match("mail z@k.io"))
+}
+
+fn atomic_regex_grep_worker(re_inner: atomic regex.Regex, re_pair: atomic regex.Regex, re_fixed: atomic regex.Regex, idx: uint) uint {
+    let hits: uint = 0
+    let i: uint = 0
+    while i < 80 {
+        let line = "row=" + (idx * 100 + i) + " user" + i + "@host" + idx + ".org tag=k" + i + " {{" + idx + ":" + i + "}}"
+        if re_inner.is_match(line) {
+            let m = re_inner.find(line)
+            if isset(m) && (m.named("host") ?? "") == "host" + idx : hits++
+        }
+        let pairs = re_pair.find_all(line)
+        if pairs.length >= 2 : hits++
+        let fm = re_fixed.find(line)
+        if isset(fm) && (fm.get(1) ?? "") == "" + idx + ":" + i : hits++
+        if i % 10 == 0 : coro.await_last()
+        i++
+    }
+    let replaced = re_inner.replace("x1@h.org y2@h.org", "$host/$user")
+    if replaced == "h/x1 h/y2" : hits++
+    let parts = re_pair.split("a1--b2--c3")
+    if parts.length == 4 : hits++
+    return hits
+}
+
+class AtomicRegexCounter {
+    + hits: uint (0)
+}
+
+test "Regex: atomic Regex shared across threads and co atomic tasks" {
+    let re_inner: atomic regex.Regex = regex.Regex.new("(?P<user>\\w+)@(?P<host>\\w+)\\.org") !!
+    let re_pair: atomic regex.Regex = regex.Regex.new("[a-z][0-9]+") !!
+    let re_fixed: atomic regex.Regex = regex.Regex.new("\\{\\{(.*?)\\}\\}") !!
+
+    // 1. OS threads sharing the same atomic Regexes concurrently
+    let threads = Array[thread.Thread[void]]{}
+    let counter: atomic AtomicRegexCounter = AtomicRegexCounter {}
+    each 0..4 as t {
+        let r1 = re_inner
+        let r2 = re_pair
+        let r3 = re_fixed
+        let tid = t
+        let th = thread.start(fn() {
+            let n = atomic_regex_grep_worker(r1, r2, r3, tid)
+            atomic(counter.hits + n)
+        }) ! panic("thread.start failed")
+        threads.append(th)
+    }
+    each threads as th : th.await()
+    assert(atomic_load(counter.hits) == 4 * (80 * 3 + 2))
+
+    // 2. Work-stealing `co atomic` tasks migrating mid-flight while reusing per-island cache
+    let tasks = Array[co(uint)]{}
+    each 0..32 as k {
+        tasks.append(co atomic atomic_regex_grep_worker(re_inner, re_pair, re_fixed, k))
+    }
+    let total: uint = 0
+    each tasks as task {
+        let got = await task
+        assert(got == 80 * 3 + 2)
+        total += got
+    }
+    assert(total == 32 * (80 * 3 + 2))
 }
