@@ -6,8 +6,6 @@ use mem
 use time
 use ext
 
-// Entries of the cache of registry hits used while scanning stacks; a power of two
-value SCAN_CACHE_SIZE (64)
 // The floor keeps a program with a small live heap from collecting on every few
 // allocations: a collection costs far more than the bytes it accounts for (a stack
 // scan, the settle pass, and one walk per updated object), and a heap this small is
@@ -130,8 +128,8 @@ struct Gc {
     log_limit: uint (131072)
     // Blocks allocated into or freed from since the last collection
     touched_blocks: *Bump (Bump.new())
-    local_ranges: *BlockRegistry (BlockRegistry.new())
-    scan_ranges: *BlockRegistry (@undefined)
+    // Freed blocks waiting for concurrent stack scans to finish
+    deferred_frees: *Bump (Bump.new(64))
 
     // Native stacks
     stack_top: ptr (null_ptr())              // Highest address of the thread stack
@@ -140,11 +138,8 @@ struct Gc {
     blocked_regs: ptr (mem.alloc(blocked_regs_size))
     scan_min: ptr (null_ptr())
     scan_max: ptr (null_ptr())
-    scan_hint: uint (0) // Last block-registry hit while scanning stacks
-    // Recent registry hits by address bits, as index + 1; invalidated when registry version changes
-    scan_cache: [uint x SCAN_CACHE_SIZE] ({ 0... })
-    scan_cache_reg: ?*BlockRegistry (null)
-    scan_cache_ver: uint (0)
+    scan_last_page: uint (0)
+    scan_last_block: ?ptr (null)
 
     // Refs
     #if OS == "wasm"
@@ -214,6 +209,7 @@ struct Gc {
         if this.@cast(ptr) == thread_gc.@cast(ptr) && this.blanks_pending && this.state == GcState.idle && !in_collect_shared {
             this.finish_deferred_blanks(false)
             prune_marked_pools(this.alc_list_ptr[0])
+            flush_deferred_frees(this.deferred_frees)
         }
     }
     // Releasing our own lock lets other threads collect for us while we
@@ -350,6 +346,7 @@ struct Gc {
             // The scan is done and settle_blocks closes every touched block's window (including current blocks)
             this.clear_window_freed()
             settle_blocks(this.touched_blocks, this.alc_list_ptr[0])
+            flush_deferred_frees(this.deferred_frees)
             this.flush_mem_usage()
 
             // Leak check
@@ -449,6 +446,7 @@ struct Gc {
         }
         this.clear_window_freed()
         settle_blocks(this.touched_blocks, this.alc_list_ptr[0])
+        flush_deferred_frees(this.deferred_frees)
         this.flush_mem_usage()
         if run_leak_check && verify && !this.did_shutdown : this.leak_check()
         this.state = prev_state
@@ -974,19 +972,14 @@ struct Gc {
     // Every native stack of the thread: the running one from sp, the main
     // stack while a coroutine runs, and each suspended coroutine
     fn scan_stacks(sp: ptr) {
-        let reg = this.scanning_shared ? shared_block_ranges : this.local_ranges
-        this.scan_ranges = reg
-        reg.sort()
-        if this.scan_cache_reg != reg || this.scan_cache_ver != reg.version {
-            mem.clear_bytes(@ref(this.scan_cache[0]).@cast(ptr), size_of(uint) * SCAN_CACHE_SIZE)
-            this.scan_cache_reg = reg
-            this.scan_cache_ver = reg.version
-        }
-        let count = reg.count()
-        if count > 0 {
-            let base = reg.ranges.data
-            this.scan_min = @ptrv(base, BlockRange, 0).start
-            this.scan_max = @ptrv(base, BlockRange, count - 1).end
+        atomic(active_scans + 1)
+        let min = atomic_load(pagemap_min)
+        let max = atomic_load(pagemap_max)
+        this.scan_last_page = 0
+        this.scan_last_block = null
+        if min < max {
+            this.scan_min = min.@cast(ptr)
+            this.scan_max = max.@cast(ptr)
             #if OS == "wasm"
             this.scan_shadow_chain(shadow_stack_top)
             let current = @ptrv(this.current_coro, ?coro.Coro)
@@ -1023,6 +1016,7 @@ struct Gc {
             #end
             this.scan_regions()
         }
+        atomic(active_scans - 1)
     }
 
     #if OS == "wasm"
@@ -1123,41 +1117,23 @@ struct Gc {
     // The item a native stack word may point into. Accepts any allocated
     // slot of our own blocks and shared items of any block; a stale word
     // pointing at a free slot is rejected so garbage is never resurrected
-    // MRU cache over the block registry: consecutive stack words usually land
-    // in the same block, so recheck the last hit before binary searching
-    fn find_root_range(word: ptr) ?*BlockRange {
-        let reg = this.scan_ranges
-        let base = reg.ranges.data
-        let count = reg.count()
-        let hint = this.scan_hint
-        if hint < count {
-            let cached: *BlockRange = base + hint * size_of(BlockRange)
-            if word >= cached.start && word < cached.end : return cached
-        }
-        let slot = ((word.@cast(uint) >> 12) ^ (word.@cast(uint) >> 18)) & (SCAN_CACHE_SIZE - 1)
-        let known = this.scan_cache[slot]
-        if known > 0 && known <= count {
-            let cached: *BlockRange = base + (known - 1) * size_of(BlockRange)
-            if word >= cached.start && word < cached.end {
-                this.scan_hint = known - 1
-                return cached
-            }
-        }
-        let range = reg.find(word) ?! return null
-        let index = (range.@cast(ptr) - base) / size_of(BlockRange)
-        this.scan_hint = index
-        this.scan_cache[slot] = index + 1
-        return range
-    }
-
     fn find_root(word: ptr) ?ptr {
-        let range = this.find_root_range(word) ?! return null
-        let block = range.start
-        let data = block + POOL_DATA_OFFSET
-        if word < data : return null
-        let isize = @ptrv(block, uint, b_isize)
+        let page = word.@cast(uint) >> BLOCK_SHIFT
+        let block: ?ptr = null
+        if page == this.scan_last_page {
+            block = this.scan_last_block
+        } else {
+            block = pagemap_get(word)
+            this.scan_last_page = page
+            this.scan_last_block = block
+        }
+        let b = block ?! return null
+        if !this.scanning_shared && @ptrv(b, ?*Gc, b_owner) != this.@cast(?*Gc) : return null
+        let data = b + POOL_DATA_OFFSET
+        if word < data || word >= b + @ptrv(b, uint, b_alloc_size) : return null
+        let isize = @ptrv(b, uint, b_isize)
         let rel: uint = word - data
-        let inv = range.inv_isize
+        let inv = @ptrv(b, uint, b_inv_isize)
         let slot: ptr = data + ((rel * (inv & BLOCK_RANGE_INV_MASK)) >> 48) * isize
         let gcd: *GcData = slot
         let item: ptr = slot + 8
@@ -1170,9 +1146,9 @@ struct Gc {
             if (inv & BLOCK_RANGE_SEQ_BIT) != 0 : return null
         }
         if gcd.is_shared() : return this.scanning_shared ? item : null
-        if range.gc != this.@cast(?*Gc) : return null
+        if @ptrv(b, ?*Gc, b_owner) != this.@cast(?*Gc) : return null
         if gcd.is_not_new() : return item
-        if slot >= @ptrv(block, ptr, b_alloc_start) && slot < @ptrv(block, ptr, b_alloc_limit) && gcd.co_count != WINDOW_FREED : return item
+        if slot >= @ptrv(b, ptr, b_alloc_start) && slot < @ptrv(b, ptr, b_alloc_limit) && gcd.co_count != WINDOW_FREED : return item
         return null
     }
 
@@ -1284,18 +1260,20 @@ struct Gc {
 
         // Free blocks or store them in unused-block-list if they still contain items
         loop_all_blocks(fn(block: *Block) {
-            let alloc_size = block.slots_total * block.isize + POOL_DATA_OFFSET
+            let alloc_size = block.alloc_size
             if alloc_size > gc.mem_usage_thread : panic("GC pool accounting underflow during thread shutdown")
             gc.mem_usage_thread -= alloc_size
             if block.slots_used == 0 {
                 atomic(mem_usage_shared - alloc_size)
-                unregister_block(block)
-                mem.free(block)
+                unregister_and_queue_free(block.@cast(ptr))
             } else {
                 block.owner = null
                 add_unused_block(block)
             }
         })
+        flush_deferred_frees(this.deferred_frees)
+        dump_deferred_frees(this.deferred_frees)
+        slab_thread_shutdown()
     }
 
     fn flush_mem_usage() {
@@ -1352,7 +1330,7 @@ struct Gc {
         this.updated_slots.free()
         this.blanks.free()
         this.touched_blocks.free()
-        this.local_ranges.free()
+        this.deferred_frees.free()
         this.foreign_dead.free()
         this.window_freed.free()
         this.dis_owned_list.free()

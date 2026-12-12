@@ -5,6 +5,8 @@ use core
 
 // Blocks of ended threads that still hold items. Used only under `shared_lock`
 @shared unused_blocks: ?*Bump (null)
+// Set while a shared collection's parallel stack scans run: pruning waits until they finish
+@shared shared_ranges_live: bool (false)
 
 value b_next (0)
 value b_slots_total (1)
@@ -21,6 +23,10 @@ value b_alloc_limit (9)
 // Bits below, and the pool the block belongs to
 value b_state (10)
 value b_pool (11)
+value b_inv_isize (12)
+value b_alloc_size (13)
+value b_raw_alloc (14)
+value b_epoch (15)
 
 // Listed in the thread's touched blocks: allocated into or freed from since
 // the last collection, which settles only those blocks
@@ -33,6 +39,14 @@ value bs_empty (4)
 value bs_free (8)
 // Sequence layout (kind 1): avoids dereferencing layout in log_update
 value bs_sequence (16)
+// Free raw_alloc with libc free() (vs _aligned_free on Windows)
+value bs_raw_free (32)
+// Carved from a 1 MiB Slab (raw_alloc points to *Slab)
+value bs_slab (64)
+
+// Top bit of `b_inv_isize` caches `bs_sequence` so parallel stack scans never read `b_state`
+value BLOCK_RANGE_SEQ_BIT (1.to(uint) << 63)
+value BLOCK_RANGE_INV_MASK ((1.to(uint) << 63) - 1)
 
 /// A pool callback that clones a closure environment allocated from that pool.
 type EnvCloneFn (fnptr(ptr)(ptr))
@@ -51,6 +65,10 @@ struct Block {
     alloc_limit: ptr
     state: uint
     pool: ptr
+    inv_isize: uint
+    alloc_size: uint
+    raw_alloc: ptr
+    epoch: uint
 }
 
 struct BlockMini {
@@ -63,6 +81,10 @@ struct BlockMini {
     alloc_limit: ptr
     state: uint
     pool: ptr
+    inv_isize: uint
+    alloc_size: uint
+    raw_alloc: ptr
+    epoch: uint
 }
 
 // Lists the block in the thread's touched blocks, once per collection
@@ -108,10 +130,9 @@ fn free_empty_unused_blocks() {
         while start < end {
             let block = @ptrv(start, *Block)
             if block.slots_used == 0 {
-                let alloc_size = block.slots_total * block.isize + POOL_DATA_OFFSET
+                let alloc_size = block.alloc_size
                 atomic(mem_usage_shared - alloc_size)
-                unregister_block(block)
-                mem.free(block)
+                release_block_mem(block.@cast(ptr))
             } else {
                 list.add_ptr(block)
             }
@@ -120,185 +141,9 @@ fn free_empty_unused_blocks() {
     }
 }
 
-//////////////////////////
-// Block registry
-//////////////////////////
-
-// Pool block address ranges, so a word found on a native stack can be resolved to
-// the slot it points into. Each thread keeps its own `local_ranges`, changed only while
-// it holds its gc. A shared collection, which holds every gc, merges them into
-// `shared_block_ranges` (see `build_shared_ranges`), so making and freeing blocks takes
-// no process-wide lock. Registering appends and unregistering leaves a hole
-// (start == end); the array is sorted and compacted before a scan
-struct BlockRange {
-    start: ptr
-    end: ptr
-    // Owning thread's gc; null once the thread is gone
-    gc: ?*Gc
-    inv_isize: uint
-}
-
-// Ranges appended since the last sort that a removal searches linearly before it sorts
-value UNSORTED_MAX (32)
-
-struct BlockRegistry {
-    ranges: *Bump
-    // Appended since the last sort; a hole keeps the order, so lookups stay binary
-    unsorted: bool (false)
-    holes: bool (false)
-    // The ranges before this index are in order; the appended ones follow
-    sorted: uint (0)
-    version: uint (1)
-
-    static fn new(initial_cap: uint (64)) *BlockRegistry {
-        return mem.new[BlockRegistry](.{
-            ranges: Bump.new(initial_cap * size_of(BlockRange))
-        })
-    }
-
-    fn free() {
-        this.ranges.free()
-        mem.free(this)
-    }
-
-    fn count() uint $inline {
-        return this.ranges.index / size_of(BlockRange)
-    }
-
-    fn add(block: ptr, alloc_size: uint, owner: ?*Gc, inv_isize: uint) {
-        if !this.unsorted {
-            this.sorted = this.count()
-            this.unsorted = true
-        }
-        let adr = this.ranges.get(size_of(BlockRange))
-        @ptrv(adr, BlockRange) = BlockRange {
-            start: block
-            end: block + alloc_size
-            gc: owner
-            inv_isize: inv_isize
-        }
-    }
-
-    fn remove(block: ptr) {
-        // Holes keep the lookup binary; a short appended tail is searched linearly, so a
-        // thread that frees and makes blocks in turn does not sort every time
-        if this.unsorted && this.count() - this.sorted > UNSORTED_MAX : this.sort()
-        let range = this.find(block)
-        if isset(range) {
-            range.end = range.start
-            this.holes = true
-        }
-    }
-
-    fn reset() {
-        this.ranges.reset()
-        this.unsorted = false
-        this.holes = false
-        this.sorted = 0
-        this.version++
-    }
-
-    // Appends the ranges of `other`, holes included (a sort drops them)
-    fn append(other: *BlockRegistry) {
-        let bytes = other.ranges.index
-        if bytes == 0 : return
-        if !this.unsorted {
-            this.sorted = this.count()
-            this.unsorted = true
-        }
-        let adr = this.ranges.get(bytes)
-        mem.copy_bytes(other.ranges.data, adr, bytes)
-        this.holes = true
-    }
-
-    // Drops the holes, sorts the appended ranges on their own and merges them
-    // into the sorted ones from the back
-    fn sort() {
-        @unsafe
-        if !this.unsorted && !this.holes : return
-        let size = size_of(BlockRange)
-        let base = this.ranges.data
-        let count = this.count()
-        let sorted = this.unsorted ? this.sorted : count
-        let kept: uint = 0
-        let kept_sorted: uint = 0
-        let i: uint = 0
-        while i < count {
-            let range: *BlockRange = base + i * size
-            if range.start != range.end {
-                if kept != i : @ptrv(base, BlockRange, kept) = @ptrv(range, BlockRange)
-                kept++
-                if i < sorted : kept_sorted = kept
-            }
-            i++
-        }
-        this.ranges.index = kept * size
-        this.holes = false
-        this.version++
-        if this.unsorted {
-            this.unsorted = false
-            let tail = kept - kept_sorted
-            sort_block_ranges_rec(base + kept_sorted * size, 0, tail)
-            if kept_sorted > 0 && tail > 0 {
-                let temp = mem.alloc(tail * size)
-                mem.copy_bytes(base + kept_sorted * size, temp, tail * size)
-                let a = kept_sorted
-                let b = tail
-                let w = kept
-                while b > 0 {
-                    w--
-                    if a > 0 && @ptrv(base, BlockRange, a - 1).start > @ptrv(temp, BlockRange, b - 1).start {
-                        a--
-                        @ptrv(base, BlockRange, w) = @ptrv(base, BlockRange, a)
-                    } else {
-                        b--
-                        @ptrv(base, BlockRange, w) = @ptrv(temp, BlockRange, b)
-                    }
-                }
-                mem.free(temp)
-            }
-        }
-        this.sorted = kept
-    }
-
-    // A binary search over the sorted ranges, and a linear one over the ones appended since
-    fn find(adr: ptr) ?*BlockRange {
-        let base = this.ranges.data
-        let count = this.count()
-        let sorted = this.unsorted ? this.sorted : count
-        let lo: uint = 0
-        let hi = sorted
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            let range: *BlockRange = base + mid * size_of(BlockRange)
-            if adr < range.start : hi = mid
-            else if adr >= range.end : lo = mid + 1
-            else : return range
-        }
-        let i = sorted
-        while i < count {
-            let range: *BlockRange = base + i * size_of(BlockRange)
-            if adr >= range.start && adr < range.end : return range
-            i++
-        }
-        return null
-    }
-}
-
-// Set in blocks_init only: the program assigns global initial values after the main thread's
-// gc started, and blocks are registered by then
-@shared shared_block_ranges: *BlockRegistry (@undefined)
-// Set while a shared collection uses `shared_block_ranges`: blocks made or freed meanwhile
-// (by the collecting thread, which holds every gc) are added or removed there too
-@shared shared_ranges_live: bool (false)
-
 fn blocks_init() {
-    shared_block_ranges = BlockRegistry.new(256)
+    pagemap_init()
 }
-
-// Top bit of `BlockRange.inv_isize` caches `bs_sequence` so parallel stack scans never read `b_state`
-value BLOCK_RANGE_SEQ_BIT (1.to(uint) << 63)
-value BLOCK_RANGE_INV_MASK ((1.to(uint) << 63) - 1)
 
 fn block_inv_isize(block: ptr, slots_total: uint, isize: uint) uint {
     let inv = slots_total <= 1 ? 0 : ((1.to(uint) << 48) + isize - 1) / isize
@@ -307,113 +152,19 @@ fn block_inv_isize(block: ptr, slots_total: uint, isize: uint) uint {
 }
 
 fn register_block(block: ptr, alloc_size: uint, slots_total: uint, isize: uint) {
-    let inv_isize = block_inv_isize(block, slots_total, isize)
-    gc.local_ranges.add(block, alloc_size, gc, inv_isize)
-    if shared_ranges_live : shared_block_ranges.add(block, alloc_size, gc, inv_isize)
-}
-
-fn unregister_block(block: ptr) {
-    let owner = @ptrv(block, ?*Gc, b_owner)
-    if isset(owner) && !owner.did_shutdown {
-        owner.local_ranges.remove(block)
-    }
-    if shared_ranges_live : shared_block_ranges.remove(block)
-}
-
-// Every block of every thread in `shared_block_ranges`, for the stack scans of a shared
-// collection. The caller holds every gc and the shared lock, so no thread changes its own
-// ranges and no thread exits meanwhile. Blocks of exited threads have no owner
-fn build_shared_ranges(gcs: Array[*Gc]) {
-    let reg = shared_block_ranges
-    reg.reset()
-    each gcs as gcx : reg.append(gcx.local_ranges)
-    let list = unused_blocks
-    if isset(list) {
-        let adr = list.data
-        let end = list.data.$offset(list.index)
-        while adr < end {
-            let block = @ptrv(adr, *Block)
-            adr = adr.$offset(size_of(ptr))
-            reg.add(block, block.slots_total * block.isize + POOL_DATA_OFFSET, null, block_inv_isize(block.@cast(ptr), block.slots_total, block.isize))
-        }
-    }
-    reg.sort()
-    shared_ranges_live = true
-    #if TEST
-    check_shared_ranges(gcs)
-    #end
-}
-
-fn end_shared_ranges() {
-    shared_ranges_live = false
-    shared_block_ranges.reset()
-}
-
-fn sort_block_ranges_rec(base: ptr, lo: uint, hi: uint) {
-    while hi - lo > 16 {
-        let pivot = @ptrv(base, BlockRange, (lo + hi) / 2).start
-        let i = lo
-        let j = hi - 1
-        while i <= j {
-            while @ptrv(base, BlockRange, i).start < pivot : i++
-            while @ptrv(base, BlockRange, j).start > pivot : j--
-            if i <= j {
-                let tmp = @ptrv(base, BlockRange, i)
-                @ptrv(base, BlockRange, i) = @ptrv(base, BlockRange, j)
-                @ptrv(base, BlockRange, j) = tmp
-                i++
-                j--
-            }
-        }
-        // Recurse into the smaller half, loop over the larger
-        if j + 1 - lo < hi - i {
-            sort_block_ranges_rec(base, lo, j + 1)
-            lo = i
-        } else {
-            sort_block_ranges_rec(base, i, hi)
-            hi = j + 1
-        }
-    }
-    // Insertion sort for the small ranges
-    let i = lo + 1
-    while i < hi {
-        let v = @ptrv(base, BlockRange, i)
-        let j = i
-        while j > lo && @ptrv(base, BlockRange, j - 1).start > v.start {
-            @ptrv(base, BlockRange, j) = @ptrv(base, BlockRange, j - 1)
-            j--
-        }
-        @ptrv(base, BlockRange, j) = v
-        i++
-    }
+    @ptrv(block, uint, b_inv_isize) = block_inv_isize(block, slots_total, isize)
+    @ptrv(block, uint, b_alloc_size) = alloc_size
+    pagemap_set_range(block, alloc_size, block)
 }
 
 #if TEST
-// Blocks of a thread's pools that a shared collection's ranges missed, over all shared collections
-shared shared_ranges_missing: uint (0)
-
-/// Test helper: whether the calling thread's block registry is in order after a sort and finds
-/// every block of its pools, and whether every shared collection so far found every block of
-/// every thread.
+/// Test helper: whether the lock-free page map resolves every page of every pool block
+/// of the calling thread back to that exact block.
 + fn block_registry_ok_for_test() bool {
-    let local_reg = gc.local_ranges
-    local_reg.sort()
-    return registry_in_order(local_reg) && registry_misses(local_reg, alc_list) == 0 && shared_ranges_missing == 0
+    return pagemap_misses(alc_list) == 0
 }
 
-fn registry_in_order(reg: *BlockRegistry) bool {
-    let base = reg.ranges.data
-    let count = reg.count()
-    let i: uint = 1
-    while i < count {
-        if @ptrv(base, BlockRange, i - 1).start >= @ptrv(base, BlockRange, i).start : return false
-        i++
-    }
-    return true
-}
-
-// The blocks in the pools of `pools` that `reg` does not find
-fn registry_misses(reg: *BlockRegistry, pools: *Bump) uint {
+fn pagemap_misses(pools: *Bump) uint {
     let missing: uint = 0
     let adr = pools.data
     let end = adr + pools.index
@@ -422,16 +173,13 @@ fn registry_misses(reg: *BlockRegistry, pools: *Bump) uint {
         adr += size_of(ptr)
         let block = alc.first
         while isset(block) {
-            if !isset(reg.find(block)) : missing++
+            let alloc_size = @ptrv(block, uint, b_alloc_size)
+            if (block.@cast(uint) & BLOCK_MASK) != 0 : missing++
+            if pagemap_get(block) != block : missing++
+            if pagemap_get(block + alloc_size - 1) != block : missing++
             block = @ptrv(block, ?ptr, b_next)
         }
     }
     return missing
-}
-
-fn check_shared_ranges(gcs: Array[*Gc]) {
-    let reg = shared_block_ranges
-    if !registry_in_order(reg) : shared_ranges_missing++
-    each gcs as gcx : shared_ranges_missing += registry_misses(reg, gcx.alc_list_ptr[0])
 }
 #end

@@ -1,0 +1,265 @@
+@unsafe
+
+use ext
+use mem
+
+// All GC pool blocks are aligned to BLOCK_ALIGN (16 KiB).
+// Multi-slot blocks fit within one 16 KiB page; large 1-slot blocks place their
+// single item at block + POOL_DATA_OFFSET + 8, inside the first 16 KiB page.
+// Consequently, `(gcdata & ~BLOCK_MASK)` always recovers the block header.
+value BLOCK_SHIFT (14)
+value BLOCK_ALIGN (16384)
+value BLOCK_MASK (16383)
+
+// Normal blocks are carved from 1 MiB slabs (64 x 16 KiB blocks per mmap)
+value SLAB_BLOCKS (64)
+value SLAB_SIZE (SLAB_BLOCKS * BLOCK_ALIGN)
+
+// 3-level lock-free radix page map over 48-bit virtual addresses at 16 KiB granularity:
+//   L0: bits 36..47 (4096 entries = 32 KiB)
+//   L1: bits 25..35 (2048 entries = 16 KiB)
+//   L2: bits 14..24 (2048 entries = 16 KiB, leaf stores ?ptr to Block)
+value PM_L0_SIZE (4096)
+value PM_L1_SIZE (2048)
+value PM_L2_SIZE (2048)
+value PM_L1_SHIFT (25)
+value PM_L0_SHIFT (36)
+value PM_L1_MASK (2047)
+value PM_L2_MASK (2047)
+
+// Set in pagemap_init only: global default initializers run after thread_init(true)
+@shared pagemap_root: ?ptr (@undefined)
+@shared pagemap_min: uint (@undefined)
+@shared pagemap_max: uint (@undefined)
+
+// Threads currently executing scan_stacks(); prevents freeing a block while
+// another thread's conservative stack scan may still be inspecting it.
+shared active_scans: uint (@undefined)
+shared pagemap_unreg_seq: uint (@undefined)
+
+// Deferred free kinds stored in deferred_frees
+value FREE_KIND_LIBC (0)
+value FREE_KIND_ALIGNED (1)
+value FREE_KIND_SLAB (2)
+
+struct Slab {
+    raw: ptr
+    raw_size: uint
+    base: ptr
+    next_idx: uint
+    live_blocks: uint
+}
+
+global current_slab: ?*Slab (@undefined)
+
+fn pagemap_init() {
+    pagemap_root = mem.calloc(PM_L0_SIZE * size_of(ptr))
+    pagemap_min = 0xFFFFFFFFFFFFFFFF
+    pagemap_max = 0
+    active_scans = 0
+    pagemap_unreg_seq = 0
+}
+
+fn slab_map_anon_flag() i32 {
+    #if OS == "linux"
+    return 0x20
+    #else
+    return 0x1000
+    #end
+}
+
+fn slab_new() *Slab {
+    let raw_size: uint = SLAB_SIZE + BLOCK_ALIGN
+    #if OS == "linux" || OS == "macos"
+    let raw = ext.mmap(null, raw_size, 0x1 | 0x2, 0x2 | slab_map_anon_flag(), -1, 0)
+    if raw.@cast(uint) + 1 == 0 : panic("Memory allocation failed")
+    #else
+    let raw = ext.malloc(raw_size)
+    if raw.@cast(uint) == 0 : panic("Memory allocation failed")
+    #end
+    let base = ((raw.@cast(uint) + BLOCK_MASK) & (~BLOCK_MASK).to(uint)).@cast(ptr)
+    pagemap_update_bounds(base.@cast(uint), base.@cast(uint) + SLAB_SIZE)
+    return mem.new[Slab](.{
+        raw: raw
+        raw_size: raw_size
+        base: base
+        next_idx: 0
+        live_blocks: SLAB_BLOCKS
+    })
+}
+
+fn slab_destroy(s: *Slab) {
+    #if OS == "linux" || OS == "macos"
+    ext.munmap(s.raw, s.raw_size)
+    #else
+    ext.free(s.raw)
+    #end
+    mem.free(s)
+}
+
+fn slab_release_block(s: *Slab) {
+    if atomic(s.live_blocks - 1) == 1 : slab_destroy(s)
+}
+
+fn slab_thread_shutdown() {
+    let s = current_slab ?! return
+    current_slab = null
+    let rem = SLAB_BLOCKS - s.next_idx
+    if rem > 0 && atomic(s.live_blocks - rem) == rem : slab_destroy(s)
+}
+
+fn slab_alloc_block() (ptr, ptr) {
+    let s = current_slab
+    if !isset(s) {
+        s = slab_new()
+        current_slab = s
+    }
+    let idx = s.next_idx
+    s.next_idx = idx + 1
+    if s.next_idx == SLAB_BLOCKS : current_slab = null
+    return (s.base + idx * BLOCK_ALIGN, s.@cast(ptr))
+}
+
+fn pagemap_update_bounds(start: uint, end: uint) {
+    while true {
+        let cur = atomic_load(pagemap_min)
+        if start >= cur : break
+        if atomic_cas(pagemap_min, cur, start) : break
+    }
+    while true {
+        let cur = atomic_load(pagemap_max)
+        if end <= cur : break
+        if atomic_cas(pagemap_max, cur, end) : break
+    }
+}
+
+fn pagemap_ensure_table(slot_adr: ptr, entries: uint) ptr {
+    let existing = atomic_load(@ptrv(slot_adr, ?ptr))
+    if isset(existing) : return existing
+    let table = mem.calloc(entries * size_of(ptr))
+    if atomic_cas(@ptrv(slot_adr, ?ptr), null, table) : return table
+    mem.free(table)
+    return atomic_load(@ptrv(slot_adr, ?ptr)) ?! panic("PageMap table missing after CAS")
+}
+
+fn pagemap_set_range(block: ptr, alloc_size: uint, value: ?ptr) {
+    let start = block.@cast(uint)
+    let end = start + alloc_size
+    if (end >> 48) != 0 : panic("GC block address exceeds 48-bit address space")
+    let root = pagemap_root ?! panic("PageMap not initialized")
+
+    if isset(value) {
+        if start < pagemap_min || end > pagemap_max : pagemap_update_bounds(start, end)
+    }
+
+    let page = start >> BLOCK_SHIFT
+    let last_page = (end - 1) >> BLOCK_SHIFT
+    while page <= last_page {
+        let i0 = (page >> (PM_L0_SHIFT - BLOCK_SHIFT)) & (PM_L0_SIZE - 1)
+        let i1 = (page >> (PM_L1_SHIFT - BLOCK_SHIFT)) & PM_L1_MASK
+        let i2 = page & PM_L2_MASK
+
+        let l1 = pagemap_ensure_table(root + i0 * size_of(ptr), PM_L1_SIZE)
+        let l2 = pagemap_ensure_table(l1 + i1 * size_of(ptr), PM_L2_SIZE)
+        atomic_store(@ptrv(l2, ?ptr, i2), value)
+        page++
+    }
+}
+
+fn pagemap_get(word: ptr) ?ptr $inline {
+    let addr = word.@cast(uint)
+    if (addr >> 48) != 0 : return null
+    let root = pagemap_root ?! return null
+    let l1 = @ptrv(root, ?ptr, addr >> PM_L0_SHIFT) ?! return null
+    let l2 = @ptrv(l1, ?ptr, (addr >> PM_L1_SHIFT) & PM_L1_MASK) ?! return null
+    return atomic_load(@ptrv(l2, ?ptr, (addr >> BLOCK_SHIFT) & PM_L2_MASK))
+}
+
+// Allocates a BLOCK_ALIGN-aligned block of `alloc_size` bytes.
+// Returns (aligned_block, raw_alloc, free_kind).
+fn alloc_aligned_block(alloc_size: uint, zeroed: bool, use_slab: bool) (ptr, ptr, uint) {
+    if use_slab && alloc_size <= BLOCK_ALIGN {
+        let b, s = slab_alloc_block()
+        return (b, s, FREE_KIND_SLAB)
+    }
+    if zeroed && alloc_size > BLOCK_ALIGN {
+        let raw = ext.calloc(1, alloc_size + BLOCK_ALIGN)
+        if raw.@cast(uint) == 0 : panic("Memory allocation failed")
+        let aligned = ((raw.@cast(uint) + BLOCK_MASK) & (~BLOCK_MASK).to(uint)).@cast(ptr)
+        return (aligned, raw, FREE_KIND_LIBC)
+    }
+    #if OS == "linux" || OS == "macos"
+    let p: ptr = null_ptr()
+    if ext.posix_memalign(@ref(p), BLOCK_ALIGN, alloc_size) != 0 || p.@cast(uint) == 0 {
+        panic("Memory allocation failed")
+    }
+    return (p, p, FREE_KIND_LIBC)
+    #elif OS == "win"
+    let p = ext._aligned_malloc(alloc_size, BLOCK_ALIGN)
+    if p.@cast(uint) == 0 : panic("Memory allocation failed")
+    return (p, p, FREE_KIND_ALIGNED)
+    #else
+    let raw = ext.malloc(alloc_size + BLOCK_ALIGN)
+    if raw.@cast(uint) == 0 : panic("Memory allocation failed")
+    let aligned = ((raw.@cast(uint) + BLOCK_MASK) & (~BLOCK_MASK).to(uint)).@cast(ptr)
+    return (aligned, raw, FREE_KIND_LIBC)
+    #end
+}
+
+fn free_aligned_block(raw: ptr, kind: uint) {
+    if kind == FREE_KIND_SLAB {
+        slab_release_block(raw.@cast(*Slab))
+        return
+    }
+    #if OS == "win"
+    if kind == FREE_KIND_ALIGNED {
+        ext._aligned_free(raw)
+        return
+    }
+    #end
+    ext.free(raw)
+}
+
+fn block_free_kind(state: uint) uint $inline {
+    if (state & bs_slab) != 0 : return FREE_KIND_SLAB
+    if (state & bs_raw_free) != 0 : return FREE_KIND_LIBC
+    return FREE_KIND_ALIGNED
+}
+
+// Unregisters a block from the page map and queues its memory into `gc.deferred_frees`
+// (caller drains via `flush_deferred_frees` after a batch).
+fn unregister_and_queue_free(block: ptr) {
+    let alloc_size = @ptrv(block, uint, b_alloc_size)
+    let raw = @ptrv(block, ptr, b_raw_alloc)
+    let kind = block_free_kind(@ptrv(block, uint, b_state))
+    pagemap_set_range(block, alloc_size, null)
+    let adr = gc.deferred_frees.get(size_of(ptr) * 2)
+    @ptrv(adr, ptr, 0) = raw
+    @ptrv(adr, uint, 1) = kind
+}
+
+fn release_block_mem(block: ptr) {
+    unregister_and_queue_free(block)
+    flush_deferred_frees(gc.deferred_frees)
+}
+
+// Full barrier once for a batch of unregistered blocks, then frees them if no scan is active.
+fn flush_deferred_frees(list: *Bump) {
+    if list.index == 0 : return
+    atomic(pagemap_unreg_seq + 1)
+    drain_deferred_frees(list)
+}
+
+fn drain_deferred_frees(list: *Bump) {
+    if list.index == 0 : return
+    if atomic_load(active_scans) != 0 : return
+    let adr = list.data
+    let end = adr + list.index
+    list.reset()
+    while adr < end {
+        let raw = @ptrv(adr, ptr, 0)
+        let kind = @ptrv(adr, uint, 1)
+        adr = adr.$offset(size_of(ptr) * 2)
+        free_aligned_block(raw, kind)
+    }
+}
