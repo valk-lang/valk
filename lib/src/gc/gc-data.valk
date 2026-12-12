@@ -1,3 +1,5 @@
+use mem
+
 value flag_own_state (3)
 value flag_owned (1)
 value flag_no_owner (2)
@@ -27,17 +29,134 @@ value ISLAND_FREE (0x800000)
 value ISLAND_FIRST_ID (0x800001)
 value ISLAND_SHARED (0xFFFFFF)
 value ISLAND_SHIFT (40)
+value ISLAND_RECYCLE_DEFAULT_THRESHOLD (65536)
+value ISLAND_ID_INIT_CAP (1024)
 
-// Initialized in blocks_init(); global defaults run after thread_init(true)
+// Initialized in island_id_init() via blocks_init(); global defaults run after thread_init(true)
 shared next_island_id: u32 (@undefined)
+shared island_id_lock: uint (@undefined)
+shared island_id_free_count: uint (@undefined)
+shared island_id_recycle_threshold: uint (@undefined)
+shared island_id_recycled_count: uint (@undefined)
+@shared island_id_ring: ?ptr (@undefined)
+@shared island_id_ring_cap: uint (@undefined)
+@shared island_id_ring_head: uint (@undefined)
+@shared island_id_ring_tail: uint (@undefined)
 // Pre-shifted 64-bit header (co_count=0, flags=0, island_id=current) stamped by Pool.get()
 global current_island_header: u64 (@undefined)
 
-fn alloc_island_id() u32 {
-    let id = atomic(next_island_id + 1)
-    if id >= ISLAND_SHARED : panic("GC island ID space exhausted")
-    return id
+fn island_id_init() {
+    next_island_id = ISLAND_FIRST_ID
+    island_id_lock = 0
+    island_id_free_count = 0
+    island_id_recycle_threshold = ISLAND_RECYCLE_DEFAULT_THRESHOLD
+    island_id_recycled_count = 0
+    island_id_ring = null
+    island_id_ring_cap = 0
+    island_id_ring_head = 0
+    island_id_ring_tail = 0
 }
+
+fn island_id_acquire() {
+    while atomic(island_id_lock | 1) != 0 {
+        $pause()
+    }
+}
+
+fn island_id_release() {
+    atomic_store(island_id_lock, 0)
+}
+
+fn alloc_island_id() u32 {
+    @unsafe
+    let threshold = atomic_load(island_id_recycle_threshold)
+    if atomic_load(island_id_free_count) < threshold {
+        let cur = atomic_load(next_island_id)
+        if cur < ISLAND_SHARED - 1024 {
+            let id = atomic(next_island_id + 1)
+            if id < ISLAND_SHARED : return id
+        }
+    }
+
+    island_id_acquire()
+    let count = atomic_load(island_id_free_count)
+    let cur = atomic_load(next_island_id)
+    if count > 0 && (count >= threshold || cur >= ISLAND_SHARED) {
+        let ring = island_id_ring
+        if isset(ring) {
+            let head = island_id_ring_head
+            let id = @ptrv(ring, u32, head)
+            island_id_ring_head = (head + 1) & (island_id_ring_cap - 1)
+            atomic(island_id_free_count - 1)
+            atomic(island_id_recycled_count + 1)
+            island_id_release()
+            return id
+        }
+    }
+    if cur < ISLAND_SHARED {
+        let id = atomic(next_island_id + 1)
+        island_id_release()
+        if id < ISLAND_SHARED : return id
+    } else {
+        island_id_release()
+    }
+    panic("GC island ID space exhausted")
+}
+
+fn free_island_id(id: u32) {
+    @unsafe
+    if id < ISLAND_FIRST_ID || id >= ISLAND_SHARED : return
+    island_id_acquire()
+    let cap = island_id_ring_cap
+    let count = atomic_load(island_id_free_count)
+    let ring = island_id_ring
+    if !isset(ring) || count >= cap {
+        let new_cap: uint = cap == 0 ? ISLAND_ID_INIT_CAP : cap * 2
+        let new_ring = mem.alloc(new_cap * size_of(u32))
+        if isset(ring) {
+            if count > 0 {
+                let head = island_id_ring_head
+                let first = cap - head
+                if first > count : first = count
+                mem.copy_bytes(ring + head * size_of(u32), new_ring, first * size_of(u32))
+                if count > first {
+                    mem.copy_bytes(ring, new_ring + first * size_of(u32), (count - first) * size_of(u32))
+                }
+            }
+            mem.free(ring)
+        }
+        ring = new_ring
+        island_id_ring = new_ring
+        island_id_ring_cap = new_cap
+        island_id_ring_head = 0
+        island_id_ring_tail = count
+        cap = new_cap
+    }
+    let r = ring ?! {
+        island_id_release()
+        return
+    }
+    let tail = island_id_ring_tail
+    @ptrv(r, u32, tail) = id
+    island_id_ring_tail = (tail + 1) & (cap - 1)
+    atomic(island_id_free_count + 1)
+    island_id_release()
+}
+
+#if TEST
++ fn island_id_set_recycle_threshold_for_test(n: uint) {
+    atomic_store(island_id_recycle_threshold, n)
+}
++ fn island_id_get_recycle_threshold_for_test() uint {
+    return atomic_load(island_id_recycle_threshold)
+}
++ fn island_id_recycled_count_for_test() uint {
+    return atomic_load(island_id_recycled_count)
+}
++ fn island_id_free_count_for_test() uint {
+    return atomic_load(island_id_free_count)
+}
+#end
 
 fn set_current_island(id: u32) $inline {
     current_island_header = id.to(u64) << ISLAND_SHIFT
