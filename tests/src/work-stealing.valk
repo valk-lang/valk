@@ -4,6 +4,9 @@ use valk.coro
 use valk.gc
 use valk.sync
 use valk.time
+use valk.json
+use valk.compress
+use valk.random
 
 //////////////////////////
 // Helpers & Types
@@ -484,6 +487,114 @@ synctest "Work Stealing: local-sharing coroutines remain pinned to caller thread
     let c2 = co ws_touches_user_global()
     assert(await c2 == 0)
     assert(ws_local_global == 11)
+}
+
+// 9. Detached-island-safe stdlib modules: clone (with cycles + yielding custom clone),
+//    json (encode + parse_view), compress (gzip/zlib/deflate/zstd), random, time.DateTime
+class WsCloneNode {
+    id: uint
+    tag: String
+    next: ?WsCloneNode (null)
+    back: ?WsCloneNode (null)
+}
+
+class WsYieldingClone {
+    id: uint
+    label: String
+
+    + fn clone() SELF {
+        // Yield mid-clone so the detached island can migrate while CloneState lives in aux_root
+        coro.await_last()
+        return SELF { id: this.id + 1000, label: this.label + "-cloned" }
+    }
+}
+
+class WsJsonPayload {
+    id: uint
+    name: String
+    nums: Array[uint]
+    nested: Map[String]
+}
+
+fn ws_stdlib_worker(seed: uint) bool {
+    let wid = coro.current_worker_id()
+    if wid == 0 : return false
+
+    // 9a. core.clone: > 8 nodes (exercises CloneState.copies HashMap) + cycles + yielding custom clone
+    let head = WsCloneNode { id: seed * 100, tag: "n0" }
+    let cur = head
+    each 1 .. 15 as k {
+        let nxt = WsCloneNode { id: seed * 100 + k, tag: "n" + k, back: cur }
+        cur.next = nxt
+        cur = nxt
+    }
+    cur.next = head
+    head.back = cur
+    let cloned = clone head
+    if cloned == head : return false
+    let check: ?WsCloneNode = cloned
+    each 0 .. 16 as k {
+        let node = check ?! return false
+        if node.id != seed * 100 + k || node.tag != "n" + k : return false
+        check = node.next
+    }
+    if check != cloned : return false
+
+    let yc = WsYieldingClone { id: seed, label: "yc" }
+    let yc2 = clone yc
+    if yc2.id != seed + 1000 || yc2.label != "yc-cloned" : return false
+    coro.await_last()
+
+    // 9b. json.encode + json.parse_view (with > 16 object members to exercise Doc maps + parse_stack)
+    let nested = Map[String]{}
+    each 0 .. 20 as k : nested.set("k" + k, "v" + (seed + k))
+    let payload = WsJsonPayload {
+        id: seed
+        name: "worker-" + seed
+        nums: .{ seed, seed + 1, seed + 2, seed * 3 }
+        nested: nested
+    }
+    let encoded = json.encode(payload)
+    coro.await_last()
+    let view = json.read(encoded) ! return false
+    if view["id"].int != seed.to(int) : return false
+    if view["name"].string != "worker-" + seed : return false
+    if view["nums"][3].int != (seed * 3).to(int) : return false
+    if view["nested"]["k19"].string != "v" + (seed + 19) : return false
+
+    // 9c. compress: zstd/unzstd round-trip (deflate/gzip/zlib also tested once Step 3 unpins io.Reader/io.Writer)
+    let raw = encoded + encoded + encoded
+    let zs = compress.zstd(raw)
+    coro.await_last()
+    let zs_out = compress.unzstd(zs) ! return false
+    if zs_out != raw : return false
+
+    // 9d. random: thread-local unmanaged PRNG
+    let r1 = random.next()
+    let r2 = random.below(1000)
+    let r3 = random.between(-50, 50)
+    let r4 = random.fraction()
+    if r2 >= 1000 || r3 < -50 || r3 > 50 || r4 < 0.0 || r4 >= 1.0 : return false
+    if r1 == 0 && random.next() == 0 : return false
+
+    // 9e. time: DateTime.now / format / format_in / utc / fixed_zone
+    let dt = time.DateTime.now().in_zone(time.utc()) ! return false
+    let s1 = dt.format("Y-m-d H:i:s T")
+    if s1.bytes < 20 : return false
+    let fbuf: [u8 x 64] = .{ 0... }
+    let n = dt.format_in("Y-m-d H:i:s", fbuf)
+    if n != 19 : return false
+    let fz = time.fixed_zone(7200)
+    let dt2 = dt.in_zone(fz) ! return false
+    if dt2.utc_offset() != 7200 : return false
+
+    return true
+}
+
+synctest "Work Stealing: detached-island-safe stdlib modules (clone, json, compress, random, time)" {
+    let tasks = Array[co(bool)]{}
+    each 0 .. 16 as i : tasks.append(co ws_stdlib_worker(i + 1))
+    each tasks as t : assert(await t)
 }
 
 #end

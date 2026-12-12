@@ -32,11 +32,48 @@ struct CloneWork {
     fill: fnptr(ptr, ptr)()
 }
 
+// Per-island clone scratch state stored in `gc.island.aux_root` while a detached
+// work-stealing coroutine runs `clone`, keeping every tracked object GC-rooted
+// across mid-clone collections and worker migrations.
+class CloneState {
+    small_src: [?gc.GcPtr x 8] ({ null... })
+    small_dst: [?gc.GcPtr x 8] ({ null... })
+    small_count: uint (0)
+    used_map: bool (false)
+    copies: ?HashMap[uint, ClonePair] (null)
+    depth: uint (0)
+    work: Array[CloneWork] (.{})
+}
+
+fn clone_state_existing() ?CloneState $inline {
+    @unsafe
+    let raw = gc.island_get_aux_root() ?! return null
+    return raw.@cast(CloneState)
+}
+
+fn clone_state_get() CloneState {
+    @unsafe
+    let raw = gc.island_get_aux_root()
+    if isset(raw) : return raw.@cast(CloneState)
+    let st = CloneState {}
+    gc.island_set_aux_root(st.@cast(ptr))
+    return st
+}
+
 fn clone_is_outer() bool $inline {
+    if gc.is_detached_island() {
+        let st = clone_state_existing() ?! return true
+        return st.depth == 0
+    }
     return clone_depth == 0
 }
 
 fn clone_begin() uint $inline {
+    if gc.is_detached_island() {
+        let st = clone_state_get()
+        st.depth++
+        return st.work.length
+    }
     clone_depth++
     return clone_work.length
 }
@@ -44,6 +81,17 @@ fn clone_begin() uint $inline {
 // Fills the copies made since `mark`, then forgets the copies when the outer clone is done
 fn clone_end(mark: uint) {
     @unsafe
+    if gc.is_detached_island() {
+        let st = clone_state_existing() ?! return
+        while st.work.length > mark {
+            let work = st.work.pop_last() !!
+            work.fill(work.source.@cast(ptr), work.copy.@cast(ptr))
+        }
+        st.depth--
+        if st.depth > 0 : return
+        gc.island_set_aux_root(null)
+        return
+    }
     while clone_work.length > mark {
         let work = clone_work.pop_last() !!
         work.fill(work.source.@cast(ptr), work.copy.@cast(ptr))
@@ -69,11 +117,32 @@ fn clone_end(mark: uint) {
 }
 
 fn clone_defer(source: ptr, copy: ptr, fill: fnptr(ptr, ptr)()) {
+    if gc.is_detached_island() {
+        clone_state_get().work.append(CloneWork { source: source.@cast(gc.GcPtr), copy: copy.@cast(gc.GcPtr), fill: fill })
+        return
+    }
     clone_work.append(CloneWork { source: source.@cast(gc.GcPtr), copy: copy.@cast(gc.GcPtr), fill: fill })
 }
 
 fn clone_find(source: ptr) ?ptr {
     let key = source.@cast(uint)
+    if gc.is_detached_island() {
+        let st = clone_state_existing() ?! return null
+        let n = st.small_count
+        let i: uint = 0
+        while i < n {
+            let s = st.small_src[i]
+            if isset(s) && s.@cast(ptr).@cast(uint) == key {
+                let d = st.small_dst[i]
+                if isset(d) : return d.@cast(ptr)
+            }
+            i++
+        }
+        if !st.used_map : return null
+        let copies = st.copies ?! return null
+        let pair = copies.get(key) ! return null
+        return pair.copy.@cast(ptr)
+    }
     let n = clone_small_count
     let i: uint = 0
     while i < n {
@@ -94,6 +163,24 @@ fn clone_note(source: ptr, copy: ptr) {
     let key = source.@cast(uint)
     let src_gc = source.@cast(gc.GcPtr)
     let dst_gc = copy.@cast(gc.GcPtr)
+    if gc.is_detached_island() {
+        let st = clone_state_get()
+        let n = st.small_count
+        if n < 8 {
+            st.small_src[n] = src_gc
+            st.small_dst[n] = dst_gc
+            st.small_count = n + 1
+            return
+        }
+        st.used_map = true
+        let copies = st.copies ?? <{
+            let created = HashMap[uint, ClonePair]{}
+            st.copies = created
+            return created
+        }
+        copies.set(key, ClonePair { source: src_gc, copy: dst_gc })
+        return
+    }
     let n = clone_small_count
     if n < 8 {
         clone_small_src[n] = src_gc
