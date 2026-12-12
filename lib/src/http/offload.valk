@@ -1,0 +1,182 @@
+use net
+use url
+
+/// Immutable, thread-safe request snapshot passed to an `OffloadHandler` executing
+/// on the work-stealing scheduler.
++ class OffloadRequest $atomic {
+    /// The HTTP method, such as `GET` or `POST`.
+    + method: String ("")
+    /// The request path without the query string, not percent-decoded.
+    + path: String ("")
+    /// The raw query string without the leading `?`, empty when absent.
+    + query_string: String ("")
+    /// The request body; empty when absent.
+    + body: String ("")
+    /// Request headers as an immutable linked list.
+    + headers: ?atomic AtomicHeader (null)
+    /// The client's address.
+    + peer_address: net.SocketAddress (.{})
+    /// The subject of the client certificate sent over TLS, or `null`.
+    + client_subject: ?String (null)
+    /// The SHA-256 fingerprint of the client certificate, or `null`.
+    + client_certificate_sha256: ?String (null)
+
+    /// Returns the value of the first header named `name` (case-insensitive), or throws `missing`.
+    + fn header(name: local &[u8]) String !LookupError @threadsafe {
+        let cur = this.headers
+        while isset(cur) {
+            if cur.name.view().equals_ignore_ascii_case(name) : return cur.value
+            cur = cur.next
+        }
+        throw .missing
+    }
+
+    /// Returns the value of the first query parameter named `name`, or throws `missing`.
+    + fn query_param(name: local &[u8]) String !LookupError @threadsafe {
+        let found = find_query_param_view(this.query_string.view(), name)
+        if isset(found) : return found.to_string()
+        throw .missing
+    }
+
+    /// Parses all query string parameters into a new `Map[String]`.
+    + fn query() Map[String] @threadsafe {
+        if this.query_string.bytes == 0 : return Map[String]{}
+        return url.parse_query(this.query_string)
+    }
+
+    /// Copies all request headers into a new mutable `Headers`.
+    + fn header_map() Headers @threadsafe {
+        return atomic_to_headers(this.headers) ?? Headers.new()
+    }
+}
+
+/// Immutable, thread-safe response returned by an `OffloadHandler`.
++ class OffloadResponse $atomic {
+    /// The HTTP status code.
+    + status: u16 (200)
+    /// The response body.
+    + body: String ("")
+    /// The `Content-Type` header value.
+    + content_type: String ("text/plain; charset=utf-8")
+    /// Extra response headers as an immutable linked list.
+    + headers: ?atomic AtomicHeader (null)
+    /// Trailing headers for HTTP/2 and HTTP/3 responses as an immutable linked list.
+    + trailers: ?atomic AtomicHeader (null)
+
+    /// Creates a response with `body`, `code`, `content_type`, optional `headers`, and optional `trailers`.
+    + static fn new(body: String, code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) atomic SELF {
+        return SELF {
+            status: code
+            body: body
+            content_type: content_type
+            headers: headers_to_atomic(headers)
+            trailers: headers_to_atomic(trailers)
+        }
+    }
+
+    /// Creates an `application/json` response.
+    + static fn json(body: String, code: u16 (200), headers: ?Headers (null)) atomic SELF {
+        return SELF.new(body, code, "application/json", headers)
+    }
+
+    /// Creates a `text/html; charset=utf-8` response.
+    + static fn html(body: String, code: u16 (200), headers: ?Headers (null)) atomic SELF {
+        return SELF.new(body, code, "text/html; charset=utf-8", headers)
+    }
+
+    /// Creates an empty response with status `code`.
+    + static fn empty(code: u16 (204), headers: ?Headers (null)) atomic SELF {
+        return SELF.new("", code, "text/plain; charset=utf-8", headers)
+    }
+}
+
+/// Handler function safe to execute on any worker thread in the work-stealing scheduler.
++ type OffloadHandler (atomic fn(atomic OffloadRequest)(atomic OffloadResponse))
+
+fn h2_fields_to_atomic(fields: Array[HpackField]) ?atomic AtomicHeader {
+    let head: ?atomic AtomicHeader = null
+    let tail: ?atomic AtomicHeader = null
+    each fields as f {
+        let name = f.name
+        if name == ":authority" {
+            name = "host"
+        } else if name.starts_with(":") {
+            continue
+        }
+        let node: atomic AtomicHeader = .{ name: name, value: f.value }
+        if isset(tail) {
+            tail.next = node
+        } else {
+            head = node
+        }
+        tail = node
+    }
+    return head
+}
+
+fn h1_headers_to_atomic(header_data: local &[u8]) ?atomic AtomicHeader {
+    if header_data.length == 0 : return null
+    let iter = HeaderIter { header_data: header_data }
+    let head: ?atomic AtomicHeader = null
+    let tail: ?atomic AtomicHeader = null
+    while true {
+        let hv = iter.next() ?! break
+        let node: atomic AtomicHeader = .{ name: hv.name.to_string(), value: hv.value.to_string() }
+        if isset(tail) {
+            tail.next = node
+        } else {
+            head = node
+        }
+        tail = node
+    }
+    return head
+}
+
+fn offload_request_from_h2(
+    method: String,
+    path: String,
+    query_string: String,
+    body: String,
+    fields: Array[HpackField],
+    peer_address: net.SocketAddress,
+    client_subject: ?String,
+    client_sha256: ?String
+) atomic OffloadRequest {
+    return OffloadRequest {
+        method: method
+        path: path
+        query_string: query_string
+        body: body
+        headers: h2_fields_to_atomic(fields)
+        peer_address: peer_address
+        client_subject: client_subject
+        client_certificate_sha256: client_sha256
+    }
+}
+
+fn offload_request_from_h1(
+    method: local &[u8],
+    path: local &[u8],
+    query_string: local &[u8],
+    body: local &[u8],
+    header_data: local &[u8],
+    peer_address: net.SocketAddress,
+    client_subject: ?String,
+    client_sha256: ?String
+) atomic OffloadRequest {
+    return OffloadRequest {
+        method: http_method_string(method)
+        path: path.to_string()
+        query_string: query_string.length == 0 ? "" : query_string.to_string()
+        body: body.length == 0 ? "" : body.to_string()
+        headers: h1_headers_to_atomic(header_data)
+        peer_address: peer_address
+        client_subject: client_subject
+        client_certificate_sha256: client_sha256
+    }
+}
+
+fn run_offload_handler(handler: OffloadHandler, req: atomic OffloadRequest, tx: atomic DeferredResponse) {
+    let resp = handler(req)
+    tx.send_atomic(resp.body, resp.status, resp.content_type, resp.headers, resp.trailers)
+}
