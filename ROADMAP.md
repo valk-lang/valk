@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.15
+
 + Release 0.10.14
 + Performance (`http`, `net`): added adaptive inline HTTP/2 request execution with yielding reader handoff (`on_yield_fn`), lazy `session.streams` tracking on single-frame requests, 16 KiB HTTP/2 read sizing with L2-pooled 64 KiB output buffers, HPACK static fast-paths and dynamic indexing for `vary`/`content-encoding`/`accept-ranges`, and zero-copy scatter-gather TLS 1.3 record encryption (`Tls13.write_parts` via `TcpConnection.write_many` and `ResponseWriter.send_bytes`)
 + Hardening (`http`): hardened HTTP/1.1 parser RFC 9110/9112 compliance with strict `\n`-based line scanning, bare-LF rejection in request lines/headers/chunk extensions/trailers, absolute-form request targets, header OWS trimming, and strict trailer validation
