@@ -238,6 +238,7 @@ fn worker(server: atomic ServerWorkerData, worker_id: uint (0)) {
     each h3_tasks as task : await task
     worker.return_body_room()
     worker.ended = true
+    worker.close_deferred_inbox()
     while true {
         let idle = worker.h2_idle_servers.pop_last() ! break
         coro.schedule(idle)
@@ -453,6 +454,10 @@ class Worker {
     accept_helpers: uint (0)
     // Set once the worker drained: the watcher of parked connections ends
     ended: bool (false)
+    // Lazy cross-thread inbox for `ResponseWriter.defer_async()` and offloaded handlers
+    deferred_inbox: ?atomic DeferredInbox (null)
+    deferred_entries: HashMap[u64, PendingSlot] (.new(16))
+    next_deferred_id: u64 (1)
     #if OS == "linux"
     worker_id: uint (0)
     balance_slot: ?atomic WorkerBalanceSlot (null)
@@ -733,6 +738,7 @@ class Worker {
             pooled.read_size = HEAD_READ_SIZE
             pooled.active = false
             pooled.deferred = false
+            pooled.deferred_async_id = 0
             pooled.deferred_flush = false
             pooled.deferred_close_after = false
             pooled.deferred_raw_out = null
@@ -1140,6 +1146,96 @@ class Worker {
 
     fn give_pending(p: PendingSlot) {
         if this.spare_pending.length < SPARE_STATE_MAX : this.spare_pending.append(p)
+    }
+
+    fn ensure_deferred_inbox() atomic DeferredInbox {
+        let existing = this.deferred_inbox
+        if isset(existing) : return existing
+        let w = sync.Waker.new() ! panic("Failed to create deferred inbox waker")
+        let inbox = DeferredInbox.new(w)
+        this.deferred_inbox = inbox
+        co this.watch_deferred_inbox(inbox)
+        return inbox
+    }
+
+    fn register_deferred(s: PendingSlot) atomic DeferredResponse {
+        let inbox = this.ensure_deferred_inbox()
+        let id = this.next_deferred_id++
+        if id == 0 {
+            id = this.next_deferred_id++
+        }
+        s.async_id = id
+        this.deferred_entries.set(id, s)
+        return DeferredResponse.create(inbox, id)
+    }
+
+    fn forget_deferred(id: u64) {
+        if id == 0 : return
+        let s = this.deferred_entries.get(id) !? null
+        if !isset(s) : return
+        this.deferred_entries.remove(id)
+        s.async_id = 0
+        s.h2_conn = null
+        s.h2_stream = null
+        let c = s.conn
+        s.conn = null
+        if isset(c) : this.give_pending(s)
+    }
+
+    fn watch_deferred_inbox(inbox: atomic DeferredInbox) {
+        let waker = inbox.waker
+        while !this.ended {
+            waker.wait()
+            if this.ended : break
+            this.drain_deferred_inbox()
+        }
+    }
+
+    fn drain_deferred_inbox() {
+        let inbox = this.deferred_inbox ?! return
+        let node = inbox.take_all()
+        while isset(node) {
+            let cur = node
+            node = cur.next
+            let s = this.deferred_entries.get(cur.id) !? null
+            if !isset(s) : continue
+            this.deferred_entries.remove(cur.id)
+            s.async_id = 0
+            let h2c = s.h2_conn
+            let h2s = s.h2_stream
+            if isset(h2c) && isset(h2s) {
+                s.h2_conn = null
+                s.h2_stream = null
+                if cur.cancelled {
+                    h2c.cancel_deferred(h2s)
+                } else {
+                    let hdrs = atomic_to_headers(cur.headers)
+                    let trls = atomic_to_headers(cur.trailers)
+                    h2c.complete_deferred(h2s, cur.body, cur.code, cur.content_type, hdrs, trls, s.head)
+                }
+                continue
+            }
+            let c = s.conn
+            s.conn = null
+            if isset(c) {
+                if cur.cancelled {
+                    c.cancel_deferred()
+                } else {
+                    let hdrs = atomic_to_headers(cur.headers)
+                    c.complete_deferred(cur.body, cur.code, cur.content_type, hdrs, s.close_after, s.keep_alive, s.head)
+                }
+                this.give_pending(s)
+            }
+        }
+    }
+
+    fn close_deferred_inbox() {
+        let inbox = this.deferred_inbox
+        if isset(inbox) {
+            inbox.close()
+            this.deferred_inbox = null
+        }
+        this.deferred_entries.clear()
     }
 
     fn get_inline_input(min_size: uint (HEAD_READ_SIZE)) ByteBuffer {
@@ -2854,10 +2950,12 @@ class Worker {
         #if OS == "linux"
         this.drain_inbox()
         #end
+        this.drain_deferred_inbox()
         while this.connections > 0 {
             #if OS == "linux"
             this.drain_inbox()
             #end
+            this.drain_deferred_inbox()
             this.tick()
             let now = this.now
             let deadline = this.server.deadline_ms

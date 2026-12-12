@@ -1,0 +1,168 @@
+use sync
+use coro
+
+/// An immutable HTTP header or trailer pair safe to pass across threads.
++ class AtomicHeader $atomic {
+    + name: String
+    + value: String
+    + next: ?atomic AtomicHeader (null)
+}
+
+fn headers_to_atomic(headers: ?Headers) ?atomic AtomicHeader {
+    let h = headers ?! return null
+    let len = h.length
+    if len == 0 : return null
+    let head: ?atomic AtomicHeader = null
+    let tail: ?atomic AtomicHeader = null
+    each h as value, name {
+        let node: atomic AtomicHeader = .{ name: name, value: value }
+        if isset(tail) {
+            tail.next = node
+        } else {
+            head = node
+        }
+        tail = node
+    }
+    return head
+}
+
+fn atomic_to_headers(head: ?atomic AtomicHeader) ?Headers {
+    let cur = head ?! return null
+    let out = Headers.new()
+    while true {
+        out.append(cur.name, cur.value)
+        cur = cur.next ?! break
+    }
+    return out
+}
+
+class DeferredItem $atomic {
+    id: u64
+    cancelled: bool (false)
+    code: u16 (200)
+    body: String ("")
+    content_type: String ("text/plain; charset=utf-8")
+    headers: ?atomic AtomicHeader (null)
+    trailers: ?atomic AtomicHeader (null)
+    next: ?atomic DeferredItem (null)
+}
+
+class DeferredInbox $atomic {
+    guard: uint (0)
+    closed: uint (0)
+    head: ?atomic DeferredItem (null)
+    tail: ?atomic DeferredItem (null)
+    waker: atomic sync.Waker
+
+    static fn new(waker: atomic sync.Waker) atomic SELF {
+        return SELF { waker: waker }
+    }
+
+    fn push(item: atomic DeferredItem) bool @threadsafe {
+        coro.spin_acquire(@ref(this.guard))
+        if this.closed != 0 {
+            coro.spin_release(@ref(this.guard))
+            return false
+        }
+        let tail = this.tail
+        if isset(tail) {
+            tail.next = item
+        } else {
+            this.head = item
+        }
+        this.tail = item
+        coro.spin_release(@ref(this.guard))
+        this.waker.wake()
+        return true
+    }
+
+    fn take_all() ?atomic DeferredItem @threadsafe {
+        coro.spin_acquire(@ref(this.guard))
+        let head = this.head
+        this.head = null
+        this.tail = null
+        coro.spin_release(@ref(this.guard))
+        return head
+    }
+
+    fn close() @threadsafe {
+        coro.spin_acquire(@ref(this.guard))
+        this.closed = 1
+        this.head = null
+        this.tail = null
+        coro.spin_release(@ref(this.guard))
+        this.waker.wake()
+    }
+}
+
+/// Thread-safe handle for completing a deferred HTTP/1.1, HTTP/2, or HTTP/3 response
+/// from any thread or work-stealing coroutine.
+///
+/// Obtained via `ResponseWriter.defer_async()` or `PendingResponse.to_async()`.
+/// Only the first `send`, `send_bytes`, `send_status`, or `cancel` call takes effect.
++ class DeferredResponse $atomic {
+    - inbox: ?atomic DeferredInbox (null)
+    - id: u64 (0)
+    - done: uint (0)
+
+    static fn create(inbox: atomic DeferredInbox, id: u64) atomic SELF {
+        return SELF { inbox: inbox, id: id, done: 0 }
+    }
+
+    static fn inactive() atomic SELF {
+        return SELF { inbox: null, id: 0, done: 1 }
+    }
+
+    /// Sends the deferred response from any thread.
+    + fn send(body: String, code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) @threadsafe {
+        if !atomic_cas(this.done, 0, 1) : return
+        let inbox = this.inbox ?! return
+        let item: atomic DeferredItem = .{
+            id: this.id
+            cancelled: false
+            code: code
+            body: body
+            content_type: content_type
+            headers: headers_to_atomic(headers)
+            trailers: headers_to_atomic(trailers)
+        }
+        inbox.push(item)
+    }
+
+    /// Copies `body` and sends the deferred response from any thread.
+    + fn send_bytes(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) @threadsafe {
+        this.send(body.to_string(), code, content_type, headers, trailers)
+    }
+
+    /// Sends an empty response with status `code` from any thread.
+    + fn send_status(code: u16) @threadsafe {
+        this.send("", code)
+    }
+
+    // Internal fast path used by `OffloadResponse` whose headers/trailers are already atomic.
+    -+ fn send_atomic(body: String, code: u16, content_type: String, headers: ?atomic AtomicHeader, trailers: ?atomic AtomicHeader) @threadsafe {
+        if !atomic_cas(this.done, 0, 1) : return
+        let inbox = this.inbox ?! return
+        let item: atomic DeferredItem = .{
+            id: this.id
+            cancelled: false
+            code: code
+            body: body
+            content_type: content_type
+            headers: headers
+            trailers: trailers
+        }
+        inbox.push(item)
+    }
+
+    /// Cancels the deferred response from any thread if it has not been sent yet.
+    + fn cancel() @threadsafe {
+        if !atomic_cas(this.done, 0, 1) : return
+        let inbox = this.inbox ?! return
+        let item: atomic DeferredItem = .{
+            id: this.id
+            cancelled: true
+        }
+        inbox.push(item)
+    }
+}

@@ -152,6 +152,7 @@ class H2Connection {
     window_waiters: Array[sync.Waker] (.{})
     closed: bool (false)
     handlers: uint (0)
+    deferred_streams: uint (0)
     stalled_streams: uint (0)
     processing_body: uint (0)
     reserved_body: uint (0)
@@ -558,7 +559,7 @@ class H2Connection {
                 input.reserve(H2_READ_SIZE)
                 let fast_wait = this.preface && this.partial_since == 0 && this.header_started == 0 && this.session.receiving_streams == 0 && !this.session.draining
                 socket.read_timeout_ms = fast_wait ? 0 : 20
-                if fast_wait && this.handlers == 0 && settings.idle_timeout_ms > 0 {
+                if fast_wait && this.handlers == 0 && this.deferred_streams == 0 && settings.idle_timeout_ms > 0 {
                     this.owner.deadline_ms = this.last_read.checked_add(settings.idle_timeout_ms) !? uint.$max
                 } else {
                     this.owner.deadline_ms = 0
@@ -582,7 +583,7 @@ class H2Connection {
                         break
                     }
                     let limit = input.length > 0 || !this.preface ? settings.header_timeout_ms : settings.idle_timeout_ms
-                    if this.handlers == 0 && limit > 0 && time.mono_ms() - this.last_read >= limit {
+                    if this.handlers == 0 && this.deferred_streams == 0 && limit > 0 && time.mono_ms() - this.last_read >= limit {
                         this.end_reason = "idle for " + (time.mono_ms() - this.last_read) + " ms"
                         break
                     }
@@ -643,7 +644,14 @@ class H2Connection {
             if isset(ssl) : ssl.close(socket.write_timeout_ms) ! {}
             this.writer.unlock()
         }
-        each this.session.streams as stream : stream.cancelled = true
+        each this.session.streams as stream {
+            stream.cancelled = true
+            if stream.deferred_async_id != 0 {
+                this.owner.worker.forget_deferred(stream.deferred_async_id)
+                stream.deferred_async_id = 0
+            }
+        }
+        this.deferred_streams = 0
         while this.handlers > 0 : time.sleep_ms(1)
         this.input.clear()
         if this.input.size > 0 : this.input.release_storage()
@@ -737,6 +745,8 @@ class H2Connection {
                 direct_handler(&req_view, rw)
                 if stream.cancelled || this.closed : return
                 if rw.deferred {
+                    stream.deferred = true
+                    this.deferred_streams++
                     this.session.track_stream(stream)
                     let pending = rw.pending_slot
                     if isset(pending) : pending.writer = null
@@ -786,7 +796,7 @@ class H2Connection {
         if this.handlers == 0 {
             if this.session.draining && this.session.streams.length == 0 {
                 this.finish_drain()
-            } else if this.waiting_idle_read {
+            } else if this.waiting_idle_read && this.deferred_streams == 0 {
                 let idle = this.owner.worker.server.idle_timeout_ms
                 if idle > 0 : this.owner.deadline_ms = time.mono_ms().checked_add(idle) !? uint.$max
             }
@@ -805,6 +815,14 @@ class H2Connection {
     // yielding, copies only the remaining tail into `rw.output` before yielding so a
     // caller's thread-local scratch buffer can never be clobbered.
     fn complete_deferred(stream: H2Stream, body: local &[u8], code: u16, content_type: String, extra: ?Headers, trailer_headers: ?Headers, head: bool) {
+        if stream.deferred {
+            stream.deferred = false
+            if this.deferred_streams > 0 : this.deferred_streams--
+        }
+        if stream.deferred_async_id != 0 {
+            this.owner.worker.forget_deferred(stream.deferred_async_id)
+            stream.deferred_async_id = 0
+        }
         if stream.cancelled || this.closed : return
         let rw = take_direct_rw()
         defer give_direct_rw(rw)
@@ -844,6 +862,14 @@ class H2Connection {
     }
 
     fn cancel_deferred(stream: H2Stream) {
+        if stream.deferred {
+            stream.deferred = false
+            if this.deferred_streams > 0 : this.deferred_streams--
+        }
+        if stream.deferred_async_id != 0 {
+            this.owner.worker.forget_deferred(stream.deferred_async_id)
+            stream.deferred_async_id = 0
+        }
         if stream.cancelled || this.closed : return
         this.session.reset_stream(stream.id, 8)
         this.finish_deferred_state()

@@ -40,6 +40,8 @@ class H3ServerStream {
     expect_continue: bool (false)
     read_done: bool (false)
     dispatched: bool (false)
+    deferred: bool (false)
+    deferred_async_id: u64 (0)
     write_waker: ?sync.Waker (null)
     cancelled: bool (false)
     closed: bool (false)
@@ -59,6 +61,11 @@ class H3ServerStream {
         if isset(w) : w.wake()
         let qst = this.qst
         let conn = this.conn
+        if this.deferred_async_id != 0 {
+            conn.worker.forget_deferred(this.deferred_async_id)
+            this.deferred_async_id = 0
+        }
+        this.deferred = false
         conn.qconn.release_stream(qst)
         // Clear references and recycle stream wrapper
         this.headers_buf = null
@@ -128,6 +135,15 @@ class H3ServerConn {
         this.closed = true
         each this.bidi_streams as st, _ {
             st.cancelled = true
+            if st.deferred {
+                st.deferred = false
+                if this.active_handlers > 0 : this.active_handlers--
+                if this.worker.total_active_handlers > 0 : this.worker.total_active_handlers--
+            }
+            if st.deferred_async_id != 0 {
+                this.worker.forget_deferred(st.deferred_async_id)
+                st.deferred_async_id = 0
+            }
             let w = st.write_waker
             if isset(w) : w.wake()
         }
@@ -590,17 +606,19 @@ class H3ServerConn {
 
     fn handle_stream(st: H3ServerStream) {
         defer {
-            this.active_handlers--
-            this.worker.total_active_handlers--
-            if !st.cancelled && !this.closed {
-                st.qst.finish_send()
+            if !st.deferred {
+                this.active_handlers--
+                this.worker.total_active_handlers--
+                if !st.cancelled && !this.closed {
+                    st.qst.finish_send()
+                }
+                if st.qst.has_partial_app {
+                    st.qst.has_partial_app = false
+                    this.bidi_streams.remove(st.qst.id)
+                }
+                st.release()
+                if !this.worker.in_dispatch : this.worker.wake()
             }
-            if st.qst.has_partial_app {
-                st.qst.has_partial_app = false
-                this.bidi_streams.remove(st.qst.id)
-            }
-            st.release()
-            if !this.worker.in_dispatch : this.worker.wake()
         }
         let fields = st.req_fields ?! return
         let method = st.req_method
@@ -652,8 +670,18 @@ class H3ServerConn {
             } else if isset(direct_handler) {
                 let rw = take_direct_rw()
                 defer give_direct_rw(rw)
+                rw.h3_conn = this
+                rw.h3_stream = st
+                rw.h2_head = method == "HEAD"
                 direct_handler(&req_view, rw)
                 if st.cancelled || this.closed : return
+                if rw.deferred {
+                    st.deferred = true
+                    this.bidi_streams.set(st.qst.id, st)
+                    let pending = rw.pending_slot
+                    if isset(pending) : pending.writer = null
+                    return
+                }
                 response = rw.to_buffered_response()
                 if !isset(response) {
                     this.send_direct_response(st, &req_view, rw) ! {
@@ -684,13 +712,55 @@ class H3ServerConn {
         }
     }
 
+    fn complete_deferred(st: H3ServerStream, body: local &[u8], code: u16, content_type: String, extra: ?Headers, trailer_headers: ?Headers, head: bool) {
+        if !st.deferred : return
+        st.deferred = false
+        if st.deferred_async_id != 0 {
+            this.worker.forget_deferred(st.deferred_async_id)
+            st.deferred_async_id = 0
+        }
+        if this.active_handlers > 0 : this.active_handlers--
+        if this.worker.total_active_handlers > 0 : this.worker.total_active_handlers--
+        this.bidi_streams.remove(st.qst.id)
+        if !st.cancelled && !this.closed {
+            this.send_direct_body(st, body, code, content_type, extra, trailer_headers, head) ! {
+                st.reset(H3_ERR_INTERNAL_ERROR)
+            }
+            if !st.cancelled && !this.closed {
+                st.qst.finish_send()
+            }
+        }
+        st.release()
+        if !this.worker.in_dispatch : this.worker.wake()
+    }
+
+    fn cancel_deferred(st: H3ServerStream) {
+        if !st.deferred : return
+        st.deferred = false
+        if st.deferred_async_id != 0 {
+            this.worker.forget_deferred(st.deferred_async_id)
+            st.deferred_async_id = 0
+        }
+        if this.active_handlers > 0 : this.active_handlers--
+        if this.worker.total_active_handlers > 0 : this.worker.total_active_handlers--
+        this.bidi_streams.remove(st.qst.id)
+        if !st.cancelled && !this.closed {
+            st.reset(H3_ERR_REQUEST_CANCELLED)
+        }
+        st.release()
+        if !this.worker.in_dispatch : this.worker.wake()
+    }
+
     fn send_direct_response(st: H3ServerStream, request: &RequestView, rw: ResponseWriter) !H2Error {
-        let status = rw.direct_status
-        if status < 200 || status > 599 : status = 500
-        let content_type = rw.direct_content_type
-        let extra = rw.direct_headers
         let out = rw.output_buffer()
         let body = out.view(0, out.length)
+        this.send_direct_body(st, body, rw.direct_status, rw.direct_content_type, rw.direct_headers, rw.direct_trailers, request.method.equals("HEAD")) !>
+    }
+
+    fn send_direct_body(st: H3ServerStream, body: local &[u8], code: u16, content_type_in: String, extra: ?Headers, trailer_headers: ?Headers, head: bool) !H2Error {
+        let status = code
+        if status < 200 || status > 599 : status = 500
+        let content_type = content_type_in
         let size = body.length
 
         let headers = h3_resp_headers
@@ -700,11 +770,13 @@ class H3ServerConn {
 
         let compressed: ?ByteBuffer = null
         if this.worker.server.compress && size >= GZIP_MIN_SIZE {
-            compressed = h2_compress_scratch(headers, body, content_type, status, request.h2_fields, this.worker.server, extra)
-            if isset(compressed) : size = compressed.length
+            let rfields = st.req_fields
+            if isset(rfields) {
+                compressed = h2_compress_scratch(headers, body, content_type, status, rfields, this.worker.server, extra)
+                if isset(compressed) : size = compressed.length
+            }
         }
 
-        let trailer_headers = rw.direct_trailers
         let trailers = isset(trailer_headers) ? h2_trailer_fields(trailer_headers, Array[HpackField].new(trailer_headers.length)) : null
         if response_content_type_is_safe(content_type) : headers.append(.{ name: "content-type", value: content_type })
         if status != 204 && !isset(trailers) : headers.append(.{ name: "content-length", value: h2_uint_str(size) })
@@ -717,7 +789,7 @@ class H3ServerConn {
         h3_write_frame_header(qst.send_hdr, H3_FRAME_HEADERS, qbuf.length.to(u64))
         qst.send_hdr.write(qbuf.view(0, qbuf.length))
 
-        let no_body = request.method.equals("HEAD") || status == 204 || status == 304 || size == 0
+        let no_body = head || status == 204 || status == 304 || size == 0
         if !no_body {
             h3_write_frame_header(qst.send_hdr, H3_FRAME_DATA, size.to(u64))
             if isset(compressed) {
@@ -725,7 +797,7 @@ class H3ServerConn {
                 else : qst.send_hdr.write(compressed.view(0, size))
                 if compressed.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
             } else {
-                if size > 512 : qst.send_body = out.to_string()
+                if size > 512 : qst.send_body = body.to_string()
                 else : qst.send_hdr.write(body)
             }
         }
@@ -955,8 +1027,11 @@ class H3Worker {
     runners: uint (0)
     waking: uint (0)
     total_active_handlers: uint (0)
-    waker: sync.Waker (.{})
+    waker: atomic sync.Waker (.{})
     watcher_waker: sync.Waker (.{})
+    deferred_inbox: ?atomic DeferredInbox (null)
+    deferred_entries: HashMap[u64, PendingSlot] (.new(16))
+    next_deferred_id: u64 (1)
     watcher_started: bool (false)
     watcher_armed: bool (false)
     watcher_timeout_ms: uint (25)
@@ -995,6 +1070,8 @@ class H3Worker {
             st.expect_continue = false
             st.read_done = false
             st.dispatched = false
+            st.deferred = false
+            st.deferred_async_id = 0
             st.write_waker = null
             st.cancelled = false
             st.closed = false
@@ -1005,6 +1082,70 @@ class H3Worker {
 
     fn give_h3_stream(st: H3ServerStream) {
         if this.h3_stream_pool.length < 256 : this.h3_stream_pool.append(st)
+    }
+
+    fn ensure_deferred_inbox() atomic DeferredInbox {
+        let existing = this.deferred_inbox
+        if isset(existing) : return existing
+        let inbox = DeferredInbox.new(this.waker)
+        this.deferred_inbox = inbox
+        return inbox
+    }
+
+    fn register_deferred(s: PendingSlot) atomic DeferredResponse {
+        let inbox = this.ensure_deferred_inbox()
+        let id = this.next_deferred_id++
+        if id == 0 {
+            id = this.next_deferred_id++
+        }
+        s.async_id = id
+        this.deferred_entries.set(id, s)
+        return DeferredResponse.create(inbox, id)
+    }
+
+    fn forget_deferred(id: u64) {
+        if id == 0 : return
+        let s = this.deferred_entries.get(id) !? null
+        if !isset(s) : return
+        this.deferred_entries.remove(id)
+        s.async_id = 0
+        s.h3_conn = null
+        s.h3_stream = null
+    }
+
+    fn drain_deferred_inbox() {
+        let inbox = this.deferred_inbox ?! return
+        let node = inbox.take_all()
+        while isset(node) {
+            let cur = node
+            node = cur.next
+            let s = this.deferred_entries.get(cur.id) !? null
+            if !isset(s) : continue
+            this.deferred_entries.remove(cur.id)
+            s.async_id = 0
+            let h3c = s.h3_conn
+            let h3s = s.h3_stream
+            s.h3_conn = null
+            s.h3_stream = null
+            if isset(h3c) && isset(h3s) {
+                if cur.cancelled {
+                    h3c.cancel_deferred(h3s)
+                } else {
+                    let hdrs = atomic_to_headers(cur.headers)
+                    let trls = atomic_to_headers(cur.trailers)
+                    h3c.complete_deferred(h3s, cur.body, cur.code, cur.content_type, hdrs, trls, s.head)
+                }
+            }
+        }
+    }
+
+    fn close_deferred_inbox() {
+        let inbox = this.deferred_inbox
+        if isset(inbox) {
+            inbox.close()
+            this.deferred_inbox = null
+        }
+        this.deferred_entries.clear()
     }
 
     fn dispatch_ready() {
@@ -1138,6 +1279,13 @@ class H3Worker {
                 this.in_dispatch = false
             }
 
+            // Apply any cross-thread deferred/offloaded H3 responses before flushing QUIC packets
+            if isset(this.deferred_inbox) {
+                this.in_dispatch = true
+                this.drain_deferred_inbox()
+                this.in_dispatch = false
+            }
+
             // Wake any streaming handlers whose send buffer drained below high water
             if this.total_active_handlers > 0 {
                 each this.conns as c {
@@ -1245,6 +1393,7 @@ class H3Worker {
         }
 
         this.stopped = true
+        this.close_deferred_inbox()
         if this.watcher_started : this.watcher_waker.wake()
         while true {
             let idle = this.idle_servers.pop_last() ! break

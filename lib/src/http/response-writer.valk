@@ -290,6 +290,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     -+ h2_stream: ?H2Stream (null)
     -+ h2_head: bool (false)
     -+ h2_sent: bool (false)
+    -+ h3_conn: ?H3ServerConn (null)
+    -+ h3_stream: ?H3ServerStream (null)
     -+ h1_conn: ?Connection (null)
     -+ deferred: bool (false)
     -+ pending_slot: ?PendingSlot (null)
@@ -318,6 +320,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         this.h2_stream = null
         this.h2_head = false
         this.h2_sent = false
+        this.h3_conn = null
+        this.h3_stream = null
         this.h1_conn = null
         this.deferred = false
         this.pending_slot = null
@@ -352,6 +356,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     -+ fn reset() {
         this.request_context = null
         this.h1_conn = null
+        this.h3_conn = null
+        this.h3_stream = null
         this.deferred = false
         this.pending_slot = null
         let out = this.output
@@ -565,11 +571,22 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         s.conn = c
         s.h2_conn = this.h2_conn
         s.h2_stream = this.h2_stream
+        s.h3_conn = this.h3_conn
+        s.h3_stream = this.h3_stream
+        s.async_id = 0
         s.close_after = this.close
         s.keep_alive = this.keep_alive
         s.head = this.buffered_mode ? this.h2_head : this.head
         this.pending_slot = s
         return PendingResponse { slot: s, gen: s.gen }
+    }
+
+    /// Defers sending this response and returns a thread-safe `atomic DeferredResponse`
+    /// that can be completed from any thread or work-stealing coroutine (`co`).
+    /// Works across HTTP/1.1, HTTPS, HTTP/2, and HTTP/3.
+    + fn defer_async() atomic DeferredResponse {
+        let p = this.defer()
+        return p.to_async()
     }
 
     /// Responds with `code` and an empty `text/plain` body.
@@ -1265,6 +1282,9 @@ class PendingSlot {
     conn: ?Connection (null)
     h2_conn: ?H2Connection (null)
     h2_stream: ?H2Stream (null)
+    h3_conn: ?H3ServerConn (null)
+    h3_stream: ?H3ServerStream (null)
+    async_id: u64 (0)
     close_after: bool (false)
     keep_alive: bool (false)
     head: bool (false)
@@ -1276,6 +1296,9 @@ class PendingSlot {
         this.conn = null
         this.h2_conn = null
         this.h2_stream = null
+        this.h3_conn = null
+        this.h3_stream = null
+        this.async_id = 0
         rw.deferred = false
         rw.pending_slot = null
         rw.responded = false
@@ -1288,6 +1311,39 @@ class PendingSlot {
 + struct PendingResponse {
     slot: ?PendingSlot (null)
     gen: uint (0)
+
+    /// Converts this worker-local `PendingResponse` into a thread-safe `atomic DeferredResponse`
+    /// that can be sent to another thread or a work-stealing coroutine.
+    /// After conversion, calls on this `PendingResponse` are ignored.
+    + fn to_async() atomic DeferredResponse {
+        let s = this.slot ?! return DeferredResponse.inactive()
+        if s.gen != this.gen : return DeferredResponse.inactive()
+        s.gen++
+        // Always complete via the owning worker's DeferredInbox after the handler returns,
+        // avoiding any race if a stolen task finishes before the handler exits.
+        s.writer = null
+        let h2c = s.h2_conn
+        let h2s = s.h2_stream
+        if isset(h2c) && isset(h2s) {
+            let tx = h2c.owner.worker.register_deferred(s)
+            h2s.deferred_async_id = s.async_id
+            return tx
+        }
+        let h3c = s.h3_conn
+        let h3s = s.h3_stream
+        if isset(h3c) && isset(h3s) {
+            let tx = h3c.worker.register_deferred(s)
+            h3s.deferred_async_id = s.async_id
+            return tx
+        }
+        let c = s.conn
+        if isset(c) {
+            let tx = c.worker.register_deferred(s)
+            c.deferred_async_id = s.async_id
+            return tx
+        }
+        return DeferredResponse.inactive()
+    }
 
     /// Sends the deferred response. Subsequent calls after the first are ignored.
     + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) {
@@ -1308,6 +1364,14 @@ class PendingSlot {
             s.h2_conn = null
             s.h2_stream = null
             h2c.complete_deferred(h2s, body, code, content_type, headers, trailers, s.head)
+            return
+        }
+        let h3c = s.h3_conn
+        let h3s = s.h3_stream
+        if isset(h3c) && isset(h3s) {
+            s.h3_conn = null
+            s.h3_stream = null
+            h3c.complete_deferred(h3s, body, code, content_type, headers, trailers, s.head)
             return
         }
         let c = s.conn
@@ -1336,6 +1400,14 @@ class PendingSlot {
             s.h2_conn = null
             s.h2_stream = null
             h2c.cancel_deferred(h2s)
+            return
+        }
+        let h3c = s.h3_conn
+        let h3s = s.h3_stream
+        if isset(h3c) && isset(h3s) {
+            s.h3_conn = null
+            s.h3_stream = null
+            h3c.cancel_deferred(h3s)
             return
         }
         let c = s.conn
