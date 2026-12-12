@@ -1,0 +1,489 @@
+#if OS != "win" && OS != "wasm"
+
+use valk.coro
+use valk.gc
+use valk.sync
+use valk.time
+
+//////////////////////////
+// Helpers & Types
+//////////////////////////
+
+shared ws_node_created: uint (0)
+shared ws_node_freed: uint (0)
+shared ws_shared_created: uint (0)
+shared ws_shared_freed: uint (0)
+shared ws_workers_mask: uint (0)
+
+class WsNode {
+    id: uint
+    payload: String
+    next: ?WsNode (null)
+    peer: ?WsNode (null)
+
+    fn gc_free() {
+        atomic(ws_node_freed + 1)
+    }
+}
+
+class WsSharedBox {
+    id: uint
+    tag: String
+
+    fn gc_free() @threadsafe {
+        atomic(ws_shared_freed + 1)
+    }
+}
+
+class WsAcc {
+    total: uint (0)
+    count: uint (0)
+}
+
+union WsErr {
+    boom(atomic String, uint)
+    code(uint)
+
+    get msg: atomic String {
+        return match this : atomic String {
+            .boom(m, _) => m
+            .code(_) => ""
+        }
+    }
+
+    get val: uint {
+        return match this : uint {
+            .boom(_, v) => v
+            .code(v) => v
+        }
+    }
+}
+
+// 1. Mid-flight stealing & multi-core rebalancing
+fn ws_rebalance_child(id: uint, rounds: uint) (uint, uint) {
+    let seen_mask: uint = 0
+    let acc: uint = 0
+    let r: uint = 0
+    while r < rounds {
+        let wid = coro.current_worker_id()
+        if wid > 0 && wid < 64 {
+            let bit = 1.to(uint) << wid
+            seen_mask = seen_mask | bit
+            atomic(ws_workers_mask | bit)
+        }
+        // Mix light CPU work + local island allocations so tasks spend real time on workers
+        let scratch = Array[uint]{}
+        let k: uint = 0
+        while k < 32 {
+            scratch.append((id + r) * 31 + k)
+            k++
+        }
+        each scratch as x : acc += x
+        coro.await_last()
+        r++
+    }
+    return (acc, coro.current_task_migrations())
+}
+
+// Spawns a skewed batch FROM a single worker so all 64 tasks land on one Chase-Lev deque,
+// forcing idle peers to steal them both before start and mid-flight after yields.
+fn ws_rebalance_parent(count: uint, rounds: uint) (uint, uint) {
+    let tasks = Array[co(uint, uint)]{}
+    let i: uint = 0
+    while i < count {
+        tasks.append(co ws_rebalance_child(i, rounds))
+        i++
+    }
+    let total_acc: uint = 0
+    let total_migrations: uint = 0
+    each tasks as t {
+        let a, m = await t
+        total_acc += a
+        total_migrations += m
+    }
+    return (total_acc, total_migrations)
+}
+
+synctest "Work Stealing: mid-flight task migration and multi-core load balancing" {
+    atomic_store(ws_workers_mask, 0)
+    let steals_before = coro.total_steals()
+    let acc, migrations = await co ws_rebalance_parent(64, 40)
+    let steals_after = coro.total_steals()
+
+    assert(acc > 0)
+    assert(coro.worker_count() >= 2)
+    assert(steals_after > steals_before)
+    assert(atomic_load(ws_workers_mask).count_ones() >= 2)
+    assert(migrations > 0)
+}
+
+// 2. Large-heap mid-flight migration with cycles, Weak[T], and gc_free
+fn ws_heap_round(seed: uint, r: uint) (uint, ?Weak[WsNode]) $noinline {
+    let checksum: uint = 0
+    // Build a chain + 2-node cycles + Weak[T] pointers inside this task's detached island
+    let head: ?WsNode = null
+    let prev: ?WsNode = null
+    let i: uint = 0
+    while i < 24 {
+        let n = WsNode { id: seed * 1000 + r * 32 + i, payload: "node-" + seed + "-" + i }
+        atomic(ws_node_created + 1)
+        if isset(prev) {
+            prev.next = n
+            if (i & 3) == 3 : n.peer = prev
+        } else {
+            head = n
+        }
+        prev = n
+        i++
+    }
+    // Close a cycle on head <-> tail and track with a Weak[WsNode]
+    let weak_ref: ?Weak[WsNode] = null
+    if isset(head) && isset(prev) {
+        prev.peer = head
+        head.peer = prev
+        weak_ref = Weak[WsNode].new(head)
+    }
+
+    // Yield mid-flight multiple times while holding the whole graph
+    coro.await_last()
+    gc.collect()
+    coro.await_last()
+
+    // Walk and verify every node survived migration intact
+    let cur = head
+    let count: uint = 0
+    while isset(cur) {
+        checksum += cur.id + cur.payload.bytes
+        count++
+        cur = cur.next
+    }
+    assert(count == 24)
+    let wk = weak_ref
+    if isset(wk) : assert(isset(wk.get()))
+    return (checksum, weak_ref)
+}
+
+fn ws_heap_worker(seed: uint, rounds: uint) uint {
+    let checksum: uint = 0
+    let r: uint = 0
+    while r < rounds {
+        let c, wk = ws_heap_round(seed, r)
+        checksum += c
+        coro.await_last()
+        gc.collect()
+        if isset(wk) : assert(!isset(wk.get()))
+        r++
+    }
+    return checksum
+}
+
+fn ws_heap_parent() uint {
+    let tasks = Array[co(uint)]{}
+    each 0 .. 20 as i {
+        tasks.append(co ws_heap_worker(i + 1, 6))
+    }
+    let total: uint = 0
+    each tasks as t : total += await t
+    return total
+}
+
+synctest "Work Stealing: large-heap mid-flight migration with cycles, Weak[T], and gc_free" {
+    atomic_store(ws_node_created, 0)
+    atomic_store(ws_node_freed, 0)
+    let total = await co ws_heap_parent()
+    assert(total > 0)
+    let created = atomic_load(ws_node_created)
+    let freed = atomic_load(ws_node_freed)
+    assert(created == 20 * 6 * 24)
+    assert(freed == created)
+}
+
+// 3. Recursive divide-and-conquer co fan-out (fib + heap-allocating binary tree)
+fn ws_fib_seq(n: uint) uint {
+    if n <= 1 : return n
+    let a: uint = 0
+    let b: uint = 1
+    let i: uint = 2
+    while i <= n {
+        let c = a + b
+        a = b
+        b = c
+        i++
+    }
+    return b
+}
+
+fn ws_fib(n: uint) uint {
+    if n <= 12 : return ws_fib_seq(n)
+    let left = co ws_fib(n - 1)
+    let right = ws_fib(n - 2)
+    return (await left) + right
+}
+
+fn ws_tree_sum(depth: uint, val: uint) uint {
+    let buf = Array[uint]{}
+    each 0 .. 16 as k : buf.append(val + k)
+    let local_sum: uint = 0
+    each buf as x : local_sum += x
+    if depth == 0 : return local_sum
+    let left = co ws_tree_sum(depth - 1, val * 2 + 1)
+    let right = ws_tree_sum(depth - 1, val * 2 + 2)
+    return local_sum + (await left) + right
+}
+
+synctest "Work Stealing: recursive divide-and-conquer co fan-out" {
+    let steals_before = coro.total_steals()
+    let f = await co ws_fib(24)
+    assert(f == 46368)
+    let t = await co ws_tree_sum(9, 1)
+    assert(t > 0)
+    assert(coro.total_steals() > steals_before)
+}
+
+// 4. Cross-worker Channel, Lock/Mutex, Waker, sleep, and lock-held worker pinning
+fn ws_producer(ch: atomic sync.Channel[uint], base: uint, count: uint) {
+    each 0 .. count as i {
+        ch.send(base + i) !!
+        if (i & 3) == 0 : coro.await_last()
+    }
+}
+
+fn ws_consumer(ch: atomic sync.Channel[uint], acc: atomic Lock[WsAcc], count: uint) {
+    each 0 .. count as i {
+        let v = ch.recv() !!
+        lock acc as a {
+            a.total += v
+            a.count++
+        }
+        if (i & 3) == 0 : coro.await_last()
+    }
+}
+
+fn ws_lock_pin_check(acc: atomic Lock[WsAcc]) bool {
+    let stayed_pinned = true
+    lock acc as a {
+        let wid_before = coro.current_worker_id()
+        coro.await_last()
+        time.sleep_ms(1)
+        coro.await_last()
+        let wid_after = coro.current_worker_id()
+        if wid_before == 0 || wid_before != wid_after : stayed_pinned = false
+        a.count++
+    }
+    return stayed_pinned
+}
+
+fn ws_waker_waiter(w: atomic sync.Waker) bool {
+    return w.wait(2000)
+}
+
+fn ws_waker_signaler(w: atomic sync.Waker) {
+    time.sleep_ms(5)
+    w.wake()
+}
+
+synctest "Work Stealing: cross-worker Channel, Lock, Waker, sleep, and lock-pinning" {
+    let ch = sync.Channel[uint].new(8) !!
+    let acc = Lock[WsAcc].new(WsAcc {}) !!
+    let prods = Array[co]{}
+    let cons = Array[co]{}
+
+    each 0 .. 8 as p {
+        prods.append(co ws_producer(ch, p * 100 + 1, 25))
+        cons.append(co ws_consumer(ch, acc, 25))
+    }
+    each prods as t : await t
+    each cons as t : await t
+
+    let got_count: uint = 0
+    let got_total: uint = 0
+    lock acc as a {
+        got_count = a.count
+        got_total = a.total
+    }
+    assert(got_count == 8 * 25)
+    // Sum of (p*100 + 1 .. p*100 + 25) for p = 0..7
+    let expected: uint = 0
+    each 0 .. 8 as p {
+        each 0 .. 25 as i : expected += p * 100 + 1 + i
+    }
+    assert(got_total == expected)
+
+    // Verify holding a Lock across yields and sleeps pins the task to its OS worker thread
+    let pin_tasks = Array[co(bool)]{}
+    each 0 .. 8 : pin_tasks.append(co ws_lock_pin_check(acc))
+    each pin_tasks as pt : assert(await pt)
+
+    // Verify Waker wait/wake across stealable tasks
+    let w = sync.Waker.new() !!
+    let waiter = co ws_waker_waiter(w)
+    let signaler = co ws_waker_signaler(w)
+    assert(await waiter)
+    await signaler
+}
+
+// 5. Atomic union error payloads surviving mid-flight migrations
+fn ws_err_inner(id: uint) uint !WsErr {
+    assert(coro.current_worker_id() > 0)
+    let junk = Array[String]{}
+    each 0 .. 12 as k {
+        junk.append("item-" + id + "-" + k)
+        coro.await_last()
+    }
+    if (id & 1) == 0 {
+        let msg: atomic String = "err-" + id
+        throw .boom(msg, id * 7)
+    }
+    return id * 100 + junk.length
+}
+
+fn ws_err_outer(id: uint) uint !WsErr {
+    let child = co ws_err_inner(id)
+    coro.await_last()
+    let v = await child !>
+    return v + 1
+}
+
+synctest "Work Stealing: atomic union error payloads survive mid-flight migration" {
+    let tasks = Array[co(uint !WsErr)]{}
+    each 0 .. 24 as i : tasks.append(co ws_err_outer(i))
+
+    each tasks as t, i {
+        let ok = false
+        let val = await t !? <{
+            assert((i & 1) == 0)
+            assert(E.msg == "err-" + i)
+            assert(E.val == i * 7)
+            ok = true
+            return 0
+        }
+        if (i & 1) == 0 {
+            assert(ok)
+        } else {
+            assert(val == i * 100 + 13)
+        }
+    }
+}
+
+// 6. Concurrent STW gc.collect_shared during heavy mid-flight stealing
+fn ws_shared_churn_worker(id: uint, shared_in: atomic WsSharedBox) atomic WsSharedBox {
+    let local_keep = Array[WsNode]{}
+    each 0 .. 24 as r {
+        let n = WsNode { id: id * 100 + r, payload: "local-" + r }
+        atomic(ws_node_created + 1)
+        local_keep.append(n)
+        // Also allocate and publish temporary shared objects
+        let tmp: atomic WsSharedBox = WsSharedBox { id: id * 1000 + r, tag: "tmp" }
+        atomic(ws_shared_created + 1)
+        assert(tmp.id == id * 1000 + r)
+        assert(shared_in.id == id)
+        coro.await_last()
+        if (r & 7) == 7 : gc.collect()
+    }
+    assert(local_keep.length == 24)
+    let out: atomic WsSharedBox = WsSharedBox { id: shared_in.id + 5000, tag: "done-" + id }
+    atomic(ws_shared_created + 1)
+    return out
+}
+
+synctest "Work Stealing: concurrent STW gc.collect_shared during heavy stealing" {
+    atomic_store(ws_node_created, 0)
+    atomic_store(ws_node_freed, 0)
+    atomic_store(ws_shared_created, 0)
+    atomic_store(ws_shared_freed, 0)
+
+    let tasks = Array[co(atomic WsSharedBox)]{}
+    each 0 .. 16 as i {
+        let inp: atomic WsSharedBox = WsSharedBox { id: i, tag: "in-" + i }
+        atomic(ws_shared_created + 1)
+        tasks.append(co ws_shared_churn_worker(i, inp))
+    }
+
+    // Repeatedly trigger STW shared collections while tasks allocate, yield, and migrate
+    each 0 .. 15 {
+        gc.collect_shared()
+        time.sleep_ms(1)
+    }
+
+    let results = Array[atomic WsSharedBox]{}
+    each tasks as t, i {
+        let box = await t
+        assert(box.id == i + 5000)
+        assert(box.tag == "done-" + i)
+        results.append(box)
+    }
+    results.clear()
+    tasks.clear()
+
+    // All local nodes were freed deterministically when each task's island was destroyed
+    assert(atomic_load(ws_node_freed) == atomic_load(ws_node_created))
+
+    // Collect shared garbage and verify shared objects are reclaimed cleanly
+    gc.collect()
+    gc.collect_shared()
+    gc.collect()
+    gc.collect_shared()
+    assert(gc.block_registry_ok_for_test())
+}
+
+// 7. Capture-free closure literals with atomic args and atomic return values
+synctest "Work Stealing: closure literals with atomic arguments run on worker pool" {
+    let acc = Lock[WsAcc].new(WsAcc {}) !!
+    let label: atomic String = "captured"
+    let tasks = Array[co(uint, atomic WsSharedBox)]{}
+    each 0 .. 12 as i {
+        tasks.append(co fn(idx: uint, state: atomic Lock[WsAcc], tag: atomic String) (uint, atomic WsSharedBox) {
+            coro.await_last()
+            let wid = coro.current_worker_id()
+            lock state as a {
+                a.total += idx
+                a.count++
+            }
+            let out: atomic WsSharedBox = WsSharedBox { id: idx + 10, tag: tag }
+            return (wid, out)
+        }(i, acc, label))
+    }
+    each tasks as t, i {
+        let wid, box = await t
+        assert(wid > 0)
+        assert(box.id == i + 10)
+        assert(box.tag == "captured")
+    }
+    lock acc as a {
+        assert(a.count == 12)
+        assert(a.total == 66)
+    }
+}
+
+// 8. Backward compatibility: local-sharing coroutines stay pinned to caller thread
+global ws_local_global: uint (0)
+
+fn ws_touches_user_global() uint {
+    let wid = coro.current_worker_id()
+    ws_local_global += 10
+    coro.await_last()
+    ws_local_global += 1
+    return wid
+}
+
+synctest "Work Stealing: local-sharing coroutines remain pinned to caller thread" {
+    // 8a. Capturing a local non-shared mutable Array stays local
+    let local_arr = Array[uint]{}
+    let c1 = co fn() uint {
+        let wid = coro.current_worker_id()
+        local_arr.append(11)
+        coro.await_last()
+        local_arr.append(22)
+        return wid
+    }()
+    assert(await c1 == 0)
+    assert(local_arr.length == 2 && local_arr[0] == 11 && local_arr[1] == 22)
+
+    // 8b. Touching a non-shared user global stays local
+    ws_local_global = 0
+    let c2 = co ws_touches_user_global()
+    assert(await c2 == 0)
+    assert(ws_local_global == 11)
+}
+
+#end

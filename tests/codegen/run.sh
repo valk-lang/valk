@@ -1743,6 +1743,43 @@ if ! grep -q 'define internal ptr @"valk\.tls\..*__tls_counter"() nounwind noinl
     exit 1
 fi
 
+echo "> Automatically lower type-isolated coroutines to work-stealing tasks and pin global-using ones"
+steal_src="$workdir/steal-co.valk"
+steal_ir="$workdir/steal-co.ll"
+cat > "$steal_src" << 'EOF'
+global pinned_g: uint (0)
+fn pure_co(x: uint) uint {
+    if x <= 1 : return x
+    let child = co pure_co(x - 1)
+    return (await child) + 1
+}
+fn pinned_co(x: uint) uint {
+    pinned_g += x
+    return pinned_g
+}
+fn main() {
+    let a = co pure_co(4)
+    let b = co pinned_co(2)
+    let _ = (await a) + (await b)
+}
+EOF
+if ! out=$("$VALK" build "$steal_src" --release --ir --no-warn -o "$steal_ir" 2>&1); then
+    echo "# Failed to emit IR for steal-co fixture"
+    echo "$out"
+    exit 1
+fi
+pure_flag=$(sed -n '/^define .*__pure_co__/,/^}/p' "$steal_ir" | grep -oE 'valk\.co\.steal\.[^"]+' | head -n 1)
+if [ -z "$pure_flag" ] || ! grep -q "@\"$pure_flag\" = internal constant i1 1" "$steal_ir"; then
+    echo "# Recursive type-isolated pure_co was not marked stealable (expected constant i1 1)"
+    grep 'valk\.co\.steal\.' "$steal_ir" || true
+    exit 1
+fi
+if ! grep -q 'valk\.co\.steal\..* = internal constant i1 0' "$steal_ir"; then
+    echo "# User-global-using pinned_co was not pinned to local thread (expected constant i1 0)"
+    grep 'valk\.co\.steal\.' "$steal_ir" || true
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 59"
+echo "# Test count: 60"
 echo ""
