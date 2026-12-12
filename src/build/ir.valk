@@ -5,6 +5,7 @@
 fn generate_unit_modules(build: Build) !Error {
     mark_reachable(build) !>
     let non_susp_tls_funcs = compute_tls_effects(build)
+    compute_steal_effects(build)
 
     each build.lists.units as unit {
         each unit.functions as func {
@@ -138,6 +139,15 @@ fn generate_unit_module(build: Build, unit: Unit, non_susp_tls_funcs: Map[bool])
         out.append_text("\n")
     }
     out.append_text("\n")
+
+    each unit.steal_sites as site {
+        if !site.caller.info_used : continue
+        out.append_text("@\"")
+        out.append_text(site.flag_name)
+        out.append_text("\" = internal constant i1 ")
+        out.append_text((site.callee.pins_to_thread || site.caller.in_global_init) ? "0\n" : "1\n")
+    }
+    if unit.steal_sites.length > 0 : out.append_text("\n")
 
     ir_write_allocator_helpers(out, build, unit) !>
 
@@ -1353,6 +1363,205 @@ fn compute_tls_effects(build: Build) Map[bool] {
         }
     }
     return result
+}
+
+fn is_steal_barrier_func(func: Func) bool {
+    if func.ns.pkg.name != "valk" : return false
+    let ns = func.ns.name
+    if ns == "gc" : return true
+    if ns == "coro" {
+        let cls = func.class
+        if isset(cls) {
+            if cls.name == "Coro" {
+                let n = func.name
+                return n == "new" || n == "after_launch" || n == "new_stealable"
+                    || n == "push_steal_shared" || n == "launch_stealable"
+                    || n == "get_gc_result" || n == "await_from" || n == "gc_free"
+            }
+            return cls.name == "Task" || cls.name == "WorkDeque" || cls.name == "GlobalTaskQueue"
+                || cls.name == "SchedWorker" || cls.name == "SchedPool"
+        }
+        let n = func.name
+        return n == "await_last" || n == "await_coro" || n == "throw" || n == "temp_buffer"
+            || n == "park_new" || n == "park_wait" || n == "wake_park" || n == "park_release" || n == "park_discard"
+            || n == "spin_acquire" || n == "spin_release" || n == "cpu_yield"
+            || n == "sleep_current_task_ns" || n == "is_in_steal_task"
+            || n == "set_workers" || n == "worker_count" || n == "current_worker_id"
+            || n == "total_steals" || n == "current_task_migrations"
+            || n.starts_with("task_") || n.starts_with("sched_")
+    }
+    if ns == "time" : return func.name == "sleep_ns" || func.name == "sleep_ms"
+    if ns == "sync" : return func.name == "take_waker" || func.name == "release_waker"
+    if ns == "core" : return func.name == "scratch_buf"
+    if ns == "io" {
+        let n = func.name
+        return n == "print" || n == "println" || n == "write_all_sync" || n == "write_bytes_sync"
+    }
+    return false
+}
+
+fn is_steal_safe_global(g: Global) bool {
+    if g.shared || g.is_error_slot || g.name.starts_with("__ALC_") : return true
+    if g.ns.pkg.name != "valk" : return false
+    let ns = g.ns.name
+    if ns == "gc" : return true
+    if ns == "coro" {
+        let n = g.name
+        return n == "current_task" || n == "current_worker" || n == "current_coro"
+            || n == "next_stack_size" || n == "main_state"
+            || n == "stack_cache" || n == "stack_cache_count"
+            || n == "free_park" || n == "thread_temp_buffer"
+    }
+    if ns == "core" {
+        let n = g.name
+        return n == "held_locks" || n == "debug_frames"
+            || n == "cpu_features_known" || n == "cpu_features"
+            || n == "reuse_buf" || n == "buffer" || n == "bench_sink_word"
+            || n == "cstring_buffers" || n == "cstring_sizes" || n == "cstring_next"
+            || n.starts_with("float_") || n.starts_with("unicode_")
+    }
+    if ns == "sync" : return g.name == "waker_cache"
+    if ns == "io" || ns == "net" || ns == "http" || ns == "thread" : return false
+    let gt = g.get_type() !? null
+    return isset(gt) && !gt.has_gc_refs()
+}
+
+// Whole-program pinning analysis: marks functions that touch user thread-local globals,
+// thread-bound I/O / event-loop state, non-isolated stdlib GC caches, or non-stealable `co`
+// launches so only provably isolated coroutines lower to work-stealing Tasks.
+fn compute_steal_effects(build: Build) {
+    if build.options.target.os == "win" || build.options.target.os == "wasm" : return
+
+    let queue = Array[Func]{}
+    let init_queue = Array[Func]{}
+    let watched_ifaces = Array[Func]{}
+    let watched_seen = Map[bool]{}
+    each build.lists.units as unit {
+        each unit.functions as func {
+            func.pins_to_thread = false
+            func.in_global_init = false
+            func.called_by.clear()
+        }
+    }
+
+    each build.lists.units as unit {
+        each unit.functions as func {
+            if func.is_extern || func.is_generic_base || !func.info_used : continue
+            if isset(func.global_init) {
+                func.in_global_init = true
+                init_queue.append(func)
+            }
+            each func.functions_used as callee {
+                callee.called_by.append(func)
+            }
+            let ifaces = func.indirect_iface_calls
+            if isset(ifaces) {
+                each ifaces as ifunc {
+                    let key = region_iface_key(ifunc)
+                    if !watched_seen.has(key) {
+                        watched_seen.set(key, true)
+                        watched_ifaces.append(ifunc)
+                    }
+                }
+            }
+            if is_steal_barrier_func(func) : continue
+
+            let pinned = func.is_entrance || func.has_pinned_co
+            if !pinned && func.ns.pkg.name == "valk" {
+                let ns = func.ns.name
+                if ns == "io" || ns == "net" || ns == "http" || ns == "coro" : pinned = true
+            }
+            if !pinned {
+                each func.globals_used as g {
+                    if !is_steal_safe_global(g) {
+                        pinned = true
+                        break
+                    }
+                }
+            }
+            if pinned {
+                func.pins_to_thread = true
+                queue.append(func)
+            }
+        }
+    }
+
+    // Propagate `in_global_init` downward from global default initializers so a `co`
+    // launched during `#loop globals` stays local and never deadlocks worker startup.
+    while true {
+        let func = init_queue.pop_last() ! break
+        each func.functions_used as callee {
+            if !callee.in_global_init && !callee.is_extern && !callee.is_generic_base {
+                callee.in_global_init = true
+                init_queue.append(callee)
+            }
+        }
+    }
+
+    let pinned_ifaces = Map[bool]{}
+    let changed = true
+    while changed {
+        changed = false
+        while true {
+            let func = queue.pop_last() ! break
+            each func.called_by as caller {
+                if !caller.pins_to_thread && !is_steal_barrier_func(caller) {
+                    caller.pins_to_thread = true
+                    queue.append(caller)
+                }
+            }
+        }
+        // Interface dispatch: if any concrete implementation pins, callers of the interface pin
+        each watched_ifaces as ifunc {
+            let key = region_iface_key(ifunc)
+            if pinned_ifaces.has(key) : continue
+            let iface = ifunc.class ?! continue
+            each iface.interface_adapters as adapter {
+                let concrete = adapter.interface_concrete ?! continue
+                let impl = concrete.get_func(ifunc.name) ?? ifunc
+                if impl.pins_to_thread {
+                    pinned_ifaces.set(key, true)
+                    changed = true
+                    break
+                }
+            }
+        }
+        if changed {
+            each build.lists.units as unit {
+                each unit.functions as func {
+                    if func.pins_to_thread || func.is_extern || func.is_generic_base || !func.info_used : continue
+                    if is_steal_barrier_func(func) : continue
+                    let ifaces = func.indirect_iface_calls
+                    if !isset(ifaces) : continue
+                    each ifaces as ifunc {
+                        if pinned_ifaces.has(region_iface_key(ifunc)) {
+                            func.pins_to_thread = true
+                            queue.append(func)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        // A steal site whose callee turns out pinned falls back to local `Coro.new`,
+        // which pins its caller so a detached Task never launches a local thread-bound Coro.
+        each build.lists.units as unit {
+            each unit.steal_sites as site {
+                if !site.caller.info_used : continue
+                if site.callee.pins_to_thread && !site.caller.pins_to_thread && !is_steal_barrier_func(site.caller) {
+                    site.caller.pins_to_thread = true
+                    queue.append(site.caller)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    each build.lists.units as unit {
+        each unit.functions as func {
+            func.called_by.clear()
+        }
+    }
 }
 
 fn ir_write_tls_wrappers(out: ByteBuffer, wrappers: Array[String]) {

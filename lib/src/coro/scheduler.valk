@@ -1,0 +1,895 @@
+@unsafe
+@ignore_access
+
+use ext
+use core
+use mem
+use gc
+use time
+
+#if OS != "win" && OS != "wasm"
+
+// Task.park_state values for the 3-state park/wake handshake
+value TASK_RUNNING     (0)
+value TASK_PARKING     (1)
+value TASK_PARKED      (2)
+value TASK_WOKEN_EARLY (3)
+
+// Task.post_yield actions executed on the worker's scheduler stack AFTER Coro.swap returns
+value YIELD_NONE       (0)
+value YIELD_REQUEUE    (1)
+value YIELD_PARK       (2)
+
+// Unmanaged, atomic-refcounted execution unit for a stealable coroutine.
+// Owns its own stack and detached IslandGc; migrates across OS worker threads
+// in O(1) by moving a single pointer through Chase-Lev work-stealing deques.
+struct Task {
+    refs: uint (2)
+    park_state: uint (0)
+    post_yield: u8 (0)
+    started: bool (false)
+    stack_freed: bool (false)
+    in_sleep_list: u8 (0)
+    // Error code written by the task helper before completion
+    error_code: u32 (0)
+    // Execution state & stack (allocated lazily on first run on a worker thread)
+    coro_state: CoroState (@undefined)
+    stack_allocation: ?ptr (null)
+    stack_alloc_size: uint (0)
+    stack_top: ptr (@undefined)
+    // Detached per-island GC state (created lazily on first run, destroyed on completion)
+    island: ?*gc.IslandGc (null)
+    // Callable & raw args/results buffer (shared with the caller's Coro handle)
+    start_func: fnptr()()
+    handler_fn: ptr
+    handler_env: ?ptr (null)
+    args: ptr
+    // Retained atomic/shared GC arguments, results, or error payload roots
+    shared_slots: ?ptr (null)
+    shared_count: uint (0)
+    shared_cap: uint (0)
+    // Completion & waiter notification
+    done_flag: uint (0)
+    wait_guard: uint (0)
+    waiters: ?ptr (null)
+    // Thread pinning while holding OS locks (`core.held_locks > 0`): 0 = stealable, 1..P = worker id
+    pinned_worker_id: uint (0)
+    // Migration diagnostics
+    last_worker_id: uint (0)
+    migrations: uint (0)
+    // Timed sleep / timed park tracking
+    sleep_deadline_ns: uint (0)
+    sleep_gen: uint (0)
+    sleep_prev: ?*Task (null)
+    sleep_next: ?*Task (null)
+    // Intrusive link for GlobalTaskQueue and worker pinned_inbox
+    queue_next: ?*Task (null)
+
+    fn init_stack(base: ptr) {
+        #if ARCH == "x64"
+        let return_addr_space = 2 * size_of(ptr)
+        let regs = 6
+        #elif ARCH == "arm64"
+        let return_addr_space = size_of(ptr)
+        let regs = 19
+        #else
+        #error "Unsupported architecture for work-stealing coroutines"
+        #end
+
+        let stack_start = base - (regs * size_of(ptr)) - return_addr_space
+        let misalignment: uint = stack_start & 0xF
+        stack_start -= misalignment
+
+        mem.clear_bytes(stack_start, this.stack_top - stack_start)
+        @ptrv(stack_start, ptr, regs) = this.start_func.@cast(ptr)
+        this.coro_state.rsp = stack_start
+    }
+
+    fn free_stack() {
+        if this.stack_freed : return
+        this.stack_freed = true
+        let alloc = this.stack_allocation
+        if isset(alloc) {
+            this.stack_allocation = null
+            stack_free(alloc, this.stack_alloc_size)
+        }
+    }
+}
+
+struct SchedWorker {
+    id: uint (0)
+    pool: ?*SchedPool (null)
+    deque: WorkDeque (.{})
+    // Non-stealable inbox for tasks temporarily pinned to this OS thread (`core.held_locks > 0`)
+    pinned_guard: uint (0)
+    pinned_head: ?*Task (null)
+    pinned_tail: ?*Task (null)
+    pinned_count: uint (0)
+    // Per-worker PRNG and diagnostics
+    rng: uint (1)
+    tick: uint (0)
+    tasks_run: uint (0)
+    steals: uint (0)
+
+    fn push_pinned(task: *Task) {
+        spin_acquire(@ref(this.pinned_guard))
+        task.queue_next = null
+        let t = this.pinned_tail
+        if isset(t) {
+            t.queue_next = task
+        } else {
+            this.pinned_head = task
+        }
+        this.pinned_tail = task
+        atomic(this.pinned_count + 1)
+        spin_release(@ref(this.pinned_guard))
+    }
+
+    fn pop_pinned() ?*Task {
+        if atomic_load(this.pinned_count) == 0 : return null
+        spin_acquire(@ref(this.pinned_guard))
+        let h = this.pinned_head
+        if !isset(h) {
+            spin_release(@ref(this.pinned_guard))
+            return null
+        }
+        let next = h.queue_next
+        h.queue_next = null
+        this.pinned_head = next
+        if !isset(next) : this.pinned_tail = null
+        atomic(this.pinned_count - 1)
+        spin_release(@ref(this.pinned_guard))
+        return h
+    }
+
+    fn next_rand() uint $inline {
+        let x = this.rng
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        this.rng = x
+        return x
+    }
+}
+
+struct SchedPool {
+    worker_count: uint (0)
+    workers: ptr (@undefined)
+    global_q: GlobalTaskQueue (.{})
+    // Sleeping / timed-parked tasks (doubly-linked list guarded by sleep_guard)
+    sleep_guard: uint (0)
+    sleep_head: ?*Task (null)
+    sleep_tail: ?*Task (null)
+    sleep_count: uint (0)
+    // Idle worker parking
+    wake_mutex: ext.pthread_mutex_t ({})
+    wake_cond: ext.pthread_cond_t ({})
+    idle_workers: uint (0)
+    wake_seq: uint (0)
+
+    fn worker_at(index: uint) *SchedWorker $inline {
+        return (this.workers + index * size_of(SchedWorker)).@cast(*SchedWorker)
+    }
+}
+
+global current_task: ?*Task (null)
+global current_worker: ?*SchedWorker (null)
+
+@shared sched_init_lock: uint (0)
+@shared sched_started: uint (0)
+@shared sched_configured_workers: uint (0)
+@shared sched_pool: ?*SchedPool (null)
+@shared sched_total_steals: uint (0)
+
+//////////////////////////
+// Task Lifecycle & Shared Slots
+//////////////////////////
+
+fn task_retain(task: *Task) $inline {
+    atomic(task.refs + 1)
+}
+
+fn task_release(task: *Task) {
+    if atomic(task.refs - 1) != 1 : return
+    task_clear_shared(task)
+    let env = task.handler_env
+    if isset(env) {
+        task.handler_env = null
+        gc.shared_root_release(env)
+    }
+    let slots = task.shared_slots
+    if isset(slots) {
+        task.shared_slots = null
+        mem.free(slots)
+    }
+    task.free_stack()
+    mem.free(task.args)
+    mem.free(task)
+}
+
+fn task_new(handler: fn()(), start_func: ptr, args_size: uint) *Task {
+    let stack_size = next_stack_size > 0 ? next_stack_size : STACK_SIZE
+    next_stack_size = 0
+    if stack_size < 64 * 1024 : stack_size = 64 * 1024
+    if stack_size > 64 * 1024 * 1024 : stack_size = 64 * 1024 * 1024
+    let page: uint = 16384
+    stack_size = ((stack_size + page - 1) / page) * page
+    let alloc_size = stack_size + STACK_GUARD_SIZE
+
+    let h_fn = @ptrv(&handler, ptr, 0)
+    let h_env = @ptrv(&handler, ?ptr, 1)
+    if isset(h_env) : gc.shared_root_retain(h_env)
+
+    let task = mem.new[Task](.{
+        refs: 2
+        stack_alloc_size: alloc_size
+        stack_top: null.@cast(ptr)
+        start_func: start_func.@cast(fnptr()())
+        handler_fn: h_fn
+        handler_env: h_env
+        args: mem.alloc(args_size)
+    })
+    return task
+}
+
+fn task_push_shared(task: *Task, item: ?ptr) {
+    if isset(item) : gc.shared_root_retain(item)
+    if task.shared_count >= task.shared_cap {
+        let new_cap = task.shared_cap == 0 ? 4 : task.shared_cap * 2
+        let new_buf = mem.alloc(new_cap * size_of(ptr))
+        let old = task.shared_slots
+        if isset(old) {
+            if task.shared_count > 0 : mem.copy_bytes(old, new_buf, task.shared_count * size_of(ptr))
+            mem.free(old)
+        }
+        task.shared_slots = new_buf
+        task.shared_cap = new_cap
+    }
+    let slots = task.shared_slots.@cast(ptr)
+    @ptrv(slots, ?ptr, task.shared_count) = item
+    task.shared_count++
+}
+
+fn task_get_shared(task: *Task, index: uint) ?ptr {
+    if index >= task.shared_count : return null
+    let slots = task.shared_slots ?! return null
+    return @ptrv(slots, ?ptr, index)
+}
+
+fn task_clear_shared(task: *Task) {
+    let count = task.shared_count
+    if count == 0 : return
+    task.shared_count = 0
+    let slots = task.shared_slots ?! return
+    let i: uint = 0
+    while i < count {
+        let item = @ptrv(slots, ?ptr, i)
+        if isset(item) : gc.shared_root_release(item)
+        @ptrv(slots, ?ptr, i) = null
+        i++
+    }
+}
+
+//////////////////////////
+// Pool Initialization & Wakeup
+//////////////////////////
+
+fn sched_ensure_started() *SchedPool {
+    if atomic_load(sched_started) != 0 {
+        return sched_pool.@cast(*SchedPool)
+    }
+    // Resolve worker count BEFORE taking the spinlock: `cpu_core_count()` reads sysfs
+    // which may yield the calling coroutine on the local event loop.
+    let n = atomic_load(sched_configured_workers)
+    if n == 0 {
+        n = core.cpu_core_count()
+        if n < 2 : n = 2
+        if n > 16 : n = 16
+    }
+
+    spin_acquire(@ref(sched_init_lock))
+    if atomic_load(sched_started) != 0 {
+        let existing = sched_pool.@cast(*SchedPool)
+        spin_release(@ref(sched_init_lock))
+        return existing
+    }
+
+    let pool = mem.new[SchedPool](.{
+        worker_count: n
+    })
+
+    if ext.pthread_mutex_init(@ref(pool.wake_mutex), null) != 0 : panic("Failed to initialize scheduler mutex")
+    #if OS == "linux"
+    let attr: ext.pthread_condattr_t = {}
+    if ext.pthread_condattr_init(@ref(attr)) != 0 : panic("Failed to initialize scheduler condattr")
+    if ext.pthread_condattr_setclock(@ref(attr), ext.CLOCK_MONOTONIC) != 0 : panic("Failed to set monotonic scheduler clock")
+    let cerr = ext.pthread_cond_init(@ref(pool.wake_cond), @ref(attr).@cast(ptr))
+    ext.pthread_condattr_destroy(@ref(attr))
+    if cerr != 0 : panic("Failed to initialize scheduler condvar")
+    #else
+    if ext.pthread_cond_init(@ref(pool.wake_cond), null) != 0 : panic("Failed to initialize scheduler condvar")
+    #end
+
+    let workers_bytes = n * size_of(SchedWorker)
+    let workers_mem = mem.alloc(workers_bytes)
+    mem.clear_bytes(workers_mem, workers_bytes)
+    pool.workers = workers_mem
+
+    let i: uint = 0
+    while i < n {
+        let w = pool.worker_at(i)
+        w.id = i + 1
+        w.pool = pool
+        w.rng = (i + 1) * 0x9E3779B97F4A7C15 + 1
+        i++
+    }
+
+    sched_pool = pool
+    atomic_store(sched_started, 1)
+
+    let entry = sched_worker_entry.@cast(ptr)
+    i = 0
+    while i < n {
+        let w = pool.worker_at(i)
+        let thr: ext.pthread_t = .{}
+        if ext.pthread_create(@ref(thr), null, entry, w.@cast(ptr)) != 0 {
+            panic("Failed to spawn work-stealing scheduler worker thread")
+        }
+        ext.pthread_detach(thr.data)
+        i++
+    }
+
+    spin_release(@ref(sched_init_lock))
+    return pool
+}
+
+fn sched_wake_one(pool: *SchedPool) $inline {
+    atomic(pool.wake_seq + 1)
+    if atomic_load(pool.idle_workers) == 0 : return
+    ext.pthread_mutex_lock(@ref(pool.wake_mutex))
+    ext.pthread_cond_signal(@ref(pool.wake_cond))
+    ext.pthread_mutex_unlock(@ref(pool.wake_mutex))
+}
+
+fn sched_wake_all(pool: *SchedPool) {
+    atomic(pool.wake_seq + 1)
+    if atomic_load(pool.idle_workers) == 0 : return
+    ext.pthread_mutex_lock(@ref(pool.wake_mutex))
+    ext.pthread_cond_broadcast(@ref(pool.wake_cond))
+    ext.pthread_mutex_unlock(@ref(pool.wake_mutex))
+}
+
+//////////////////////////
+// Task Enqueue, Launch, Yield, Park, Sleep, Await
+//////////////////////////
+
+fn task_enqueue(task: *Task) {
+    let pool = sched_ensure_started()
+    let pin = task.pinned_worker_id
+    if pin != 0 {
+        let target = pool.worker_at(pin - 1)
+        target.push_pinned(task)
+        sched_wake_all(pool)
+        return
+    }
+    let w = current_worker
+    if isset(w) {
+        if w.deque.push_bottom(task) {
+            sched_wake_one(pool)
+            return
+        }
+    }
+    pool.global_q.push(task)
+    sched_wake_one(pool)
+}
+
+fn task_launch(task: *Task) {
+    task_enqueue(task)
+}
+
+fn task_yield_requeue(task: *Task) {
+    let w = current_worker
+    task.pinned_worker_id = core.held_locks > 0 && isset(w) ? w.id : 0
+    task.post_yield = YIELD_REQUEUE
+    Coro.swap(&task.coro_state, &main_state)
+}
+
+fn task_complete(task: *Task) {
+    task.post_yield = YIELD_NONE
+    Coro.swap(&task.coro_state, &main_state)
+}
+
+fn task_sleep_insert(pool: *SchedPool, task: *Task) {
+    spin_acquire(@ref(pool.sleep_guard))
+    if task.in_sleep_list == 0 {
+        atomic_store(task.in_sleep_list, 1)
+        task_retain(task)
+        task.sleep_next = null
+        let tail = pool.sleep_tail
+        task.sleep_prev = tail
+        if isset(tail) {
+            tail.sleep_next = task
+        } else {
+            pool.sleep_head = task
+        }
+        pool.sleep_tail = task
+        atomic(pool.sleep_count + 1)
+    }
+    spin_release(@ref(pool.sleep_guard))
+    // Wake an idle worker so it re-evaluates its timedwait deadline
+    sched_wake_one(pool)
+}
+
+fn task_sleep_cancel(task: *Task) {
+    if atomic_load(task.in_sleep_list) == 0 : return
+    let pool = sched_pool ?! return
+    let removed = false
+    spin_acquire(@ref(pool.sleep_guard))
+    if task.in_sleep_list != 0 {
+        atomic_store(task.in_sleep_list, 0)
+        let prev = task.sleep_prev
+        let next = task.sleep_next
+        if isset(prev) : prev.sleep_next = next
+        else : pool.sleep_head = next
+        if isset(next) : next.sleep_prev = prev
+        else : pool.sleep_tail = prev
+        task.sleep_prev = null
+        task.sleep_next = null
+        atomic(pool.sleep_count - 1)
+        removed = true
+    }
+    spin_release(@ref(pool.sleep_guard))
+    if removed : task_release(task)
+}
+
+fn sched_nearest_sleep_ns(pool: *SchedPool) uint {
+    if atomic_load(pool.sleep_count) == 0 : return 0
+    let nearest: uint = 0
+    spin_acquire(@ref(pool.sleep_guard))
+    let cur = pool.sleep_head
+    while isset(cur) {
+        let d = cur.sleep_deadline_ns
+        if d > 0 && (nearest == 0 || d < nearest) : nearest = d
+        cur = cur.sleep_next
+    }
+    spin_release(@ref(pool.sleep_guard))
+    return nearest
+}
+
+fn sched_expire_sleepers(pool: *SchedPool) uint {
+    if atomic_load(pool.sleep_count) == 0 : return 0
+    let now = time.mono_ns()
+    let expired: [?ptr x 64] = { null... }
+    let count: uint = 0
+
+    spin_acquire(@ref(pool.sleep_guard))
+    let cur = pool.sleep_head
+    while isset(cur) && count < 64 {
+        let next = cur.sleep_next
+        if cur.sleep_deadline_ns <= now {
+            atomic_store(cur.in_sleep_list, 0)
+            let prev = cur.sleep_prev
+            if isset(prev) : prev.sleep_next = next
+            else : pool.sleep_head = next
+            if isset(next) : next.sleep_prev = prev
+            else : pool.sleep_tail = prev
+            cur.sleep_prev = null
+            cur.sleep_next = null
+            atomic(pool.sleep_count - 1)
+            expired[count] = cur.@cast(ptr)
+            count++
+        }
+        cur = next
+    }
+    spin_release(@ref(pool.sleep_guard))
+
+    let i: uint = 0
+    while i < count {
+        let t = expired[i].@cast(*Task)
+        task_wake_from_park(t)
+        task_release(t)
+        i++
+    }
+    return count
+}
+
+// 3-state park/wake handshake: safe from any OS thread.
+fn task_wake_from_park(task: *Task) {
+    while true {
+        let st = atomic_load(task.park_state)
+        if st == TASK_RUNNING || st == TASK_WOKEN_EARLY : return
+        if st == TASK_PARKING {
+            if atomic_cas(task.park_state, TASK_PARKING, TASK_WOKEN_EARLY) : return
+            continue
+        }
+        if st == TASK_PARKED {
+            if atomic_cas(task.park_state, TASK_PARKED, TASK_RUNNING) {
+                task_enqueue(task)
+                return
+            }
+            continue
+        }
+        return
+    }
+}
+
+fn task_park_yield(task: *Task, p: *Park, timeout_ms: uint) bool {
+    let deadline_ns: uint = 0
+    if timeout_ms > 0 {
+        let now = time.mono_ns()
+        deadline_ns = timeout_ms > (uint.$max - now) / 1_000_000 ? uint.$max : now + timeout_ms * 1_000_000
+    }
+    while (atomic_load(p.state) & PARK_WOKEN) == 0 {
+        if deadline_ns > 0 && time.mono_ns() >= deadline_ns : break
+        task.sleep_deadline_ns = deadline_ns
+        // Announce parking with seq_cst BEFORE re-checking `p.state` (Dekker ordering)
+        atomic(task.park_state & 0)
+        atomic_cas(task.park_state, TASK_RUNNING, TASK_PARKING)
+        if (atomic_load(p.state) & PARK_WOKEN) != 0 || (deadline_ns > 0 && time.mono_ns() >= deadline_ns) {
+            atomic(task.park_state & 0)
+            task.sleep_deadline_ns = 0
+            break
+        }
+        let w = current_worker
+        task.pinned_worker_id = core.held_locks > 0 && isset(w) ? w.id : 0
+        task.post_yield = YIELD_PARK
+        Coro.swap(&task.coro_state, &main_state)
+        if deadline_ns > 0 : task_sleep_cancel(task)
+    }
+    task.sleep_deadline_ns = 0
+    return (atomic(p.state | PARK_LEFT) & PARK_WOKEN) != 0
+}
+
+fn task_sleep_ns(task: *Task, ns: uint) {
+    if ns == 0 {
+        task_yield_requeue(task)
+        return
+    }
+    let now = time.mono_ns()
+    let deadline_ns = ns > uint.$max - now ? uint.$max : now + ns
+    while time.mono_ns() < deadline_ns {
+        task.sleep_deadline_ns = deadline_ns
+        atomic(task.park_state & 0)
+        atomic_cas(task.park_state, TASK_RUNNING, TASK_PARKING)
+        let w = current_worker
+        task.pinned_worker_id = core.held_locks > 0 && isset(w) ? w.id : 0
+        task.post_yield = YIELD_PARK
+        Coro.swap(&task.coro_state, &main_state)
+        task_sleep_cancel(task)
+    }
+    task.sleep_deadline_ns = 0
+}
+
+fn task_await(task: *Task) {
+    if atomic_load(task.done_flag) != 0 : return
+    if current_task == task : panic("A coroutine cannot await itself")
+
+    let p = park_new()
+    spin_acquire(@ref(task.wait_guard))
+    if atomic_load(task.done_flag) != 0 {
+        spin_release(@ref(task.wait_guard))
+        park_discard(p)
+        return
+    }
+    p.next = task.waiters
+    task.waiters = p.@cast(ptr)
+    spin_release(@ref(task.wait_guard))
+
+    park_wait(p, 0)
+    park_release(p)
+}
+
+//////////////////////////
+// Worker Execution Loop
+//////////////////////////
+
+fn sched_run_task(worker: *SchedWorker, task: *Task) {
+    let pool = worker.pool.@cast(*SchedPool)
+    worker.tasks_run++
+
+    let isl: *gc.IslandGc = @undefined
+    if !task.started {
+        let alloc = stack_alloc(task.stack_alloc_size)
+        task.stack_allocation = alloc
+        task.stack_top = alloc + task.stack_alloc_size
+        let sp = task.stack_top - size_of(ptr)
+        task.init_stack(sp)
+        isl = gc.island_new()
+        task.island = isl
+        task.started = true
+        task.last_worker_id = worker.id
+    } else {
+        isl = task.island.@cast(*gc.IslandGc)
+        if task.last_worker_id != 0 && task.last_worker_id != worker.id {
+            task.migrations++
+            task.last_worker_id = worker.id
+        }
+        // Promote any uncollected `is_new()` slots from the previous worker's epoch before resuming
+        gc.island_promote_on_steal(isl, task.coro_state.rsp, task.stack_top)
+    }
+
+    // While running, `isl.stack_sp` is null (so STW collect_shared does not double-scan it)
+    // and `isl.stack_top` is `task.stack_top` (so `release_lock` and `collect_stack_items`
+    // scan the running task's stack).
+    gc.island_set_stack(isl, null, task.stack_top)
+    let prev_isl = gc.island_enter(isl)
+    current_task = task
+
+    Coro.swap(&main_state, &task.coro_state)
+
+    main_state.rsp = null.@cast(ptr)
+    current_task = null
+    gc.island_leave(prev_isl)
+
+    let action = task.post_yield
+    if action == YIELD_NONE {
+        // Task completed: destroy its island and free its stack BEFORE waking waiters
+        gc.island_set_stack(isl, null, null)
+        task.island = null
+        gc.island_destroy(isl)
+        task.free_stack()
+        let env = task.handler_env
+        if isset(env) {
+            task.handler_env = null
+            gc.shared_root_release(env)
+        }
+
+        spin_acquire(@ref(task.wait_guard))
+        atomic_store(task.done_flag, 1)
+        let waiters = task.waiters
+        task.waiters = null
+        spin_release(@ref(task.wait_guard))
+
+        while isset(waiters) {
+            let p = waiters.@cast(*Park)
+            waiters = p.next
+            p.next = null
+            wake_park(p)
+        }
+        task_release(task)
+        return
+    }
+
+    // Suspended: record saved stack range for STW collect_shared BEFORE exposing the task to thieves/wakers
+    gc.island_set_stack(isl, task.coro_state.rsp, task.stack_top)
+
+    if action == YIELD_REQUEUE {
+        task_enqueue(task)
+        return
+    }
+
+    if action == YIELD_PARK {
+        let deadline_ns = task.sleep_deadline_ns
+        if deadline_ns > 0 {
+            if time.mono_ns() >= deadline_ns {
+                atomic(task.park_state & 0)
+                task_enqueue(task)
+                return
+            }
+            task_sleep_insert(pool, task)
+        }
+        // Finalize parking: if a waker already fired (TASK_WOKEN_EARLY), immediately requeue
+        if !atomic_cas(task.park_state, TASK_PARKING, TASK_PARKED) {
+            atomic(task.park_state & 0)
+            if deadline_ns > 0 : task_sleep_cancel(task)
+            task_enqueue(task)
+        }
+        return
+    }
+}
+
+fn sched_find_task(worker: *SchedWorker, pool: *SchedPool) ?*Task {
+    // 1. Thread-pinned tasks (holding an OS lock on this worker)
+    let pinned = worker.pop_pinned()
+    if isset(pinned) : return pinned
+
+    // 2. Fairness: periodically check global queue and expired timers
+    worker.tick++
+    if worker.tick % 61 == 0 {
+        sched_expire_sleepers(pool)
+        let g = pool.global_q.pop()
+        if isset(g) : return g
+    }
+
+    // 3. Local Chase-Lev deque (LIFO for cache locality)
+    let local = worker.deque.pop_bottom()
+    if isset(local) : return local
+
+    // 4. Global queue batch pop
+    let batch = pool.global_q.pop_batch(&worker.deque, 16)
+    if isset(batch) : return batch
+
+    // 5. Expire any ready sleeping tasks
+    if sched_expire_sleepers(pool) > 0 {
+        let p2 = worker.pop_pinned()
+        if isset(p2) : return p2
+        let l2 = worker.deque.pop_bottom()
+        if isset(l2) : return l2
+        let g2 = pool.global_q.pop()
+        if isset(g2) : return g2
+    }
+
+    // 6. Randomized work stealing from peer workers (FIFO from top of victim deque)
+    let n = pool.worker_count
+    if n > 1 {
+        let start = worker.next_rand() % n
+        let i: uint = 0
+        while i < n {
+            let idx = (start + i) % n
+            let victim = pool.worker_at(idx)
+            if victim != worker {
+                let stolen = victim.deque.steal_top()
+                if isset(stolen) {
+                    worker.steals++
+                    atomic(sched_total_steals + 1)
+                    return stolen
+                }
+            }
+            i++
+        }
+    }
+    return null
+}
+
+fn sched_worker_idle_wait(worker: *SchedWorker, pool: *SchedPool) {
+    gc.collect_if_threshold_almost_reached()
+
+    let seq = atomic_load(pool.wake_seq)
+    if atomic_load(pool.global_q.count) > 0 || atomic_load(worker.pinned_count) > 0 : return
+    let nearest_ns = sched_nearest_sleep_ns(pool)
+    if nearest_ns > 0 && time.mono_ns() >= nearest_ns : return
+
+    gc.clear_stack()
+    gc.unlock()
+
+    ext.pthread_mutex_lock(@ref(pool.wake_mutex))
+    atomic(pool.idle_workers + 1)
+    if atomic_load(pool.wake_seq) == seq && atomic_load(pool.global_q.count) == 0 && atomic_load(worker.pinned_count) == 0 {
+        if nearest_ns == 0 {
+            ext.pthread_cond_wait(@ref(pool.wake_cond), @ref(pool.wake_mutex))
+        } else {
+            #if OS == "linux"
+            let until = ext.libc_timespec {
+                tv_sec: (nearest_ns / 1_000_000_000).to(int)
+                tv_nsec: (nearest_ns % 1_000_000_000).to(int)
+            }
+            ext.pthread_cond_timedwait(@ref(pool.wake_cond), @ref(pool.wake_mutex), @ref(until))
+            #else
+            let now = time.mono_ns()
+            if nearest_ns > now {
+                let rem = nearest_ns - now
+                let interval = ext.libc_timespec {
+                    tv_sec: (rem / 1_000_000_000).to(int)
+                    tv_nsec: (rem % 1_000_000_000).to(int)
+                }
+                ext.pthread_cond_timedwait_relative_np(@ref(pool.wake_cond), @ref(pool.wake_mutex), @ref(interval))
+            }
+            #end
+        }
+    }
+    atomic(pool.idle_workers - 1)
+    ext.pthread_mutex_unlock(@ref(pool.wake_mutex))
+
+    gc.lock()
+}
+
+fn sched_worker_loop(worker: *SchedWorker) {
+    let pool = worker.pool.@cast(*SchedPool)
+    let idle_spins: uint = 0
+    while true {
+        // Fast safepoint check between tasks so non-allocating yield loops never stall STW shared GC
+        if atomic_load(gc.shared_stop_line.stop) != 0 : gc.shared_safepoint()
+        let task = sched_find_task(worker, pool)
+        if isset(task) {
+            idle_spins = 0
+            sched_run_task(worker, task)
+            if (worker.tasks_run & 15) == 0 : gc.collect_if_threshold_almost_reached()
+            continue
+        }
+        // Short spin before OS sleep so burst fork-join work avoids futex wake latency
+        if idle_spins < 32 {
+            idle_spins++
+            let p: uint = 0
+            while p < 16 {
+                $pause()
+                p++
+            }
+            if idle_spins == 16 : cpu_yield()
+            continue
+        }
+        idle_spins = 0
+        sched_worker_idle_wait(worker, pool)
+    }
+}
+
+fn sched_worker_entry(arg: ptr) ?ptr $entrance {
+    gc.thread_init()
+
+    @allocas
+
+    ir_comment("INIT GLOBALS")
+    #loop globals G T
+    #if !G.$is_shared_global
+    #if G.$has_explicit_default_value
+    G = G.$default_value
+    #end
+    #loop gc_roots G ROOT_OFFSET
+    gc.gc.globals.add_ptr(@ref(G).$offset(ROOT_OFFSET))
+    #end
+    #loop gc_conditional_roots G ROOT_OFFSET TAG_OFFSET TAG
+    gc.gc.add_conditional_global(@ref(G).$offset(ROOT_OFFSET), @ref(G).$offset(TAG_OFFSET), TAG)
+    #end
+    #loop gc_root_ranges G ROOT_OFFSET ROOT_COUNT ROOT_STRIDE
+    gc.gc.add_global_range(@ref(G).$offset(ROOT_OFFSET), ROOT_COUNT, ROOT_STRIDE)
+    #end
+    #loop gc_conditional_root_ranges G ROOT_OFFSET TAG_OFFSET TAG ROOT_COUNT ROOT_STRIDE
+    gc.gc.add_conditional_global_range(@ref(G).$offset(ROOT_OFFSET), @ref(G).$offset(TAG_OFFSET), TAG, ROOT_COUNT, ROOT_STRIDE)
+    #end
+    #end
+    #end
+    ir_comment("END GLOBALS")
+
+    gc.gc.state = gc.GcState.idle
+    let worker = arg.@cast(*SchedWorker)
+    current_worker = worker
+    sched_worker_loop(worker)
+    return null
+}
+
+fn is_in_steal_task() bool $inline {
+    return isset(current_task)
+}
+
+fn sleep_current_task_ns(ns: uint) bool {
+    let task = current_task ?! return false
+    task_sleep_ns(task, ns)
+    return true
+}
+
+//////////////////////////
+// Public Scheduler API
+//////////////////////////
+
+/// Sets the number of work-stealing scheduler worker threads (effective before the first
+/// stealable coroutine launches). Pass 0 to restore automatic core-count sizing.
++ fn set_workers(count: uint) {
+    let n = count
+    if n > 256 : n = 256
+    atomic_store(sched_configured_workers, n)
+}
+
+/// Returns the number of running work-stealing worker threads (0 if not started yet).
++ fn worker_count() uint {
+    let p = sched_pool ?! return 0
+    return p.worker_count
+}
+
+/// Returns the 1-based scheduler worker ID running the current coroutine, or 0 outside a worker.
++ fn current_worker_id() uint {
+    let w = current_worker ?! return 0
+    return w.id
+}
+
+/// Returns the total number of work-stealing steals performed across all scheduler workers.
++ fn total_steals() uint {
+    return atomic_load(sched_total_steals)
+}
+
+/// Returns how many times the currently executing stealable coroutine migrated between workers.
++ fn current_task_migrations() uint {
+    let t = current_task ?! return 0
+    return t.migrations
+}
+
+#else
+
+fn is_in_steal_task() bool $inline { return false }
+fn sleep_current_task_ns(ns: uint) bool { return false }
+
++ fn set_workers(count: uint) {}
++ fn worker_count() uint { return 0 }
++ fn current_worker_id() uint { return 0 }
++ fn total_steals() uint { return 0 }
++ fn current_task_migrations() uint { return 0 }
+
+#end
