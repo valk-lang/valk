@@ -2,6 +2,7 @@
 use valk.http
 use valk.coro
 use valk.net
+use valk.regex
 use valk.sync
 use valk.time
 
@@ -278,3 +279,55 @@ test "HTTP/3: multi-worker reuse_port attaches QUIC DCID cBPF steering and serve
     }
 }
 #end
+
+test "HTTP offload: atomic Router and atomic Regex dispatch across H2 and H3" {
+    let port: u16 = 29506
+    let email_re: atomic regex.Regex = regex.Regex.new("(?P<user>\\w+)@(?P<host>[\\w.]+)") !!
+
+    let r = http.Router[atomic fn(http.OffloadRequest, String, String)(http.OffloadResponse)].new()
+    r.add("GET", "/users/@id/tag/@tag", fn(req: http.OffloadRequest, id: String, tag: String) http.OffloadResponse {
+        let wid = coro.current_worker_id()
+        let out = "user=" + id + ",tag=" + tag + ",w=" + wid
+        return http.OffloadResponse { body: out }
+    })
+    r.add("POST", "/extract", fn(req: http.OffloadRequest, id: String, tag: String) http.OffloadResponse {
+        let m = email_re.find(req.body) ?! return http.OffloadResponse { body: "none", status: 400 }
+        return http.OffloadResponse { body: (m.named("user") ?? "") + "/" + (m.named("host") ?? "") }
+    })
+    let router: atomic http.Router[atomic fn(http.OffloadRequest, String, String)(http.OffloadResponse)] = r
+
+    let srv = http.Server.new("127.0.0.1", port)
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.http2 = true
+    srv.http3 = true
+    srv.handle_offload(fn(req: http.OffloadRequest) http.OffloadResponse {
+        let found = router.find(req.method, req.path) ! return http.OffloadResponse { body: "not found", status: 404 }
+        let id = found.param(req.path, "id") !? ""
+        let tag = found.param(req.path, "tag") !? ""
+        return found.handler(req, id, tag)
+    })
+    co offload_run_srv(srv, 1)
+    time.sleep_ms(120)
+    defer srv.shutdown(3000)
+
+    let base = "https://127.0.0.1:" + port
+    // Test over HTTP/2
+    let c2 = http.Client.new()
+    c2.http2 = true
+    defer c2.close()
+    let r2a = c2.get(base + "/users/42/tag/fast", http.Options { verify_tls_cert: false }) !!
+    assert(r2a.status == 200 && r2a.body.starts_with("user=42,tag=fast,w="))
+    let r2b = c2.post(base + "/extract", "contact alice@valk.dev please", http.Options { verify_tls_cert: false }) !!
+    assert(r2b.status == 200 && r2b.body == "alice/valk.dev")
+    let r2c = c2.get(base + "/missing", http.Options { verify_tls_cert: false }) !!
+    assert(r2c.status == 404)
+
+    // Test over HTTP/3
+    let c3 = http.Client.new()
+    c3.http3 = true
+    defer c3.close()
+    let r3a = c3.get(base + "/users/99/tag/quic", http.Options { verify_tls_cert: false }) !!
+    assert(r3a.status == 200 && r3a.body.starts_with("user=99,tag=quic,w="))
+    let r3b = c3.post(base + "/extract", "hello bob@quic.org!", http.Options { verify_tls_cert: false }) !!
+    assert(r3b.status == 200 && r3b.body == "bob/quic.org")
+}
