@@ -14,6 +14,65 @@ value QUIC_GSO_BUF_SIZE (65_536)
 
 #if OS == "linux"
 value QUIC_UDP_GRO (104)
+
+struct SockFilter {
+    code: u16 (0)
+    jt: u8 (0)
+    jf: u8 (0)
+    k: u32 (0)
+}
+
+struct SockFprog {
+    len: u16 (0)
+    filter: ptr (null.@cast(ptr))
+}
+
+/// Attaches a Linux classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter to steer QUIC
+/// Short Header (1-RTT) and Long Header Handshake packets to the owning worker
+/// socket encoded in the top 16 bits of our 8-byte server SCID, while hashing
+/// Initial/0-RTT packets consistently via `SKF_AD_RXHASH`.
++ fn quic_attach_reuseport_cbpf(fd: Fd, count: u16) bool {
+    if count <= 1 : return false
+    @unsafe
+    let n = count.to(u32)
+    let prog: [SockFilter x 15] = {
+        // 0: A = UDP payload length
+        SockFilter { code: 0x80, jt: 0, jf: 0, k: 0 },
+        // 1: if len >= 9 goto 2 else goto 12 (fallback)
+        SockFilter { code: 0x35, jt: 0, jf: 10, k: 9 },
+        // 2: A = pkt[0] (QUIC header byte)
+        SockFilter { code: 0x30, jt: 0, jf: 0, k: 0 },
+        // 3: if (b0 & 0x80) != 0 goto 6 (Long Header) else goto 4 (Short Header)
+        SockFilter { code: 0x45, jt: 2, jf: 0, k: 0x80 },
+        // 4: Short Header: A = ntohs(pkt[1..2]) (embedded worker index)
+        SockFilter { code: 0x28, jt: 0, jf: 0, k: 1 },
+        // 5: goto 13 (mod_ret)
+        SockFilter { code: 0x05, jt: 0, jf: 0, k: 7 },
+        // 6: Long Header: A = b0 & 0x30 (packet type)
+        SockFilter { code: 0x54, jt: 0, jf: 0, k: 0x30 },
+        // 7: if Handshake (0x20) goto 8 else goto 12 (fallback)
+        SockFilter { code: 0x15, jt: 0, jf: 4, k: 0x20 },
+        // 8: A = pkt[5] (dcid_len)
+        SockFilter { code: 0x30, jt: 0, jf: 0, k: 5 },
+        // 9: if dcid_len == 8 goto 10 else goto 12 (fallback)
+        SockFilter { code: 0x15, jt: 0, jf: 2, k: 8 },
+        // 10: Handshake: A = ntohs(pkt[6..7]) (embedded worker index)
+        SockFilter { code: 0x28, jt: 0, jf: 0, k: 6 },
+        // 11: goto 13 (mod_ret)
+        SockFilter { code: 0x05, jt: 0, jf: 0, k: 1 },
+        // 12: Fallback: A = SKF_AD_OFF (-0x1000) + SKF_AD_RXHASH (32)
+        SockFilter { code: 0x20, jt: 0, jf: 0, k: 0xFFFFF020 },
+        // 13: A = A % count
+        SockFilter { code: 0x94, jt: 0, jf: 0, k: n },
+        // 14: return A
+        SockFilter { code: 0x16, jt: 0, jf: 0, k: 0 }
+    }
+    let fprog = SockFprog {
+        len: 15,
+        filter: @ref(prog).@cast(ptr)
+    }
+    return ext.setsockopt(fd, ext.SOL_SOCKET, ext.SO_ATTACH_REUSEPORT_CBPF, @ref(fprog).@cast(ptr), size_of(SockFprog).to(u32)) == 0
+}
 #end
 
 #if OS == "win"
@@ -29,9 +88,11 @@ class QuicListener {
     context: atomic QuicServerContext
     fd: Fd
     ipv6: bool (false)
+    reuseport_idx: u16 (0)
+    reuseport_count: u16 (1)
     closed: bool (false)
 
-    static fn new(context: atomic QuicServerContext, host: String, port: u16, timeout_ms: uint (5000), reuse_port: bool (false)) atomic SELF !NetError {
+    static fn new(context: atomic QuicServerContext, host: String, port: u16, timeout_ms: uint (5000), reuse_port: bool (false), reuseport_idx: u16 (0), reuseport_count: u16 (1)) atomic SELF !NetError {
         @unsafe
         let addrinfo = resolve_host(host, port, timeout_ms, true) !>
         let ipv6 = addrinfo.is_ipv6()
@@ -55,7 +116,9 @@ class QuicListener {
         return SELF {
             context: context,
             fd: fd,
-            ipv6: ipv6
+            ipv6: ipv6,
+            reuseport_idx: reuseport_idx,
+            reuseport_count: reuseport_count
         }
     }
 
@@ -131,6 +194,15 @@ class QuicEndpoint {
         let z = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
         z = (z ^ (z >> 27)) * 0x94d049bb133111eb
         z = z ^ (z >> 31)
+        let rc = this.listener.reuseport_count
+        if rc > 1 {
+            // Embed this listener's SO_REUSEPORT socket index in the top 16 bits (wire bytes 0..1)
+            // so Linux SO_ATTACH_REUSEPORT_CBPF routes 1-RTT & Handshake packets directly here.
+            let wid = this.listener.reuseport_idx.to(u64)
+            let low = z & 0x0000_FFFF_FFFF_FFFF
+            if wid == 0 && low == 0 : low = 1
+            return (wid << 48) | low
+        }
         if z == 0 : z = 1
         return z
     }
