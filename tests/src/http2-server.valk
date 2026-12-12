@@ -1148,3 +1148,128 @@ synctest "HTTP2: ResponseWriter.defer completes multiplexed streams out of order
     assert((completed.get(0) !? 0) == 3)
     assert((completed.get(1) !? 0) == 1)
 }
+
+synctest "HTTP2: inline handler yield hands off reader, tracks stream for RST_STREAM, and adapts heavy batches" {
+    let big_body = "Z".repeat(20_000)
+    let server = http.Server.new("127.0.0.1", 19200)
+    server.http2 = true
+    server.handle(fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if req.path.equals("/yield") {
+            time.sleep_ms(50 * TIME_SCALE)
+            res.send("yielded-ok", 200, "text/plain")
+            return
+        }
+        if req.path.equals("/cancel-me") {
+            time.sleep_ms(120 * TIME_SCALE)
+            res.send("should-cancel", 200, "text/plain")
+            return
+        }
+        if req.path.equals("/big") {
+            res.send(big_body, 200, "application/octet-stream")
+            return
+        }
+        res.send("fast-ok", 200, "text/plain")
+    })
+    let running = co server.start(1)
+    defer stop_http_test_server(server, running)
+    wait_http_test_server(19200)
+
+    let sock = net.tcp_client("127.0.0.1", 19200) !!
+    defer sock.close() _
+    sock.read_timeout_ms = 3000 * TIME_SCALE
+    sock.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    // Advertise large connection & stream windows so 4 x 20 KiB flows without stalling
+    let wu = "\x00\x10\x00\x00"
+    let init = ByteBuffer.new(256)
+    init.write(http.H2Frame { kind: 4, flags: 0, stream: 0, payload: "\x00\x04\x00\x10\x00\x00" }.encode() !!)
+    init.write(http.H2Frame { kind: 8, flags: 0, stream: 0, payload: wu }.encode() !!)
+    sock.write(init) !!
+
+    let input = ByteBuffer.new(8192)
+    h2_tls_frame(sock, input, "server settings")
+    sock.write(http.H2Frame { kind: 4, flags: 1, stream: 0, payload: "" }.encode() !!) !!
+
+    let make_req = fn(stream: u32, path: String) String {
+        let fields = Array[http.HpackField] {
+            .{ name: ":method", value: "GET" },
+            .{ name: ":scheme", value: "http" },
+            .{ name: ":path", value: path },
+            .{ name: ":authority", value: "localhost" }
+        }
+        return http.H2Frame { kind: 1, flags: 5, stream: stream, payload: http.hpack_encode(fields) !! }.encode() !!
+    }
+
+    // 1. Pipeline /yield (1), /cancel-me (3), /fast (5) in one write: stream 1 yields inline,
+    //    hands off the reader, and stream 5 finishes ahead of stream 1; RST_STREAM cancels 3.
+    let batch1 = ByteBuffer.new(512)
+    batch1.write(make_req(1, "/yield"))
+    batch1.write(make_req(3, "/cancel-me"))
+    batch1.write(make_req(5, "/fast"))
+    sock.write(batch1) !!
+    time.sleep_ms(10 * TIME_SCALE)
+    sock.write(http.H2Frame { kind: 3, flags: 0, stream: 3, payload: "\x00\x00\x00\x08" }.encode() !!) !!
+
+    let done1 = Array[u32]{}
+    let b1 = ""
+    let b5 = ""
+    let got3 = false
+    let tries: uint = 0
+    while done1.length < 2 && tries < 60 {
+        tries++
+        let f = h2_tls_frame(sock, input, "inline yield frame")
+        if f.kind == 0 {
+            if f.stream == 1 : b1 = b1 + f.payload
+            if f.stream == 3 : got3 = true
+            if f.stream == 5 : b5 = b5 + f.payload
+            if (f.flags & 1) != 0 : done1.append(f.stream)
+        }
+    }
+    assert(!got3)
+    assert(b1 == "yielded-ok")
+    assert(b5 == "fast-ok")
+    assert(done1.length == 2)
+    assert((done1.get(0) !? 0) == 5)
+    assert((done1.get(1) !? 0) == 1)
+
+    // 2. Pipeline 4 x 20 KiB (/big) in one write (> 64 KiB H2_WRITE_BATCH -> switches to heavy_responses),
+    //    then send a small /fast to verify clean recovery back to inline mode.
+    let batch2 = ByteBuffer.new(512)
+    batch2.write(make_req(7, "/big"))
+    batch2.write(make_req(9, "/big"))
+    batch2.write(make_req(11, "/big"))
+    batch2.write(make_req(13, "/big"))
+    sock.write(batch2) !!
+
+    let big_bytes: [uint x 4] = { 0, 0, 0, 0 }
+    let big_done: uint = 0
+    tries = 0
+    while big_done < 4 && tries < 80 {
+        tries++
+        let f = h2_tls_frame(sock, input, "heavy batch frame")
+        if f.kind == 0 && (f.stream == 7 || f.stream == 9 || f.stream == 11 || f.stream == 13) {
+            let idx = ((f.stream - 7) / 2).to(uint)
+            big_bytes[idx] += f.payload.bytes
+            if (f.flags & 1) != 0 : big_done++
+        }
+    }
+    assert(big_done == 4)
+    assert(big_bytes[0] == 20_000)
+    assert(big_bytes[1] == 20_000)
+    assert(big_bytes[2] == 20_000)
+    assert(big_bytes[3] == 20_000)
+
+    sock.write(make_req(15, "/fast")) !!
+    let b15 = ""
+    let done15 = false
+    tries = 0
+    while !done15 && tries < 20 {
+        tries++
+        let f = h2_tls_frame(sock, input, "post-heavy fast frame")
+        if f.kind == 0 && f.stream == 15 {
+            b15 = b15 + f.payload
+            if (f.flags & 1) != 0 : done15 = true
+        }
+    }
+    assert(done15)
+    assert(b15 == "fast-ok")
+}

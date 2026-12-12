@@ -532,6 +532,75 @@ class Tls13 {
         return true
     }
 
+    // Encrypts one TLS 1.3 application-data record of `plain_len` bytes drawn across `parts`
+    // starting at `(*pi, *poff)` without copying plaintext into an intermediate buffer.
+    fn encrypt_record_parts_into(parts: local &[local &[u8]], pi: *uint, poff: *uint, plain_len: uint, out: ByteBuffer) bool {
+        @unsafe
+        if plain_len > TLS13_MAX_PLAINTEXT || this.tx_seq == u64.$max : return false
+        let ctx, cur_gen = tls13_get_enc_ctx(this.cipher, this.tx_key_gen)
+        if !isset(ctx) : return false
+
+        let ct_len = plain_len + 1 + TLS13_TAG_LEN
+        let total = TLS13_HDR_LEN + ct_len
+        let start = out.length
+        out.skip(total)
+        let dst = out.data.@offset(start)
+
+        @ptrv(dst, u8, 0) = TLS_REC_APPDATA
+        @ptrv(dst, u8, 1) = 0x03
+        @ptrv(dst, u8, 2) = 0x03
+        @ptrv(dst, u8, 3) = ((ct_len >> 8) & 0xff).to(u8)
+        @ptrv(dst, u8, 4) = (ct_len & 0xff).to(u8)
+
+        let nonce: [u8 x 12] = @undefined
+        tls13_make_nonce(@ref(this.tx_iv).@cast(ptr), this.tx_seq, @ref(nonce).@cast(ptr))
+
+        let key_ptr: ?ptr = cur_gen == this.tx_key_gen ? null : @ref(this.tx_key).@cast(ptr)
+        if crypto.EVP_EncryptInit_ex(ctx, null, null, key_ptr, @ref(nonce).@cast(ptr)) != 1 {
+            tls13_set_enc_gen(this.cipher, this.tx_key_gen, 0)
+            return false
+        }
+        tls13_set_enc_gen(this.cipher, this.tx_key_gen, this.tx_key_gen)
+
+        let out_len: i32 = 0
+        if crypto.EVP_EncryptUpdate(ctx, null, @ref(out_len), dst, TLS13_HDR_LEN.to(i32)) != 1 : return false
+
+        let ct_dst = dst.@offset(TLS13_HDR_LEN)
+        let written: uint = 0
+        let rem = plain_len
+        let idx = @ptrv(pi, uint, 0)
+        let off = @ptrv(poff, uint, 0)
+        while rem > 0 {
+            while idx < parts.length && off >= parts[idx].length {
+                idx++
+                off = 0
+            }
+            if idx >= parts.length : return false
+            let part = parts[idx]
+            let avail = part.length - off
+            let take = rem < avail ? rem : avail
+            let n: i32 = 0
+            if crypto.EVP_EncryptUpdate(ctx, ct_dst.@offset(written), @ref(n), part.data.@offset(off), take.to(i32)) != 1 : return false
+            written += n.to(uint)
+            off += take
+            rem -= take
+        }
+        @ptrv(pi, uint, 0) = idx
+        @ptrv(poff, uint, 0) = off
+
+        let ct_byte: u8 = TLS_REC_APPDATA
+        let n2: i32 = 0
+        if crypto.EVP_EncryptUpdate(ctx, ct_dst.@offset(written), @ref(n2), @ref(ct_byte).@cast(ptr), 1) != 1 : return false
+        written += n2.to(uint)
+        let n3: i32 = 0
+        if crypto.EVP_EncryptFinal_ex(ctx, ct_dst.@offset(written), @ref(n3)) != 1 : return false
+        if written + n3.to(uint) != plain_len + 1 : return false
+        if crypto.EVP_CIPHER_CTX_ctrl(ctx, crypto.EVP_CTRL_AEAD_GET_TAG, TLS13_TAG_LEN.to(i32), ct_dst.@offset(plain_len + 1)) != 1 : return false
+
+        this.tx_seq++
+        return true
+    }
+
     fn encrypt_all_into(data: local &[u8], out: ByteBuffer) bool {
         @unsafe
         let off: uint = 0
@@ -631,6 +700,40 @@ class Tls13 {
             off += batch
         }
         return data.length
+    }
+
+    fn write_parts(fd: Fd, parts: local &[local &[u8]], total: uint, timeout_ms: uint, owner: uint) uint !NetError {
+        @unsafe
+        if total == 0 : return 0
+        let need = total < TLS13_WRITE_BATCH_MAX ? total + 256 : TLS13_WRITE_BATCH_MAX + 256
+        let tx_buf = tls13_take_buf(need)
+        defer tls13_give_buf(tx_buf)
+
+        let limit = this.aead_record_limit()
+        let pi: uint = 0
+        let poff: uint = 0
+        let left = total
+        while left > 0 {
+            let batch = left < TLS13_WRITE_BATCH_MAX ? left : TLS13_WRITE_BATCH_MAX
+            let n_recs = (batch + TLS13_MAX_PLAINTEXT - 1) / TLS13_MAX_PLAINTEXT
+            let ku_extra: uint = this.tx_seq >= limit || limit - this.tx_seq <= n_recs.to(u64) ? 32 : 0
+            tx_buf.clear()
+            tx_buf.reserve(batch + n_recs * (TLS13_HDR_LEN + 1 + TLS13_TAG_LEN) + ku_extra)
+            let batch_left = batch
+            while batch_left > 0 {
+                if this.tx_seq >= limit {
+                    let ku: [u8 x 5] = { 24, 0, 0, 1, 0 }
+                    if !this.encrypt_record_into(@ref(ku).@cast(ptr), 5, TLS_REC_HANDSHAKE, tx_buf) : throw .ssl
+                    if !this.update_tx_keys() : throw .ssl
+                }
+                let chunk = batch_left < TLS13_MAX_PLAINTEXT ? batch_left : TLS13_MAX_PLAINTEXT
+                if !this.encrypt_record_parts_into(parts, @ref(pi), @ref(poff), chunk, tx_buf) : throw .ssl
+                batch_left -= chunk
+            }
+            this.send_wire(fd, tx_buf, timeout_ms, owner) !>
+            left -= batch
+        }
+        return total
     }
 
     fn send_close_notify(fd: Fd, timeout_ms: uint, owner: uint) {

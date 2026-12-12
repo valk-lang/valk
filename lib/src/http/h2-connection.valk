@@ -1,4 +1,5 @@
 use sync
+use coro
 use net
 use time
 use core
@@ -71,6 +72,25 @@ value H2_WINDOW_WAIT_MS (50)
 
 // Output gathered before a write to the socket: one write carries several full TLS records
 value H2_WRITE_BATCH (65_536)
+// Socket read chunk for HTTP/2 connections
+value H2_READ_SIZE (16_384)
+// Largest output buffer kept attached to an active H2Connection between flushes;
+// larger 64 KiB buffers return to `h2_out_pool` so connections share L2-hot memory
+value H2_OUT_KEEP_MAX (8192)
+
+fn h2_reader_on_yield(arg: ptr) {
+    let conn = arg.@cast(H2Connection)
+    let st = conn.inline_stream
+    if isset(st) {
+        conn.inline_stream = null
+        conn.session.track_stream(st)
+    }
+    if conn.untracked_ready > 0 : conn.track_ready_streams()
+    conn.reading_batch = false
+    conn.reader_gen++
+    let next_gen = conn.reader_gen
+    co conn.run_loop(next_gen)
+}
 
 fn h2_close_file(file: ?fs.FileStream) {
     if isset(file) : file.close() ! {}
@@ -124,6 +144,8 @@ class H2Connection {
     output_buffer: ByteBuffer (.new(0))
     ready_streams: Deque[H2Stream] (.new())
     in_h2_queue: bool (false)
+    h2_worker_busy: uint (0)
+    heavy_responses: bool (false)
     waiting_idle_read: bool (false)
     reading_batch: bool (false)
     // Streams waiting for flow-control credit: woken after each batch of frames and at the end
@@ -134,6 +156,21 @@ class H2Connection {
     processing_body: uint (0)
     reserved_body: uint (0)
     max_conn_body: uint (2 * 1024 * 1024)
+    // Reader loop state kept on the connection so an inline handler yield can hand off cleanly
+    input: ByteBuffer (.new(0))
+    preface: bool (false)
+    has_initial: bool (false)
+    last_read: uint (0)
+    header_started: uint (0)
+    partial_since: uint (0)
+    frame_epoch: uint (0)
+    frame_count: uint (0)
+    reset_epoch: uint (0)
+    reset_total: uint (0)
+    immediate_reads: uint (0)
+    untracked_ready: uint (0)
+    reader_gen: uint (1)
+    inline_stream: ?H2Stream (null)
     // Why `run` stopped; kept for tests
     end_reason: String ("closed")
 
@@ -163,9 +200,30 @@ class H2Connection {
         }
     }
 
-    fn flush() bool {
+    fn flush(force: bool (false)) bool {
         if !this.session.has_output() || this.closed : return !this.closed
-        if this.reading_batch && this.session.out_len() < H2_WRITE_BATCH : return true
+        if !force && this.reading_batch && this.session.out_len() < H2_WRITE_BATCH : return true
+        // Socket write backpressure is connection-wide, not a stalled handler: keep the
+        // reader on this coroutine instead of spawning another reader that piles on `writer`.
+        let cur = coro.current_coro
+        let saved_fn: ?fnptr(ptr)() = null
+        let saved_arg: ?ptr = null
+        if isset(cur) {
+            let sc = cur.@cast(coro.Coro)
+            if isset(sc.on_yield_fn) && sc.on_yield_arg == this.@cast(ptr) {
+                saved_fn = sc.on_yield_fn
+                saved_arg = sc.on_yield_arg
+                sc.on_yield_fn = null
+                sc.on_yield_arg = null
+            }
+        }
+        defer {
+            if isset(saved_fn) && isset(cur) {
+                let sc = cur.@cast(coro.Coro)
+                sc.on_yield_fn = saved_fn
+                sc.on_yield_arg = saved_arg
+            }
+        }
         this.writer.lock()
         defer this.writer.unlock()
         while this.session.has_output() && !this.closed {
@@ -188,7 +246,7 @@ class H2Connection {
                 break
             }
             out.clear()
-            h2_release_out(out)
+            if out.size > H2_OUT_KEEP_MAX : h2_release_out(out)
         }
         return !this.closed
     }
@@ -246,37 +304,222 @@ class H2Connection {
 
     fn run(initial: ?ByteBuffer (null)) {
         let socket = this.owner.netcon
-        let settings = this.owner.worker.server
-        let input = initial ?? ByteBuffer.new(4096)
-        let has_initial = isset(initial) && input.length > 0
-        let preface = false
-        let last_read = time.mono_ms()
-        let header_started: uint = 0
-        let frame_epoch = last_read
-        let frame_count: uint = 0
-        let reset_epoch = last_read
-        let reset_total: uint = 0
-        let immediate_reads: uint = 0
-        // Since when the preface or a frame keeps arriving in pieces, 0 for none
-        let partial_since = last_read
+        if isset(initial) {
+            this.input = initial
+            this.has_initial = initial.length > 0
+        } else {
+            this.input = ByteBuffer.new(4096)
+            this.has_initial = false
+        }
+        this.preface = false
+        let now = time.mono_ms()
+        this.last_read = now
+        this.header_started = 0
+        this.frame_epoch = now
+        this.frame_count = 0
+        this.reset_epoch = now
+        this.reset_total = 0
+        this.immediate_reads = 0
+        this.untracked_ready = 0
+        this.partial_since = now
+        this.reader_gen = 1
+        this.inline_stream = null
         this.owner.active = true
         this.session.start()
         let ssl = socket.ssl
         if isset(ssl) && !h2_tls_allowed(ssl) {
             this.fail(12)
+            this.cleanup_run()
             return
         }
         if this.owner.rejected : this.session.shutdown()
-        while !this.closed {
-            let need_time = header_started != 0 || partial_since != 0 || this.session.receiving_streams > 0
-            let now: uint = need_time ? time.mono_ms() : last_read
-            if header_started != 0 && settings.header_timeout_ms > 0 && now - header_started >= settings.header_timeout_ms {
+        this.run_loop(1)
+    }
+
+    fn track_ready_streams() {
+        if this.untracked_ready == 0 : return
+        each this.ready_streams as st : this.session.track_stream(st)
+        this.untracked_ready = 0
+    }
+
+    fn drain_ready_inline(my_gen: uint, self_coro: coro.Coro) bool {
+        this.reading_batch = true
+        while this.stalled_streams < 4 && !this.closed && my_gen == this.reader_gen {
+            let stream = this.ready_streams.pop_front() ! break
+            if !stream.in_map && this.untracked_ready > 0 : this.untracked_ready--
+            this.inline_stream = stream
+            self_coro.on_yield_fn = h2_reader_on_yield
+            self_coro.on_yield_arg = this.@cast(ptr)
+            this.handle(stream)
+            if !isset(self_coro.on_yield_fn) || my_gen != this.reader_gen {
+                if !this.closed && this.session.has_output() : this.flush()
+                return false
+            }
+            self_coro.on_yield_fn = null
+            self_coro.on_yield_arg = null
+            this.inline_stream = null
+            if this.session.out_len() >= H2_WRITE_BATCH {
+                if !this.flush(true) {
+                    this.end_reason = "flush failed"
+                    break
+                }
+                if this.ready_streams.length > 0 && !this.closed {
+                    this.heavy_responses = true
+                    this.reading_batch = false
+                    this.owner.worker.dispatch_h2(this)
+                    return true
+                }
+            }
+        }
+        this.reading_batch = false
+        if this.untracked_ready > 0 : this.track_ready_streams()
+        if !this.closed && !this.flush() {
+            this.end_reason = "flush failed"
+        }
+        return true
+    }
+
+    fn process_input_frames(my_gen: uint, self_coro: coro.Coro) bool {
+        let input = this.input
+        let total = input.length
+        let pos: uint = 0
+        this.reading_batch = true
+        while total - pos >= 9 && !this.closed {
+            let base = input.data
+            let length: uint = (@ptrv(base, u8, pos).to(uint) << 16)
+                | (@ptrv(base, u8, pos + 1).to(uint) << 8)
+                | @ptrv(base, u8, pos + 2).to(uint)
+            let kind = @ptrv(base, u8, pos + 3)
+            let flags = @ptrv(base, u8, pos + 4)
+            let stream: u32 = ((@ptrv(base, u8, pos + 5).to(u32) << 24)
+                | (@ptrv(base, u8, pos + 6).to(u32) << 16)
+                | (@ptrv(base, u8, pos + 7).to(u32) << 8)
+                | @ptrv(base, u8, pos + 8).to(u32)) & 0x7fffffff
+            h2_frame_header(kind, flags, stream, length, 16_384) ! {
+                this.end_reason = "bad frame"
+                this.fail(E == .frame_size ? 6 : 1)
+                break
+            }
+            if length > total - pos - 9 : break
+            let payload = input.view(pos + 9, length)
+            let fragment = h2_fragment_slice(kind, flags, payload) ! {
+                this.end_reason = "bad frame"
+                this.fail(E == .frame_size ? 6 : 1)
+                break
+            }
+            pos += 9 + length
+            if h2_raw_counts_toward_flood(kind, flags, length) {
+                if this.last_read - this.frame_epoch >= 1000 {
+                    this.frame_epoch = this.last_read
+                    this.frame_count = 0
+                }
+                if ++this.frame_count > 10_000 {
+                    this.fail(11)
+                    break
+                }
+            }
+            // Stream-affecting frames must see any queued streams that skipped `session.streams`
+            if this.untracked_ready > 0 && (kind == H2_RST_STREAM || kind == H2_SETTINGS
+                || (kind == H2_WINDOW_UPDATE && stream != 0)
+                || (kind == H2_HEADERS && stream <= this.session.last_stream)) {
+                this.track_ready_streams()
+            }
+            this.session.max_buffered_body = this.processing_body >= this.max_conn_body ? 0 : this.max_conn_body - this.processing_body
+            let ready = this.session.receive_raw(kind, flags, stream, payload, fragment, true, this.untracked_ready) ! {
+                let code: u32 = 1
+                if E == .compression : code = 9
+                if E == .flow_control : code = 3
+                if E == .limit : code = 11
+                this.fail(code)
+                break
+            }
+            if this.session.reset_count > 0 || kind == H2_RST_STREAM {
+                let delta = this.session.reset_count + (kind == H2_RST_STREAM ? 1 : 0)
+                this.session.reset_count = 0
+                if this.last_read - this.reset_epoch >= 1000 {
+                    this.reset_epoch = this.last_read
+                    this.reset_total = 0
+                }
+                this.reset_total += delta
+                if this.reset_total > 200 {
+                    this.fail(11)
+                    break
+                }
+            }
+            if this.session.header_block.stream != 0 {
+                if this.header_started == 0 : this.header_started = this.last_read
+            } else {
+                this.header_started = 0
+            }
+            if this.session.receiving_streams > 0 && (kind == H2_DATA || kind == H2_HEADERS || kind == H2_CONTINUATION) {
+                this.session.streams.get(stream) -> s: s.last_read_ms = this.last_read
+            }
+            if !this.sync_body() {
+                if stream == 0 {
+                    this.fail(11)
+                    break
+                }
+                this.session.reset_stream(stream, 11)
+                ready = null
+                this.sync_body()
+            }
+            if isset(ready) {
+                if this.handlers >= this.session.max_streams * 2 {
+                    if !ready.in_map : h2_recycle_stream(ready)
+                    this.session.reset_stream(ready.id, 7)
+                } else {
+                    if !ready.in_map : this.untracked_ready++
+                    this.handlers++
+                    this.ready_streams.push_back(ready)
+                }
+            }
+        }
+        this.reading_batch = false
+        this.wake_window_waiters()
+        if pos >= total {
+            this.partial_since = 0
+            input.clear()
+            if input.size > 65_536 : input.shrink_capacity(H2_READ_SIZE)
+        } else {
+            if this.partial_since == 0 || pos > 0 : this.partial_since = this.last_read
+            if pos > 0 : input.clear_until(pos)
+        }
+        if this.ready_streams.length > 0 && !this.closed {
+            if !this.heavy_responses && !this.in_h2_queue && this.h2_worker_busy == 0 && this.stalled_streams < 4 {
+                return this.drain_ready_inline(my_gen, self_coro)
+            }
+            if !this.flush() {
+                this.end_reason = "flush failed"
+                return true
+            }
+            if !this.in_h2_queue && this.stalled_streams < 4 : this.owner.worker.dispatch_h2(this)
+            return true
+        }
+        if this.untracked_ready > 0 : this.track_ready_streams()
+        if !this.closed && !this.flush() {
+            this.end_reason = "flush failed"
+        }
+        return true
+    }
+
+    fn run_loop(my_gen: uint) {
+        let socket = this.owner.netcon
+        let settings = this.owner.worker.server
+        let self_coro = coro.current_coro.@cast(coro.Coro)
+        while !this.closed && my_gen == this.reader_gen {
+            if this.ready_streams.length > 0 && !this.heavy_responses && !this.in_h2_queue && this.h2_worker_busy == 0 && this.stalled_streams < 4 {
+                if !this.drain_ready_inline(my_gen, self_coro) : return
+                if this.closed || my_gen != this.reader_gen : break
+            }
+            let need_time = this.header_started != 0 || this.partial_since != 0 || this.session.receiving_streams > 0
+            let now: uint = need_time ? time.mono_ms() : this.last_read
+            if this.header_started != 0 && settings.header_timeout_ms > 0 && now - this.header_started >= settings.header_timeout_ms {
                 this.end_reason = "header timeout"
                 this.fail(1)
                 break
             }
             // Over all its pieces, or a client that trickles bytes keeps the connection forever
-            if partial_since != 0 && this.handlers == 0 && settings.header_timeout_ms > 0 && now - partial_since >= settings.header_timeout_ms {
+            if this.partial_since != 0 && this.handlers == 0 && settings.header_timeout_ms > 0 && now - this.partial_since >= settings.header_timeout_ms {
                 this.end_reason = "partial frame timeout"
                 break
             }
@@ -308,27 +551,28 @@ class H2Connection {
                 this.end_reason = "drained"
                 break
             }
-            if has_initial {
-                has_initial = false
+            let input = this.input
+            if this.has_initial {
+                this.has_initial = false
             } else {
-                input.reserve(8192)
-                let fast_wait = preface && partial_since == 0 && header_started == 0 && this.session.receiving_streams == 0 && !this.session.draining
+                input.reserve(H2_READ_SIZE)
+                let fast_wait = this.preface && this.partial_since == 0 && this.header_started == 0 && this.session.receiving_streams == 0 && !this.session.draining
                 socket.read_timeout_ms = fast_wait ? 0 : 20
                 if fast_wait && this.handlers == 0 && settings.idle_timeout_ms > 0 {
-                    this.owner.deadline_ms = last_read.checked_add(settings.idle_timeout_ms) !? uint.$max
+                    this.owner.deadline_ms = this.last_read.checked_add(settings.idle_timeout_ms) !? uint.$max
                 } else {
                     this.owner.deadline_ms = 0
                 }
                 this.waiting_idle_read = fast_wait
-                let use_ready = immediate_reads < 16
-                immediate_reads = use_ready ? immediate_reads + 1 : 0
-                let received = h2_socket_read(socket, input.view_spare(8192), use_ready) ! {
+                let use_ready = this.immediate_reads < 16
+                this.immediate_reads = use_ready ? this.immediate_reads + 1 : 0
+                let received = h2_socket_read(socket, input.view_spare(H2_READ_SIZE), use_ready) ! {
                     this.waiting_idle_read = false
                     let idle_expired = this.owner.deadline_ms > 0 && time.mono_ms() >= this.owner.deadline_ms
                     this.owner.deadline_ms = 0
                     if this.closed : break
                     if idle_expired {
-                        this.end_reason = "idle for " + (time.mono_ms() - last_read) + " ms"
+                        this.end_reason = "idle for " + (time.mono_ms() - this.last_read) + " ms"
                         break
                     }
                     if E != .timeout {
@@ -337,9 +581,9 @@ class H2Connection {
                         this.end_reason = "read failed (" + kind + ")" + (isset(ssl_detail) ? ": " + ssl_detail.get_error_message() : "")
                         break
                     }
-                    let limit = input.length > 0 || !preface ? settings.header_timeout_ms : settings.idle_timeout_ms
-                    if this.handlers == 0 && limit > 0 && time.mono_ms() - last_read >= limit {
-                        this.end_reason = "idle for " + (time.mono_ms() - last_read) + " ms"
+                    let limit = input.length > 0 || !this.preface ? settings.header_timeout_ms : settings.idle_timeout_ms
+                    if this.handlers == 0 && limit > 0 && time.mono_ms() - this.last_read >= limit {
+                        this.end_reason = "idle for " + (time.mono_ms() - this.last_read) + " ms"
                         break
                     }
                     continue
@@ -350,11 +594,11 @@ class H2Connection {
                     this.end_reason = "peer closed"
                     break
                 }
-                last_read = time.mono_ms()
-                this.owner.worker.now = last_read
+                this.last_read = time.mono_ms()
+                this.owner.worker.now = this.last_read
                 input.skip(received)
             }
-            if !preface {
+            if !this.preface {
                 let expected = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
                 let count = input.length < expected.bytes ? input.length : expected.bytes
                 let prefix = count == expected.bytes ? expected : expected.range(0, count)
@@ -364,112 +608,17 @@ class H2Connection {
                 }
                 if input.length < expected.bytes : continue
                 input.clear_until(expected.bytes)
-                preface = true
-                partial_since = 0
+                this.preface = true
+                this.partial_since = 0
             }
-            let pos: uint = 0
-            let total = input.length
-            this.reading_batch = true
-            while total - pos >= 9 && !this.closed {
-                let base = input.data
-                let length: uint = (@ptrv(base, u8, pos).to(uint) << 16)
-                    | (@ptrv(base, u8, pos + 1).to(uint) << 8)
-                    | @ptrv(base, u8, pos + 2).to(uint)
-                let kind = @ptrv(base, u8, pos + 3)
-                let flags = @ptrv(base, u8, pos + 4)
-                let stream: u32 = ((@ptrv(base, u8, pos + 5).to(u32) << 24)
-                    | (@ptrv(base, u8, pos + 6).to(u32) << 16)
-                    | (@ptrv(base, u8, pos + 7).to(u32) << 8)
-                    | @ptrv(base, u8, pos + 8).to(u32)) & 0x7fffffff
-                h2_frame_header(kind, flags, stream, length, 16_384) ! {
-                    this.end_reason = "bad frame"
-                    this.fail(E == .frame_size ? 6 : 1)
-                    break
-                }
-                if length > total - pos - 9 : break
-                let payload = input.view(pos + 9, length)
-                let fragment = h2_fragment_slice(kind, flags, payload) ! {
-                    this.end_reason = "bad frame"
-                    this.fail(E == .frame_size ? 6 : 1)
-                    break
-                }
-                pos += 9 + length
-                if h2_raw_counts_toward_flood(kind, flags, length) {
-                    if last_read - frame_epoch >= 1000 {
-                        frame_epoch = last_read
-                        frame_count = 0
-                    }
-                    if ++frame_count > 10_000 {
-                        this.fail(11)
-                        break
-                    }
-                }
-                this.session.max_buffered_body = this.processing_body >= this.max_conn_body ? 0 : this.max_conn_body - this.processing_body
-                let ready = this.session.receive_raw(kind, flags, stream, payload, fragment) ! {
-                    let code: u32 = 1
-                    if E == .compression : code = 9
-                    if E == .flow_control : code = 3
-                    if E == .limit : code = 11
-                    this.fail(code)
-                    break
-                }
-                if this.session.reset_count > 0 || kind == H2_RST_STREAM {
-                    let delta = this.session.reset_count + (kind == H2_RST_STREAM ? 1 : 0)
-                    this.session.reset_count = 0
-                    if last_read - reset_epoch >= 1000 {
-                        reset_epoch = last_read
-                        reset_total = 0
-                    }
-                    reset_total += delta
-                    if reset_total > 200 {
-                        this.fail(11)
-                        break
-                    }
-                }
-                if this.session.header_block.stream != 0 {
-                    if header_started == 0 : header_started = last_read
-                } else {
-                    header_started = 0
-                }
-                if this.session.receiving_streams > 0 && (kind == H2_DATA || kind == H2_HEADERS || kind == H2_CONTINUATION) {
-                    this.session.streams.get(stream) -> s: s.last_read_ms = last_read
-                }
-                if !this.sync_body() {
-                    if stream == 0 {
-                        this.fail(11)
-                        break
-                    }
-                    this.session.reset_stream(stream, 11)
-                    ready = null
-                    this.sync_body()
-                }
-                if isset(ready) {
-                    if this.handlers >= this.session.max_streams * 2 {
-                        this.session.reset_stream(ready.id, 7)
-                    } else {
-                        this.handlers++
-                        this.ready_streams.push_back(ready)
-                    }
-                }
-            }
-            this.reading_batch = false
-            this.wake_window_waiters()
-            if !this.flush() {
-                this.end_reason = "flush failed"
-                break
-            }
-            if pos >= total {
-                partial_since = 0
-                input.clear()
-                if input.size > 32_768 : input.shrink_capacity(8192)
-            } else {
-                if partial_since == 0 || pos > 0 : partial_since = last_read
-                if pos > 0 : input.clear_until(pos)
-            }
-            if this.ready_streams.length > 0 && !this.closed {
-                this.owner.worker.dispatch_h2(this)
-            }
+            if !this.process_input_frames(my_gen, self_coro) : return
         }
+        if my_gen != this.reader_gen : return
+        this.cleanup_run()
+    }
+
+    fn cleanup_run() {
+        let socket = this.owner.netcon
         this.wake_window_waiters()
         this.waiting_idle_read = false
         this.owner.deadline_ms = 0
@@ -482,6 +631,7 @@ class H2Connection {
             let _ = this.ready_streams.pop_front() ! break
             this.handlers--
         }
+        this.untracked_ready = 0
         if this.handlers > 0 {
             // Handlers still use the socket: waking them costs the TLS close notify
             socket.interrupt()
@@ -495,6 +645,8 @@ class H2Connection {
         }
         each this.session.streams as stream : stream.cancelled = true
         while this.handlers > 0 : time.sleep_ms(1)
+        this.input.clear()
+        if this.input.size > 0 : this.input.release_storage()
         this.output_buffer.clear()
         h2_release_out(this.output_buffer)
         let sbuf = this.session.out_buf
@@ -504,6 +656,8 @@ class H2Connection {
         }
         this.owner.worker.give_body_room(this.reserved_body)
         this.reserved_body = 0
+        this.owner.h2 = null
+        this.owner.finish()
     }
 
     fn fail(code: u32) {
@@ -583,6 +737,7 @@ class H2Connection {
                 direct_handler(&req_view, rw)
                 if stream.cancelled || this.closed : return
                 if rw.deferred {
+                    this.session.track_stream(stream)
                     let pending = rw.pending_slot
                     if isset(pending) : pending.writer = null
                     return
@@ -746,7 +901,7 @@ class H2Connection {
         if isset(compressed) && compressed.size > GZIP_SCRATCH_KEEP : gzip_scratch = ByteBuffer.new(4096)
         if first == payload.length {
             if isset(trailers) : this.session.send_trailers(stream, trailers) !>
-            if !no_yield && this.session.out_len() >= H2_WRITE_BATCH : this.flush()
+            if !no_yield && !this.reading_batch && this.session.out_len() >= H2_WRITE_BATCH : this.flush()
             return
         }
         // Remaining bytes may yield on flow control: copy the tail into owned memory and
@@ -895,7 +1050,7 @@ class H2Connection {
             return
         }
         if open_body && isset(source) {
-            if !this.flush() : return
+            if !this.flush(true) : return
             let chunk_buf = h2_take_chunk_buf()
             defer h2_give_chunk_buf(chunk_buf)
             while !stream.cancelled && !this.closed {
@@ -903,11 +1058,11 @@ class H2Connection {
                 if read == 0 {
                     if isset(trailers) : this.session.send_trailers(stream, trailers) !>
                     else if !this.send_all_data_slice(stream, chunk_buf.view_spare(16_384).view(0, 0), true) !> : return
-                    if !this.flush() : return
+                    if !this.flush(true) : return
                     return
                 }
                 if !this.send_all_data_slice(stream, chunk_buf.view_spare(16_384).view(0, read), false) !> : return
-                if !this.flush() : return
+                if !this.flush(true) : return
             }
             return
         }
@@ -946,18 +1101,19 @@ class H2Connection {
             return !this.closed
         }
         if stream.cancelled || this.closed : return false
-        // Fast path: when the whole body fits in one non-blocking frame, skip clock_gettime calls.
         let first = this.session.send_data_view(stream, data, end_stream) !>
         if first == data.length {
-            if this.session.out_len() >= H2_WRITE_BATCH && !this.flush() : return false
+            if !this.reading_batch && this.session.out_len() >= H2_WRITE_BATCH && !this.flush() : return false
             return !this.closed
         }
         let offset = first
-        this.stalled_streams++
+        let stalled = false
         defer {
-            this.stalled_streams--
-            if this.stalled_streams < 4 && this.ready_streams.length > 0 && !this.closed {
-                this.owner.worker.dispatch_h2(this)
+            if stalled {
+                this.stalled_streams--
+                if this.stalled_streams == 3 && this.ready_streams.length > 0 && !this.closed {
+                    this.owner.worker.dispatch_h2(this)
+                }
             }
         }
         let settings = this.owner.worker.server
@@ -966,7 +1122,9 @@ class H2Connection {
         let window_start = last_write
         let window_offset: uint = offset
         if first == 0 {
-            if !this.flush() : return false
+            stalled = true
+            this.stalled_streams++
+            if !this.flush(true) : return false
             let now = time.mono_ms()
             if last_write == 0 : last_write = now
             let waiter = sync.Waker.new() !? null
@@ -976,14 +1134,18 @@ class H2Connection {
             } else {
                 time.sleep_ms(1)
             }
-        } else if this.session.out_len() >= H2_WRITE_BATCH && !this.flush() {
+        } else if this.session.out_len() >= H2_WRITE_BATCH && !this.flush(true) {
             return false
         }
         while offset < data.length {
             if stream.cancelled || this.closed : return false
             let count = this.session.send_data_view(stream, data.view(offset, data.length - offset), end_stream) !>
             if count == 0 {
-                if !this.flush() : return false
+                if !stalled {
+                    stalled = true
+                    this.stalled_streams++
+                }
+                if !this.flush(true) : return false
                 let now = time.mono_ms()
                 if last_write == 0 : last_write = now
                 let timeout = settings.write_timeout_ms
@@ -1015,7 +1177,7 @@ class H2Connection {
             } else if last_write != 0 {
                 last_write = time.mono_ms()
             }
-            if this.session.out_len() >= H2_WRITE_BATCH && !this.flush() : return false
+            if this.session.out_len() >= H2_WRITE_BATCH && !this.flush(true) : return false
         }
         return !this.closed
     }

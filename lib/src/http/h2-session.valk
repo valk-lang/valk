@@ -104,6 +104,7 @@ class H2Stream {
     local_closed: bool (false)
     cancelled: bool (false)
     headers_sent: bool (false)
+    in_map: bool (false)
     expected_length: ?uint
     max_body_size: uint (2 * 1024 * 1024)
     last_read_ms: uint (0)
@@ -243,11 +244,19 @@ class H2Session {
         this.settings_pending = true
     }
 
+    fn track_stream(stream: H2Stream) $inline {
+        if !stream.in_map && !stream.local_closed && !stream.cancelled {
+            stream.in_map = true
+            this.streams.set(stream.id, stream)
+        }
+    }
+
     fn reset_stream(id: u32, code: u32) {
         let stream = this.streams.get(id) !? null
         if isset(stream) {
             if !stream.remote_closed : this.receiving_streams--
             stream.cancelled = true
+            stream.in_map = false
             this.release_body(stream)
             this.streams.remove(id)
         }
@@ -273,7 +282,7 @@ class H2Session {
         return this.receive_raw(frame.kind, frame.flags, frame.stream, frame.payload, fragment) !>
     }
 
-    fn receive_raw(kind: u8, flags: u8, stream: u32, payload: local &[u8], fragment: local &[u8]) ?H2Stream !H2Error {
+    fn receive_raw(kind: u8, flags: u8, stream: u32, payload: local &[u8], fragment: local &[u8], defer_track: bool (false), extra_streams: uint (0)) ?H2Stream !H2Error {
         if stream != 0 && stream % 2 == 0 && (kind == H2_DATA || kind == H2_RST_STREAM || kind == H2_WINDOW_UPDATE) : throw .protocol
         if !this.received_settings {
             if kind != H2_SETTINGS || (flags & 1) != 0 : throw .protocol
@@ -288,7 +297,7 @@ class H2Session {
                     if dep == stream : throw .protocol
                 }
             }
-            return this.receive_headers_raw(kind, flags, stream, fragment) !>
+            return this.receive_headers_raw(kind, flags, stream, fragment, defer_track, extra_streams) !>
         }
         if kind == H2_PUSH_PROMISE : throw .protocol
         if kind == H2_SETTINGS {
@@ -308,6 +317,7 @@ class H2Session {
             let found = this.streams.get(stream) ! return null
             if !found.remote_closed : this.receiving_streams--
             found.cancelled = true
+            found.in_map = false
             this.release_body(found)
             this.streams.remove(stream)
         } else if kind == H2_DATA {
@@ -356,17 +366,19 @@ class H2Session {
             return
         }
         if stream_id > this.last_stream : throw .protocol
-        let stream = this.streams.get(stream_id) ! return
         if increment == 0 {
             this.reset_stream(stream_id, 1)
-        } else if stream.send_window + increment > 0x7fffffff {
+            return
+        }
+        let stream = this.streams.get(stream_id) ! return
+        if stream.send_window + increment > 0x7fffffff {
             this.reset_stream(stream_id, 3)
         } else {
             stream.send_window += increment
         }
     }
 
-    fn receive_headers_raw(kind: u8, flags: u8, stream_id: u32, fragment: local &[u8]) ?H2Stream !H2Error {
+    fn receive_headers_raw(kind: u8, flags: u8, stream_id: u32, fragment: local &[u8], defer_track: bool (false), extra_streams: uint (0)) ?H2Stream !H2Error {
         let single = this.header_block.stream == 0 && (flags & 4) != 0
         if kind == H2_HEADERS && this.header_block.stream == 0 {
             this.header_stream = stream_id
@@ -374,7 +386,7 @@ class H2Session {
         }
         if !this.header_block.accept_raw(kind, flags, stream_id, fragment) !> : return null
         let id = this.header_stream
-        let existing = this.streams.get(id) !? null
+        let existing = id <= this.last_stream ? (this.streams.get(id) !? null) : null
         let pooled: ?H2Stream = null
         let fields: Array[HpackField] = @undefined
         if !isset(existing) && isset(this.out_buf) {
@@ -418,7 +430,7 @@ class H2Session {
                 throw .protocol
             }
             this.last_stream = id
-            if this.draining || this.streams.length >= this.max_streams {
+            if this.draining || this.streams.length + extra_streams >= this.max_streams {
                 if isset(pooled) : h2_recycle_stream(pooled)
                 this.reset_stream(id, 7)
                 return null
@@ -436,6 +448,7 @@ class H2Session {
                 pooled.local_closed = false
                 pooled.cancelled = false
                 pooled.headers_sent = false
+                pooled.in_map = false
                 pooled.expected_length = null
                 pooled.max_body_size = this.max_body_size
                 pooled.last_read_ms = 0
@@ -445,9 +458,14 @@ class H2Session {
             } else {
                 stream = H2Stream { id: id, fields: fields, send_window: init_win, max_body_size: this.max_body_size }
             }
-            this.streams.set(id, stream)
-            this.receiving_streams++
+            let skip_map = defer_track && this.header_end_stream
+            if !skip_map {
+                stream.in_map = true
+                this.streams.set(id, stream)
+                this.receiving_streams++
+            }
             h2_validate_request(stream) ! {
+                if skip_map && isset(pooled) : h2_recycle_stream(pooled)
                 this.reset_stream(id, 1)
                 return null
             }
@@ -459,8 +477,18 @@ class H2Session {
             }
             let expected = stream.expected_length
             if isset(expected) && expected > stream.max_body_size {
+                if skip_map && isset(pooled) : h2_recycle_stream(pooled)
                 this.reset_stream(id, 11)
                 return null
+            }
+            if skip_map {
+                if isset(expected) && expected != 0 {
+                    if isset(pooled) : h2_recycle_stream(pooled)
+                    this.reset_stream(id, 1)
+                    return null
+                }
+                stream.remote_closed = true
+                return stream
             }
         } else {
             if stream.remote_closed {
@@ -629,7 +657,10 @@ class H2Session {
         stream.local_closed = true
         if stream.remote_closed {
             this.release_body(stream)
-            this.streams.remove(stream.id)
+            if stream.in_map {
+                stream.in_map = false
+                this.streams.remove(stream.id)
+            }
         }
     }
 }
