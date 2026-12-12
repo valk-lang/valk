@@ -307,37 +307,71 @@ fn netpoller_await_fd(fd: Fd, read: bool, write: bool, timeout_ms: uint) PollEve
     let w = mem.new[NetPollWaiter](.{ park: p, want: want, refs: 2, in_slot: true })
 
     coro.spin_acquire(@ref(slot.guard))
-    w.next = slot.head
-    slot.head = w
+    let stale_head: ?*NetPollWaiter = null
+    let stale_tail: ?*NetPollWaiter = null
 
     #if OS == "linux"
-    let combined: u32 = 0
-    let cur = slot.head
-    while isset(cur) {
-        combined = combined | cur.want
-        cur = cur.next
+    let err: i32 = 0
+    if slot.in_epoll {
+        let combined: u32 = want
+        let cur = slot.head
+        while isset(cur) {
+            combined = combined | cur.want
+            cur = cur.next
+        }
+        err = epoll_change(np.poll_fd, EPOLL_CTL_MOD, fd, combined | EPOLLONESHOT, fd.to(uint))
+        if err == ext.ENOENT {
+            // The previous descriptor closed behind `io.close` (e.g. `dup2`), so the kernel
+            // dropped it from epoll. Evict all pre-existing stale waiters before adding `w`.
+            let old = slot.head
+            slot.head = null
+            slot.in_epoll = false
+            while isset(old) {
+                let next = old.next
+                old.next = null
+                old.in_slot = false
+                atomic_store(old.result, (ext.POLLERR | ext.POLLNVAL).to(u32))
+                if isset(stale_tail) : stale_tail.next = old
+                else : stale_head = old
+                stale_tail = old
+                old = next
+            }
+            err = epoll_change(np.poll_fd, EPOLL_CTL_ADD, fd, want | EPOLLONESHOT, fd.to(uint))
+            if err == 0 : slot.in_epoll = true
+        }
+    } else {
+        let combined: u32 = want
+        let cur = slot.head
+        while isset(cur) {
+            combined = combined | cur.want
+            cur = cur.next
+        }
+        err = epoll_change(np.poll_fd, EPOLL_CTL_ADD, fd, combined | EPOLLONESHOT, fd.to(uint))
+        if err == ext.EEXIST : err = epoll_change(np.poll_fd, EPOLL_CTL_MOD, fd, combined | EPOLLONESHOT, fd.to(uint))
+        if err == 0 : slot.in_epoll = true
     }
-    let err = netpoller_arm_linux(np, slot, fd, combined)
+    if err == 0 {
+        w.next = slot.head
+        slot.head = w
+    }
     #elif OS == "macos"
     let err = netpoller_arm_macos(np, slot, fd, read, write)
+    if err == 0 {
+        w.next = slot.head
+        slot.head = w
+    }
     #end
     if err != 0 {
-        // Unlink `w` immediately on arm failure (e.g. EPERM for regular files)
-        if slot.head == w {
-            slot.head = w.next
-        } else {
-            let prev = slot.head
-            while isset(prev) {
-                if prev.next == w {
-                    prev.next = w.next
-                    break
-                }
-                prev = prev.next
-            }
-        }
         w.next = null
         w.in_slot = false
         coro.spin_release(@ref(slot.guard))
+        while isset(stale_head) {
+            let sw = stale_head
+            stale_head = sw.next
+            sw.next = null
+            coro.wake_park(sw.park)
+            netpoll_waiter_release(sw)
+        }
         coro.park_discard(p)
         mem.free(w)
         #if OS == "linux"
@@ -351,6 +385,14 @@ fn netpoller_await_fd(fd: Fd, read: bool, write: bool, timeout_ms: uint) PollEve
         return ext.POLLERR
     }
     coro.spin_release(@ref(slot.guard))
+
+    while isset(stale_head) {
+        let sw = stale_head
+        stale_head = sw.next
+        sw.next = null
+        coro.wake_park(sw.park)
+        netpoll_waiter_release(sw)
+    }
 
     let woken = coro.park_wait(p, timeout_ms)
 
@@ -420,7 +462,7 @@ fn netpoller_forget_fd(fd: Fd) {
         let next = cur.next
         cur.next = null
         cur.in_slot = false
-        atomic_store(cur.result, ext.POLLNVAL.to(u32))
+        atomic_store(cur.result, (ext.POLLERR | ext.POLLNVAL).to(u32))
         if isset(wake_tail) : wake_tail.next = cur
         else : wake_head = cur
         wake_tail = cur
