@@ -1,0 +1,509 @@
+#if OS == "linux" || OS == "macos"
+
+@unsafe
+
+// Shared cross-worker async I/O poller for work-stealing coroutines.
+//
+// Runs a single dedicated background OS thread (not registered with the GC, so zero STW
+// pause overhead) on epoll (Linux) or kqueue (macOS). Waiters are tracked per fd in a
+// lock-free 2-level slot table and park via unmanaged refcounted `coro.Park`, allowing
+// tasks doing socket/pipe I/O to suspend and resume on any worker thread mid-flight.
+
+use ext
+use mem
+use coro
+use gc
+
+value NETPOLL_CHUNK_SHIFT (8)
+value NETPOLL_CHUNK_SIZE (256)
+value NETPOLL_CHUNK_MASK (255)
+value NETPOLL_MAX_CHUNKS (4096)
+value NETPOLL_EVENT_BATCH (128)
+
+struct NetPollWaiter {
+    park: *coro.Park
+    want: u32 (0)
+    result: u32 (0)
+    refs: uint (2)
+    in_slot: bool (true)
+    next: ?*NetPollWaiter (null)
+}
+
+struct NetPollSlot {
+    guard: uint (0)
+    head: ?*NetPollWaiter (null)
+    #if OS == "linux"
+    in_epoll: bool (false)
+    #elif OS == "macos"
+    kq_read_armed: bool (false)
+    kq_write_armed: bool (false)
+    #end
+}
+
+struct NetPoller {
+    poll_fd: i32 (-1)
+    chunks: [?ptr x NETPOLL_MAX_CHUNKS] ({ null... })
+}
+
+shared netpoller_init_lock: uint (0)
+shared netpoller_started: uint (0)
+@shared netpoller_inst: ?ptr (null)
+
+fn netpoll_waiter_release(w: *NetPollWaiter) {
+    if atomic(w.refs - 1) == 1 : mem.free(w)
+}
+
+fn netpoller_slot(np: *NetPoller, fd: Fd, create: bool) ?*NetPollSlot {
+    if fd < 0 : return null
+    let ufd = fd.to(uint)
+    let ci = ufd >> NETPOLL_CHUNK_SHIFT
+    if ci >= NETPOLL_MAX_CHUNKS : return null
+    let chunk = atomic_load(np.chunks[ci])
+    if !isset(chunk) {
+        if !create : return null
+        let fresh = mem.calloc(NETPOLL_CHUNK_SIZE * size_of(NetPollSlot))
+        if atomic_cas(np.chunks[ci], null, fresh) {
+            chunk = fresh
+        } else {
+            mem.free(fresh)
+            chunk = atomic_load(np.chunks[ci])
+        }
+    }
+    let c = chunk ?! return null
+    return (c + (ufd & NETPOLL_CHUNK_MASK) * size_of(NetPollSlot)).@cast(*NetPollSlot)
+}
+
+fn netpoller_ensure_started() *NetPoller {
+    let existing = atomic_load(netpoller_inst)
+    if isset(existing) : return existing.@cast(*NetPoller)
+    coro.spin_acquire(@ref(netpoller_init_lock))
+    existing = atomic_load(netpoller_inst)
+    if isset(existing) {
+        coro.spin_release(@ref(netpoller_init_lock))
+        return existing.@cast(*NetPoller)
+    }
+    let np = mem.new[NetPoller]()
+    #if OS == "linux"
+    let pfd = ext.epoll_create1(EPOLL_CLOEXEC)
+    if pfd < 0 : panic("Failed to create shared NetPoller epoll fd")
+    np.poll_fd = pfd
+    #elif OS == "macos"
+    let pfd = ext.kqueue()
+    if pfd < 0 : panic("Failed to create shared NetPoller kqueue fd")
+    set_close_on_exec(pfd) _
+    np.poll_fd = pfd
+    #end
+    atomic_store(netpoller_inst, np.@cast(ptr))
+    atomic_store(netpoller_started, 1)
+
+    let thr: ext.pthread_t = .{}
+    if ext.pthread_create(@ref(thr), null, netpoller_entry.@cast(ptr), np.@cast(ptr)) != 0 {
+        panic("Failed to spawn shared NetPoller thread")
+    }
+    ext.pthread_detach(thr.data)
+
+    coro.spin_release(@ref(netpoller_init_lock))
+    return np
+}
+
+#if OS == "linux"
+fn netpoller_arm_linux(np: *NetPoller, slot: *NetPollSlot, fd: Fd, want: u32) i32 {
+    let ep = np.poll_fd
+    let ev = want | EPOLLONESHOT
+    let err: i32 = 0
+    if slot.in_epoll {
+        err = epoll_change(ep, EPOLL_CTL_MOD, fd, ev, fd.to(uint))
+        if err == ext.ENOENT : err = epoll_change(ep, EPOLL_CTL_ADD, fd, ev, fd.to(uint))
+    } else {
+        err = epoll_change(ep, EPOLL_CTL_ADD, fd, ev, fd.to(uint))
+        if err == ext.EEXIST : err = epoll_change(ep, EPOLL_CTL_MOD, fd, ev, fd.to(uint))
+    }
+    if err == 0 : slot.in_epoll = true
+    return err
+}
+
+fn netpoller_dispatch_linux(np: *NetPoller, fd: Fd, revents: u32) {
+    let slot = netpoller_slot(np, fd, false) ?! return
+    let wake_head: ?*NetPollWaiter = null
+    let wake_tail: ?*NetPollWaiter = null
+    let all_wake = (revents & (EPOLLERR | EPOLLHUP)) != 0
+    let read_eof = (revents & EPOLLRDHUP) != 0
+    let pe_bits = revents & 0x7FFF
+
+    coro.spin_acquire(@ref(slot.guard))
+    let prev: ?*NetPollWaiter = null
+    let cur = slot.head
+    let rem_want: u32 = 0
+    while isset(cur) {
+        let next = cur.next
+        let matched = all_wake || (revents & cur.want) != 0 || (read_eof && (cur.want & EPOLLIN) != 0)
+        if matched {
+            if isset(prev) : prev.next = next
+            else : slot.head = next
+            cur.next = null
+            cur.in_slot = false
+            atomic_store(cur.result, pe_bits)
+            if isset(wake_tail) : wake_tail.next = cur
+            else : wake_head = cur
+            wake_tail = cur
+        } else {
+            rem_want = rem_want | cur.want
+            prev = cur
+        }
+        cur = next
+    }
+    if rem_want != 0 {
+        if netpoller_arm_linux(np, slot, fd, rem_want) != 0 {
+            let rem = slot.head
+            slot.head = null
+            slot.in_epoll = false
+            while isset(rem) {
+                let next = rem.next
+                rem.next = null
+                rem.in_slot = false
+                atomic_store(rem.result, ext.POLLERR.to(u32))
+                if isset(wake_tail) : wake_tail.next = rem
+                else : wake_head = rem
+                wake_tail = rem
+                rem = next
+            }
+        }
+    }
+    coro.spin_release(@ref(slot.guard))
+
+    while isset(wake_head) {
+        let w = wake_head
+        wake_head = w.next
+        w.next = null
+        coro.wake_park(w.park)
+        netpoll_waiter_release(w)
+    }
+}
+#elif OS == "macos"
+fn netpoller_arm_macos(np: *NetPoller, slot: *NetPollSlot, fd: Fd, read: bool, write: bool) i32 {
+    let kq = np.poll_fd
+    let ev: ext.kEvent = @undefined
+    let flags: u16 = EV_ADD | EV_ENABLE | EV_ONESHOT | EV_VANISHED
+    if read && !slot.kq_read_armed {
+        EV_SET(&ev, fd.to(uint), EVFILT_READ, flags, 0, 0, fd.to(uint).@cast(ptr))
+        if !kqueue_change(kq, &ev) : return ext.get_errno()
+        slot.kq_read_armed = true
+    }
+    if write && !slot.kq_write_armed {
+        EV_SET(&ev, fd.to(uint), EVFILT_WRITE, flags, 0, 0, fd.to(uint).@cast(ptr))
+        if !kqueue_change(kq, &ev) : return ext.get_errno()
+        slot.kq_write_armed = true
+    }
+    return 0
+}
+
+fn netpoller_dispatch_macos(np: *NetPoller, fd: Fd, filter: i16, flags: u16) {
+    let slot = netpoller_slot(np, fd, false) ?! return
+    let wake_head: ?*NetPollWaiter = null
+    let wake_tail: ?*NetPollWaiter = null
+    let pe_bits: u32 = 0
+    if (flags & (EV_VANISHED | EV_ERROR)) != 0 {
+        pe_bits = (ext.POLLHUP | ext.POLLERR).to(u32)
+    } else {
+        pe_bits = (filter == EVFILT_READ ? ext.POLLIN : ext.POLLOUT).to(u32)
+        if (flags & EV_EOF) != 0 : pe_bits = pe_bits | ext.POLLHUP.to(u32)
+    }
+    let all_wake = (flags & (EV_VANISHED | EV_ERROR)) != 0
+    let match_bit: u32 = filter == EVFILT_READ ? ext.POLLIN.to(u32) : ext.POLLOUT.to(u32)
+
+    coro.spin_acquire(@ref(slot.guard))
+    if filter == EVFILT_READ : slot.kq_read_armed = false
+    else if filter == EVFILT_WRITE : slot.kq_write_armed = false
+    let prev: ?*NetPollWaiter = null
+    let cur = slot.head
+    let need_read = false
+    let need_write = false
+    while isset(cur) {
+        let next = cur.next
+        if all_wake || (cur.want & match_bit) != 0 {
+            if isset(prev) : prev.next = next
+            else : slot.head = next
+            cur.next = null
+            cur.in_slot = false
+            atomic_store(cur.result, pe_bits)
+            if isset(wake_tail) : wake_tail.next = cur
+            else : wake_head = cur
+            wake_tail = cur
+        } else {
+            if (cur.want & ext.POLLIN.to(u32)) != 0 : need_read = true
+            if (cur.want & ext.POLLOUT.to(u32)) != 0 : need_write = true
+            prev = cur
+        }
+        cur = next
+    }
+    if need_read || need_write {
+        netpoller_arm_macos(np, slot, fd, need_read, need_write)
+    }
+    coro.spin_release(@ref(slot.guard))
+
+    while isset(wake_head) {
+        let w = wake_head
+        wake_head = w.next
+        w.next = null
+        coro.wake_park(w.park)
+        netpoll_waiter_release(w)
+    }
+}
+#end
+
+fn netpoller_entry(arg: ptr) ?ptr $entrance {
+    let np = arg.@cast(*NetPoller)
+    #if OS == "linux"
+    let ep = np.poll_fd
+    let events: [u8 x NETPOLL_EVENT_BATCH * EPOLL_EVENT_SIZE] = @undefined
+    let base = @ref(events[0]).@cast(ptr)
+    while true {
+        let count = ext.epoll_wait(ep, base, NETPOLL_EVENT_BATCH, -1)
+        if count <= 0 : continue
+        let i: i32 = 0
+        while i < count {
+            let entry = base + i.to(uint) * EPOLL_EVENT_SIZE
+            let revents: u32 = 0
+            let data: uint = 0
+            mem.copy_bytes(entry, @ref(revents), 4)
+            mem.copy_bytes(entry + EPOLL_DATA_OFFSET, @ref(data), size_of(uint))
+            netpoller_dispatch_linux(np, data.to(Fd), revents)
+            i++
+        }
+    }
+    #elif OS == "macos"
+    let kq = np.poll_fd
+    let events: [ext.kEvent x 64] = @undefined
+    while true {
+        let count = ext.kevent(kq, null, 0, @ref(events[0]), 64, null)
+        if count <= 0 : continue
+        let i: i32 = 0
+        while i < count {
+            let ev = events[i.to(uint)]
+            netpoller_dispatch_macos(np, ev.ident.to(Fd), ev.filter, ev.flags)
+            i++
+        }
+    }
+    #end
+    return null
+}
+
+fn netpoller_await_fd(fd: Fd, read: bool, write: bool, timeout_ms: uint) PollEvent {
+    if !read && !write : return 0
+    if fd < 0 : return ext.POLLERR
+    let np = netpoller_ensure_started()
+    let slot = netpoller_slot(np, fd, true) ?! return ext.POLLERR
+
+    let want: u32 = 0
+    #if OS == "linux"
+    if read : want = want | EPOLLIN | EPOLLRDHUP
+    if write : want = want | EPOLLOUT
+    #elif OS == "macos"
+    if read : want = want | ext.POLLIN.to(u32)
+    if write : want = want | ext.POLLOUT.to(u32)
+    #end
+
+    let p = coro.park_new(false)
+    let w = mem.new[NetPollWaiter](.{ park: p, want: want, refs: 2, in_slot: true })
+
+    coro.spin_acquire(@ref(slot.guard))
+    w.next = slot.head
+    slot.head = w
+
+    #if OS == "linux"
+    let combined: u32 = 0
+    let cur = slot.head
+    while isset(cur) {
+        combined = combined | cur.want
+        cur = cur.next
+    }
+    let err = netpoller_arm_linux(np, slot, fd, combined)
+    #elif OS == "macos"
+    let err = netpoller_arm_macos(np, slot, fd, read, write)
+    #end
+    if err != 0 {
+        // Unlink `w` immediately on arm failure (e.g. EPERM for regular files)
+        if slot.head == w {
+            slot.head = w.next
+        } else {
+            let prev = slot.head
+            while isset(prev) {
+                if prev.next == w {
+                    prev.next = w.next
+                    break
+                }
+                prev = prev.next
+            }
+        }
+        w.next = null
+        w.in_slot = false
+        coro.spin_release(@ref(slot.guard))
+        coro.park_discard(p)
+        mem.free(w)
+        #if OS == "linux"
+        if err == ext.EPERM {
+            let ready: u32 = 0
+            if read : ready = ready | ext.POLLIN.to(u32)
+            if write : ready = ready | ext.POLLOUT.to(u32)
+            return ready.@cast(PollEvent)
+        }
+        #end
+        return ext.POLLERR
+    }
+    coro.spin_release(@ref(slot.guard))
+
+    let woken = coro.park_wait(p, timeout_ms)
+
+    // Ensure `w` is unlinked if the wait ended via timeout before the poller popped it
+    coro.spin_acquire(@ref(slot.guard))
+    if w.in_slot {
+        if slot.head == w {
+            slot.head = w.next
+        } else {
+            let prev = slot.head
+            while isset(prev) {
+                if prev.next == w {
+                    prev.next = w.next
+                    break
+                }
+                prev = prev.next
+            }
+        }
+        w.next = null
+        w.in_slot = false
+        coro.spin_release(@ref(slot.guard))
+        coro.park_release(p)
+        netpoll_waiter_release(w)
+    } else {
+        coro.spin_release(@ref(slot.guard))
+    }
+
+    let res = atomic_load(w.result)
+    coro.park_release(p)
+    netpoll_waiter_release(w)
+    if !woken && res == 0 : return POLL_TIMEOUT
+    return res.@cast(PollEvent)
+}
+
+// Removes `fd` from the shared NetPoller before `ext.close(fd)` returns the fd number
+// to the OS, waking any waiters with `POLLNVAL`.
+fn netpoller_forget_fd(fd: Fd) {
+    if atomic_load(netpoller_started) == 0 : return
+    let raw = atomic_load(netpoller_inst) ?! return
+    let np = raw.@cast(*NetPoller)
+    let slot = netpoller_slot(np, fd, false) ?! return
+    let wake_head: ?*NetPollWaiter = null
+    let wake_tail: ?*NetPollWaiter = null
+
+    coro.spin_acquire(@ref(slot.guard))
+    #if OS == "linux"
+    if slot.in_epoll {
+        epoll_change(np.poll_fd, EPOLL_CTL_DEL, fd, 0, 0)
+        slot.in_epoll = false
+    }
+    #elif OS == "macos"
+    let ev: ext.kEvent = @undefined
+    if slot.kq_read_armed {
+        slot.kq_read_armed = false
+        EV_SET(&ev, fd.to(uint), EVFILT_READ, EV_DELETE, 0, 0, null)
+        kqueue_change(np.poll_fd, &ev)
+    }
+    if slot.kq_write_armed {
+        slot.kq_write_armed = false
+        EV_SET(&ev, fd.to(uint), EVFILT_WRITE, EV_DELETE, 0, 0, null)
+        kqueue_change(np.poll_fd, &ev)
+    }
+    #end
+    let cur = slot.head
+    slot.head = null
+    while isset(cur) {
+        let next = cur.next
+        cur.next = null
+        cur.in_slot = false
+        atomic_store(cur.result, ext.POLLNVAL.to(u32))
+        if isset(wake_tail) : wake_tail.next = cur
+        else : wake_head = cur
+        wake_tail = cur
+        cur = next
+    }
+    coro.spin_release(@ref(slot.guard))
+
+    while isset(wake_head) {
+        let w = wake_head
+        wake_head = w.next
+        w.next = null
+        coro.wake_park(w.park)
+        netpoll_waiter_release(w)
+    }
+}
+
+fn netpoller_read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
+    let position = offset.to(i64)
+    while true {
+        if position >= 0 {
+            gc.unlock()
+            let rcvd = ext.pread(fd, buf, amount, position)
+            let err = rcvd < 0 ? ext.get_errno() : 0
+            gc.lock()
+            if rcvd >= 0 : return rcvd.to(uint)
+            if err == ext.EINTR : continue
+            if err == ext.ESPIPE {
+                position = -1
+            } else {
+                throw .read
+            }
+        }
+        if position < 0 {
+            #if OS == "linux"
+            while !ready_now(fd, true) {
+                if is_gone(netpoller_await_fd(fd, true, false, 0)) : throw .closed
+            }
+            #end
+            gc.unlock()
+            let rcvd = ext.read(fd, buf, amount)
+            let err = rcvd < 0 ? ext.get_errno() : 0
+            gc.lock()
+            if rcvd >= 0 : return rcvd.to(uint)
+            if err == ext.EINTR : continue
+            if err == ext.EAGAIN {
+                let ev = netpoller_await_fd(fd, true, false, 0)
+                #if OS == "linux"
+                if is_gone(ev) : throw .closed
+                #else
+                if !ev.is_readable() : throw .read
+                #end
+                continue
+            }
+            throw .read
+        }
+    }
+    return 0
+}
+
+fn netpoller_write_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
+    while true {
+        #if OS == "linux"
+        if offset == uint.$max {
+            while !ready_now(fd, false) {
+                if is_gone(netpoller_await_fd(fd, false, true, 0)) : throw .closed
+            }
+        }
+        #end
+        gc.unlock()
+        let sent = offset == uint.$max ? ext.write(fd, buf, amount.to(u32)).to(int)
+            : ext.pwrite(fd, buf, amount.to(u32), offset.to(i64))
+        let err = sent < 0 ? ext.get_errno() : 0
+        gc.lock()
+        if sent >= 0 : return sent.to(uint)
+        if err == ext.EINTR : continue
+        if err == ext.EAGAIN {
+            let ev = netpoller_await_fd(fd, false, true, 0)
+            if (ev & ext.POLLNVAL) != 0 : throw .closed
+            continue
+        }
+        throw .write
+    }
+    return 0
+}
+
+#end

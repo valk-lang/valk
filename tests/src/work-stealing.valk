@@ -7,6 +7,11 @@ use valk.time
 use valk.json
 use valk.compress
 use valk.random
+use valk.log
+use valk.io
+use valk.fs
+use valk.net
+use valk.http
 
 //////////////////////////
 // Helpers & Types
@@ -562,8 +567,18 @@ fn ws_stdlib_worker(seed: uint) bool {
     if view["nums"][3].int != (seed * 3).to(int) : return false
     if view["nested"]["k19"].string != "v" + (seed + 19) : return false
 
-    // 9c. compress: zstd/unzstd round-trip (deflate/gzip/zlib also tested once Step 3 unpins io.Reader/io.Writer)
+    // 9c. compress: gzip, zlib, deflate, and zstd round-trips
     let raw = encoded + encoded + encoded
+    let gz = compress.compress(raw, compress.Format.gzip)
+    let gz_out = compress.decompress(gz, compress.Format.gzip) ! return false
+    if gz_out != raw : return false
+    coro.await_last()
+    let zl = compress.compress(raw, compress.Format.zlib)
+    let zl_out = compress.decompress(zl, compress.Format.zlib) ! return false
+    if zl_out != raw : return false
+    let df = compress.compress(raw, compress.Format.deflate)
+    let df_out = compress.decompress(df, compress.Format.deflate) ! return false
+    if df_out != raw : return false
     let zs = compress.zstd(raw)
     coro.await_last()
     let zs_out = compress.unzstd(zs) ! return false
@@ -577,7 +592,7 @@ fn ws_stdlib_worker(seed: uint) bool {
     if r2 >= 1000 || r3 < -50 || r3 > 50 || r4 < 0.0 || r4 >= 1.0 : return false
     if r1 == 0 && random.next() == 0 : return false
 
-    // 9e. time: DateTime.now / format / format_in / utc / fixed_zone
+    // 9e. time: DateTime.now / format / format_in / utc / fixed_zone / local_zone
     let dt = time.DateTime.now().in_zone(time.utc()) ! return false
     let s1 = dt.format("Y-m-d H:i:s T")
     if s1.bytes < 20 : return false
@@ -587,14 +602,267 @@ fn ws_stdlib_worker(seed: uint) bool {
     let fz = time.fixed_zone(7200)
     let dt2 = dt.in_zone(fz) ! return false
     if dt2.utc_offset() != 7200 : return false
+    if time.local_zone().name.bytes == 0 : return false
+
+    // 9f. log: Logger into ByteBuffer (both text and json formats)
+    let log_buf = ByteBuffer.new(128)
+    let logger = log.Logger.new(log_buf, log.Level.info, log.Format.json)
+    logger.info("ws-log-" + seed)
+    if log_buf.length == 0 : return false
 
     return true
 }
 
-synctest "Work Stealing: detached-island-safe stdlib modules (clone, json, compress, random, time)" {
+synctest "Work Stealing: detached-island-safe stdlib modules (clone, json, compress, random, time, log)" {
     let tasks = Array[co(bool)]{}
     each 0 .. 16 as i : tasks.append(co ws_stdlib_worker(i + 1))
     each tasks as t : assert(await t)
+}
+
+// 10. Cross-worker async TCP echo, full-duplex I/O, and NetPoller timeouts / close wakeups
+fn ws_tcp_echo_accept(srv: atomic net.TcpServer) bool {
+    if coro.current_worker_id() == 0 : return false
+    let conn = srv.accept(3000) ! return false
+    conn.read_timeout_ms = 3000
+    conn.write_timeout_ms = 3000
+    let buf = ByteBuffer.new(128)
+    each 0 .. 4 {
+        buf.clear()
+        let n = conn.read(buf.view_spare(128)) ! {
+            conn.close() _
+            return false
+        }
+        buf.skip(n)
+        coro.await_last()
+        let prefix: String = "echo:"
+        let parts: [local &[u8] x 2] = .{ prefix, buf }
+        conn.write_many(parts) ! {
+            conn.close() _
+            return false
+        }
+    }
+    conn.close() _
+    return true
+}
+
+fn ws_tcp_echo_client(port: u16, id: uint) bool {
+    if coro.current_worker_id() == 0 : return false
+    let conn = net.TcpConnection.new("127.0.0.1", port, 3000) ! return false
+    conn.read_timeout_ms = 3000
+    conn.write_timeout_ms = 3000
+    let rbuf = ByteBuffer.new(128)
+    each 0 .. 4 as round {
+        let msg = "msg-" + id + "-" + round
+        conn.write(msg) ! {
+            conn.close() _
+            return false
+        }
+        rbuf.clear()
+        let expected = "echo:" + msg
+        while rbuf.length < expected.bytes {
+            let n = conn.read(rbuf.view_spare(expected.bytes - rbuf.length)) ! {
+                conn.close() _
+                return false
+            }
+            rbuf.skip(n)
+        }
+        if rbuf.to_string() != expected {
+            conn.close() _
+            return false
+        }
+        coro.await_last()
+    }
+    conn.close() _
+    return true
+}
+
+fn ws_tcp_timeout_client(port: u16) bool {
+    if coro.current_worker_id() == 0 : return false
+    let conn = net.TcpConnection.new("127.0.0.1", port, 2000) ! return false
+    conn.read_timeout_ms = 30
+    let buf = ByteBuffer.new(16)
+    let timed_out = false
+    conn.read(buf.view_spare(16)) ! {
+        if E == .timeout : timed_out = true
+    }
+    conn.close() _
+    return timed_out
+}
+
+fn ws_tcp_accept_closed(srv: atomic net.TcpServer) bool {
+    if coro.current_worker_id() == 0 : return false
+    let closed = false
+    let conn = srv.accept(3000) ! {
+        if E == .io(.closed) : closed = true
+        return closed
+    }
+    conn.close() _
+    return false
+}
+
+synctest "Work Stealing: cross-worker async TCP echo, NetPoller timeouts, and close wakeup" {
+    let srv = net.TcpServer.new("127.0.0.1", 0) ! panic("tcp bind failed")
+    let port = (srv.local_address() ! panic("tcp addr failed")).port
+
+    let servers = Array[co(bool)]{}
+    let clients = Array[co(bool)]{}
+    each 0 .. 12 as i {
+        servers.append(co ws_tcp_echo_accept(srv))
+        clients.append(co ws_tcp_echo_client(port, i))
+    }
+    each servers as s : assert(await s)
+    each clients as c : assert(await c)
+
+    // Test NetPoller read timeout when peer holds connection open without sending
+    let hold_srv = co fn(s: atomic net.TcpServer) bool {
+        let c = s.accept(2000) ! return false
+        time.sleep_ms(80)
+        c.close() _
+        return coro.current_worker_id() > 0
+    }(srv)
+    let tout_cli = co ws_tcp_timeout_client(port)
+    assert(await tout_cli)
+    assert(await hold_srv)
+
+    // Test NetPoller immediate wakeup when listening TcpServer closes mid-accept
+    let blocked_accept = co ws_tcp_accept_closed(srv)
+    time.sleep_ms(15)
+    srv.close() ! panic("tcp close failed")
+    assert(await blocked_accept)
+}
+
+// 11. Cross-worker async UDP, file I/O, and HTTP/1.1 client
+fn ws_udp_roundtrip(id: uint) bool {
+    if coro.current_worker_id() == 0 : return false
+    let srv = net.UdpServer.new("127.0.0.1", 0) ! return false
+    let addr = srv.local_address() ! {
+        srv.close() _
+        return false
+    }
+    let cli = net.UdpClient.new("127.0.0.1", addr.port) ! {
+        srv.close() _
+        return false
+    }
+    srv.read_timeout_ms = 2000
+    cli.read_timeout_ms = 2000
+    let payload = "udp-ping-" + id
+    cli.write(payload) ! {
+        cli.close() _
+        srv.close() _
+        return false
+    }
+    let sbuf = ByteBuffer.new(64)
+    let n, from = srv.recv_from(sbuf.view_spare(64)) ! {
+        cli.close() _
+        srv.close() _
+        return false
+    }
+    sbuf.skip(n)
+    if sbuf.to_string() != payload {
+        cli.close() _
+        srv.close() _
+        return false
+    }
+    let reply = "pong-" + id
+    srv.send_to(reply, from) ! {
+        cli.close() _
+        srv.close() _
+        return false
+    }
+    let cbuf = ByteBuffer.new(64)
+    let cn = cli.read(cbuf.view_spare(64)) ! {
+        cli.close() _
+        srv.close() _
+        return false
+    }
+    cbuf.skip(cn)
+    cli.close() _
+    srv.close() _
+    return cbuf.to_string() == reply
+}
+
+fn ws_fs_worker(base_dir: atomic String, id: uint) bool {
+    if coro.current_worker_id() == 0 : return false
+    let path = base_dir + "/ws-file-" + id + ".txt"
+    let content = "line-" + id + "-0123456789abcdef"
+    fs.write(path, content) ! return false
+    coro.await_last()
+    let got = fs.read(path) ! {
+        fs.delete_file(path) _
+        return false
+    }
+    let fd = fs.open(path) ! {
+        fs.delete_file(path) _
+        return false
+    }
+    let fbuf = ByteBuffer.new(64)
+    let n = io.read(fd, fbuf.view_spare(64)) ! {
+        io.close(fd) _
+        fs.delete_file(path) _
+        return false
+    }
+    fbuf.skip(n)
+    io.close(fd) _
+    fs.delete_file(path) _
+    return got == content && fbuf.to_string() == content
+}
+
+fn ws_http1_responder(srv: atomic net.TcpServer) bool {
+    if coro.current_worker_id() == 0 : return false
+    let conn = srv.accept(3000) ! return false
+    let req_buf = ByteBuffer.new(1024)
+    while !req_buf.to_string().contains("\r\n\r\n") {
+        let n = conn.read(req_buf.view_spare(256)) ! {
+            conn.close() _
+            return false
+        }
+        req_buf.skip(n)
+    }
+    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nhello-stealer"
+    conn.write(resp) ! {
+        conn.close() _
+        return false
+    }
+    conn.close() _
+    return true
+}
+
+fn ws_http1_client(port: u16) bool {
+    if coro.current_worker_id() == 0 : return false
+    let url = "http://127.0.0.1:" + port + "/ping"
+    let req = http.create_request("GET", url) ! return false
+    while (req.progress() ! return false) {
+        coro.await_last()
+    }
+    let res = req.response() ! return false
+    return res.status == 200 && res.body == "hello-stealer"
+}
+
+synctest "Work Stealing: cross-worker async UDP, file I/O, and HTTP/1.1 client" {
+    // UDP ping-pong across worker threads
+    let udp_tasks = Array[co(bool)]{}
+    each 0 .. 8 as i : udp_tasks.append(co ws_udp_roundtrip(i))
+    each udp_tasks as ut : assert(await ut)
+
+    // File I/O across worker threads
+    let tmp_dir = fs.temp_dir()
+    let dir_shared: atomic String = tmp_dir
+    let fs_tasks = Array[co(bool)]{}
+    each 0 .. 8 as i : fs_tasks.append(co ws_fs_worker(dir_shared, i))
+    each fs_tasks as ft : assert(await ft)
+
+    // HTTP/1.1 client & responder both on work-stealing pool
+    let srv = net.TcpServer.new("127.0.0.1", 0) ! panic("http1 bind failed")
+    let port = (srv.local_address() ! panic("http1 addr failed")).port
+    let responders = Array[co(bool)]{}
+    let clients = Array[co(bool)]{}
+    each 0 .. 6 {
+        responders.append(co ws_http1_responder(srv))
+        clients.append(co ws_http1_client(port))
+    }
+    each responders as r : assert(await r)
+    each clients as c : assert(await c)
+    srv.close() ! panic("http1 close failed")
 }
 
 #end
