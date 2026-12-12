@@ -13,6 +13,33 @@ value prop_owned (1)
 value prop_co_owned (2)
 value prop_mask (3)
 
+// 24-bit island IDs stored in bytes 5..7 of the 8-byte GcData header.
+// Bit 23 of island_id (= bit 63 of the 64-bit header word) marks GC-managed pool items:
+//   0x000000: static literals, region objects (< 2^41), and stack-frame objects (1 << 41)
+//   0x800000: free/reclaimed pool slot (not owned by any island)
+//   0x800001..0xFFFFFE: live islands (~8.38M concurrent islands)
+//   0xFFFFFF: shared objects (managed by shared collector)
+value ISLAND_GC_BIT (0x800000)
+value ISLAND_FREE (0x800000)
+value ISLAND_FIRST_ID (0x800001)
+value ISLAND_SHARED (0xFFFFFF)
+value ISLAND_SHIFT (40)
+
+// Initialized in blocks_init(); global defaults run after thread_init(true)
+shared next_island_id: u32 (@undefined)
+// Pre-shifted 64-bit header (co_count=0, flags=0, island_id=current) stamped by Pool.get()
+global current_island_header: u64 (@undefined)
+
+fn alloc_island_id() u32 {
+    let id = atomic(next_island_id + 1)
+    if id >= ISLAND_SHARED : panic("GC island ID space exhausted")
+    return id
+}
+
+fn set_current_island(id: u32) $inline {
+    current_island_header = id.to(u64) << ISLAND_SHIFT
+}
+
 fn gcdata(v1: ptr) *GcData {
     @unsafe
     return v1.$offset(-8)
@@ -29,11 +56,25 @@ value leakmask ((0xFF - flag_leak))
 struct GcData {
     co_count: u32
     flags: u8
-    // Slots of a sequence logged since the last collection (see log_update)
-    slot_logs: u8
-    offset: u16
+    island_lo: u8
+    island_hi: u16
     //
     fn item() GcItem { return this.$offset(8) }
+
+    // Bit 15 of island_hi (= bit 63 of the 64-bit header) is set iff this object lives in a GC pool block.
+    // Reading island_hi (+6) stays disjoint from flags (+4) to avoid x86 store-to-load forwarding stalls.
+    fn is_managed() bool $inline {
+        return (this.island_hi & 0x8000) != 0
+    }
+
+    fn island_id() u32 $inline {
+        return this.island_lo.to(u32) | (this.island_hi.to(u32) << 8)
+    }
+
+    fn set_island_id(id: u32) $inline {
+        this.island_lo = (id & 0xFF).to(u8)
+        this.island_hi = (id >> 8).to(u16)
+    }
 
     // Mark
     fn is_marked() bool { return (this.flags & shmark_now) != 0 }
@@ -47,10 +88,14 @@ struct GcData {
         return ((this.@cast(ptr).@cast(uint) & (~BLOCK_MASK).to(uint)) + BLOCK_MINI_OFFSET).@cast(*BlockMini)
     }
 
+    fn block_base() ptr $inline {
+        @unsafe
+        return (this.@cast(ptr).@cast(uint) & (~BLOCK_MASK).to(uint)).@cast(ptr)
+    }
+
     // Flags
-    fn set_new() {
+    fn set_new() $inline {
         this.flags = this.flags & (255 - flag_owned - flag_no_owner)
-        this.slot_logs = 0
     }
     fn set_owned() { this.flags = (this.flags & (255 - flag_no_owner)) | flag_owned }
     fn set_no_owner() { this.flags = (this.flags & (255 - flag_owned)) | flag_no_owner }
@@ -64,7 +109,10 @@ struct GcData {
     fn is_no_owner_not_shared() bool { return (this.flags & (flag_no_owner + flag_shared)) == flag_no_owner }
 
     fn is_shared() bool { return (this.flags & flag_shared) != 0 }
-    fn set_shared() { this.flags = this.flags | flag_shared }
+    fn set_shared() {
+        this.flags = this.flags | flag_shared
+        if this.is_managed() : this.set_island_id(ISLAND_SHARED)
+    }
 
     fn is_on_stack() bool { return (this.flags & flag_on_stack) != 0 }
     fn set_on_stack() { this.flags = this.flags | flag_on_stack }
@@ -77,6 +125,10 @@ struct GcData {
     fn is_in_updates() bool { return (this.flags & flag_in_updates) != 0 }
     fn set_in_updates() { this.flags = this.flags | flag_in_updates }
     fn remove_in_updates() { this.flags = this.flags & (255 - flag_in_updates) }
+    // `flag_in_updates` is unused on `is_new()` items, so it doubles as the adopted marker
+    fn is_adopted() bool { return (this.flags & flag_in_updates) != 0 }
+    fn set_adopted() { this.flags = this.flags | flag_in_updates }
+    fn clear_adopted() { this.flags = this.flags & (255 - flag_in_updates) }
     //
     // Only shared objects can be reached from other threads
     fn co_own() {
@@ -121,6 +173,6 @@ fn print_item_info(item: ptr) {
     println("HAS SHARE MARK: " + data.is_marked())
     println("HAS LEAK MARK: " + data.has_leak_mark())
     println("FLAGS: " + data.flags)
-    println("BLOCK OFFSET: " + (data.offset.to(uint) * 8))
+    println("ISLAND: " + data.island_id())
     println("---------------------")
 }
