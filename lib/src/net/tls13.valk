@@ -5,7 +5,6 @@
 // connection plus thread-local reusable EVP_CIPHER_CTX handles and pooled scratch buffers.
 
 use io
-use core
 use crypto
 use mem
 use ext
@@ -42,7 +41,6 @@ global tls13_active_capture: ?*Tls13Capture (null)
 // Thread-local reusable AEAD contexts (synchronous use only, never held across yields).
 // 256-slot direct-mapped cache for AES-128-GCM avoids repeating AES key expansion across
 // active connections while adding zero bytes per idle connection.
-value TLS13_CTX_CACHE_SIZE (256)
 value TLS13_CTX_CACHE_MASK (255)
 
 global tls13_enc_128: [?crypto.EVP_CIPHER_CTX x 256] ({ null... })
@@ -159,12 +157,7 @@ fn tls13_count_app_records(data: ptr, len: uint) uint {
 fn tls13_alloc_cipher_ctx(kind: u8, encrypt: bool) ?crypto.EVP_CIPHER_CTX {
     @unsafe
     let ctx = crypto.EVP_CIPHER_CTX_new() ?! return null
-    let evp = kind == QUIC_CIPHER_AES_256_GCM ? crypto.EVP_aes_256_gcm()
-        : (kind == QUIC_CIPHER_CHACHA20 ? crypto.EVP_chacha20_poly1305() : crypto.EVP_aes_128_gcm())
-    let ok = encrypt
-        ? crypto.EVP_EncryptInit_ex(ctx, evp, null, null, null) == 1
-        : crypto.EVP_DecryptInit_ex(ctx, evp, null, null, null) == 1
-    if !ok || crypto.EVP_CIPHER_CTX_ctrl(ctx, crypto.EVP_CTRL_AEAD_SET_IVLEN, 12, null) != 1 {
+    if !quic_init_aead_ctx(ctx, kind, encrypt, null) {
         crypto.EVP_CIPHER_CTX_free(ctx)
         return null
     }
@@ -461,17 +454,22 @@ class Tls13 {
         return written
     }
 
-    fn update_rx_keys() bool {
+    fn rotate_keys(secret: ptr, key: ptr, iv: ptr) bool {
         @unsafe
         let md = quic_cipher_md(this.cipher)
         let slen = this.secret_len.to(uint)
         let klen = quic_cipher_key_len(this.cipher)
         let next: [u8 x 48] = @undefined
         defer crypto.OPENSSL_cleanse(@ref(next).@cast(ptr), 48)
-        if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "traffic upd", @ref(next).@cast(ptr), slen) : return false
-        mem.copy_bytes(@ref(next).@cast(ptr), @ref(this.rx_secret).@cast(ptr), slen)
-        if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "key", @ref(this.rx_key).@cast(ptr), klen) : return false
-        if !quic_hkdf_expand_label(md, @ref(this.rx_secret).@cast(ptr), slen, "iv", @ref(this.rx_iv).@cast(ptr), 12) : return false
+        if !quic_hkdf_expand_label(md, secret, slen, "traffic upd", @ref(next).@cast(ptr), slen) : return false
+        mem.copy_bytes(@ref(next).@cast(ptr), secret, slen)
+        if !quic_hkdf_expand_label(md, secret, slen, "key", key, klen) : return false
+        return quic_hkdf_expand_label(md, secret, slen, "iv", iv, 12)
+    }
+
+    fn update_rx_keys() bool {
+        @unsafe
+        if !this.rotate_keys(@ref(this.rx_secret).@cast(ptr), @ref(this.rx_key).@cast(ptr), @ref(this.rx_iv).@cast(ptr)) : return false
         this.rx_seq = 0
         this.rx_key_gen = tls13_next_rx_gen++
         return true
@@ -479,15 +477,7 @@ class Tls13 {
 
     fn update_tx_keys() bool {
         @unsafe
-        let md = quic_cipher_md(this.cipher)
-        let slen = this.secret_len.to(uint)
-        let klen = quic_cipher_key_len(this.cipher)
-        let next: [u8 x 48] = @undefined
-        defer crypto.OPENSSL_cleanse(@ref(next).@cast(ptr), 48)
-        if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "traffic upd", @ref(next).@cast(ptr), slen) : return false
-        mem.copy_bytes(@ref(next).@cast(ptr), @ref(this.tx_secret).@cast(ptr), slen)
-        if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "key", @ref(this.tx_key).@cast(ptr), klen) : return false
-        if !quic_hkdf_expand_label(md, @ref(this.tx_secret).@cast(ptr), slen, "iv", @ref(this.tx_iv).@cast(ptr), 12) : return false
+        if !this.rotate_keys(@ref(this.tx_secret).@cast(ptr), @ref(this.tx_key).@cast(ptr), @ref(this.tx_iv).@cast(ptr)) : return false
         this.tx_seq = 0
         this.tx_key_gen = tls13_next_tx_gen++
         return true
@@ -867,38 +857,19 @@ class Tls13 {
                 let scratch = tls13_take_buf(TLS13_RECORD_BUF_SIZE)
                 let ask = scratch.size
                 if ask > TLS13_RECORD_BUF_SIZE : ask = TLS13_RECORD_BUF_SIZE
-                let got: uint = 0
-                if nonblocking_only {
-                    #if OS == "linux"
-                    @unsafe
-                    let r = ext.recv(fd, scratch.data, ask, ext.MSG_DONTWAIT)
-                    if r > 0 {
-                        got = r.to(uint)
-                        if io.use_epoll_backend() && stream && got < ask && owner != 0 : io.owned_input_drained(fd, owner)
-                    } else if r == 0 {
-                        tls13_give_buf(scratch)
-                        this.rx_eof = true
-                        return 0
-                    } else {
-                        let err = ext.get_errno()
-                        tls13_give_buf(scratch)
-                        if err == ext.EAGAIN || err == ext.EINTR : return null
-                        throw .io(.read)
-                    }
-                    #else
+                let got_opt = tls13_read_raw_socket(fd, scratch.view_spare(ask), timeout_ms, owner, stream, nonblocking_only) ! {
+                    tls13_give_buf(scratch)
+                    throw E
+                }
+                if !isset(got_opt) {
                     tls13_give_buf(scratch)
                     return null
-                    #end
-                } else {
-                    got = recv_owned(fd, scratch.view_spare(ask), timeout_ms, owner, stream) ! {
-                        tls13_give_buf(scratch)
-                        throw .io(E)
-                    }
-                    if got == 0 {
-                        tls13_give_buf(scratch)
-                        this.rx_eof = true
-                        return 0
-                    }
+                }
+                let got = got_opt
+                if got == 0 {
+                    tls13_give_buf(scratch)
+                    this.rx_eof = true
+                    return 0
                 }
 
                 @unsafe
@@ -925,37 +896,16 @@ class Tls13 {
             }
             let ask: uint = TLS13_RECORD_BUF_SIZE
             rbuf.reserve(ask)
-            let got: uint = 0
-            if nonblocking_only {
-                #if OS == "linux"
-                @unsafe
-                let r = ext.recv(fd, rbuf.data.@offset(rbuf.length), ask, ext.MSG_DONTWAIT)
-                if r > 0 {
-                    got = r.to(uint)
-                    if io.use_epoll_backend() && stream && got < ask && owner != 0 : io.owned_input_drained(fd, owner)
-                } else if r == 0 {
-                    this.release_raw()
-                    this.rx_eof = true
-                    return 0
-                } else {
-                    let err = ext.get_errno()
-                    if err == ext.EAGAIN || err == ext.EINTR : return null
-                    this.release_raw()
-                    throw .io(.read)
-                }
-                #else
-                return null
-                #end
-            } else {
-                got = recv_owned(fd, rbuf.view_spare(ask), timeout_ms, owner, stream) ! {
-                    this.release_raw()
-                    throw .io(E)
-                }
-                if got == 0 {
-                    this.release_raw()
-                    this.rx_eof = true
-                    return 0
-                }
+            let got_opt = tls13_read_raw_socket(fd, rbuf.view_spare(ask), timeout_ms, owner, stream, nonblocking_only) ! {
+                this.release_raw()
+                throw E
+            }
+            if !isset(got_opt) : return null
+            let got = got_opt
+            if got == 0 {
+                this.release_raw()
+                this.rx_eof = true
+                return 0
             }
             rbuf.skip(got)
             let written = this.drain_raw(dst, fd, timeout_ms, owner) !>
@@ -1015,4 +965,25 @@ class Tls13 {
         tls13_give_buf(tx_buf)
         return (this.recv_impl(fd, dst, read_timeout_ms, owner, stream, false) !>) ?? 0
     }
+}
+
+fn tls13_read_raw_socket(fd: Fd, spare: local mut &[u8], timeout_ms: uint, owner: uint, stream: bool, nonblocking_only: bool) ?uint !NetError $inline {
+    if nonblocking_only {
+        #if OS == "linux"
+        @unsafe
+        let r = ext.recv(fd, spare.data, spare.length, ext.MSG_DONTWAIT)
+        if r > 0 {
+            let got = r.to(uint)
+            if io.use_epoll_backend() && stream && got < spare.length && owner != 0 : io.owned_input_drained(fd, owner)
+            return got
+        }
+        if r == 0 : return 0
+        let err = ext.get_errno()
+        if err == ext.EAGAIN || err == ext.EINTR : return null
+        throw .io(.read)
+        #else
+        return null
+        #end
+    }
+    return recv_owned(fd, spare, timeout_ms, owner, stream) ! throw .io(E)
 }

@@ -340,9 +340,6 @@ class Worker {
     wake_window_start: uint (0)
     wake_rate: uint (0)
     // Input/output buffer storage and request state pooled while connections are parked
-    spare_inputs: Array[ByteBuffer] (.{})
-    spare_outputs: Array[ByteBuffer] (.{})
-    empty_holders: Array[ByteBuffer] (.{})
     spare_input_objs: Array[ByteBuffer] (.{})
     spare_contexts: Array[Context] (.{})
     spare_writers: Array[ResponseWriter] (.{})
@@ -647,31 +644,13 @@ class Worker {
         let server = this.server
         while server.stopping == 0 {
             if shared_listener && !worker_may_accept(this.connections, server.connections, server.worker_count) : break
-            let netcon = this.accept_burst(sock) ! break
+            let netcon = this.accept(sock, true, 1000) ! break
             this.handle(netcon, listener)
         }
         this.accept_helpers--
         if --server.acceptors == 0 {
             close_all_listeners(server.listeners)
         }
-    }
-
-    fn accept_burst(sock: atomic net.TcpServer) net.TcpConnection !net.NetError {
-        #if URING
-        let ring = this.accept_ring()
-        let accepted = sock.accept_direct(1000, ring) ! {
-            if E != .max_connections : throw E
-            while this.ring_connections.length <= ring : this.ring_connections.append(0)
-            this.ring_connections.set(ring, uint.$max / 2) _
-            throw E
-        }
-        if isset(accepted) {
-            while this.ring_connections.length <= ring : this.ring_connections.append(0)
-            this.ring_connections.set(ring, (this.ring_connections.get(ring) !? 0) + 1) _
-            return accepted
-        }
-        #end
-        return sock.accept(1000) !>
     }
 
     fn accept(sock: atomic net.TcpServer, use_direct: bool, timeout_ms: uint) net.TcpConnection !net.NetError {
@@ -717,32 +696,8 @@ class Worker {
     }
     #end
 
-    fn handle(netcon: net.TcpConnection, listener: atomic ServerListenerData) {
-        let server = this.server
-        // Reads wait without a timer of their own: `tick` interrupts them at their deadline
-        netcon.set_timeouts(0, server.write_timeout_ms)
-        netcon.min_write_rate = server.min_transfer_rate
-        if server.stopping != 0 {
-            netcon.interrupt()
-            netcon.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
-            this.release_ring(netcon)
-            return
-        }
-
-        let connections = ++server.counters.connections
-        let too_many_connections = server.max_connections > 0 && connections > server.max_connections
-        // At the limit, an idle connection makes room for the new one
-        if too_many_connections && this.evict_idle() : too_many_connections = false
-        let rejected = too_many_connections
-        // A rejected connection gives its slot back right away, so the next
-        // accept is judged without it. `finish()` skips the decrement for it.
-        if rejected : server.counters.connections--
+    fn take_connection(netcon: net.TcpConnection, listener: atomic ServerListenerData, rejected: bool, served: bool) Connection $inline {
         let fd = netcon.fd
-        if server.show_info {
-            println("[+] New connection: " + fd)
-        }
-
-        // The first read gives it room
         let slot: uint = 0
         #if OS == "linux"
         slot = this.free_slots.pop_last() !? this.parked.length
@@ -767,7 +722,7 @@ class Worker {
             pooled.answer_pending = false
             pooled.idle_since = 0
             pooled.last_gap_ms = uint.$max
-            pooled.served = false
+            pooled.served = served
             pooled.parked = false
             pooled.woken = false
             pooled.polled = false
@@ -803,6 +758,7 @@ class Worker {
                 fd: fd,
                 slot: slot,
                 rejected: rejected,
+                served: served,
             }
         }
         #if OS == "linux"
@@ -814,6 +770,35 @@ class Worker {
         }
         #end
         this.add_client(http_con)
+        return http_con
+    }
+
+    fn handle(netcon: net.TcpConnection, listener: atomic ServerListenerData) {
+        let server = this.server
+        // Reads wait without a timer of their own: `tick` interrupts them at their deadline
+        netcon.set_timeouts(0, server.write_timeout_ms)
+        netcon.min_write_rate = server.min_transfer_rate
+        if server.stopping != 0 {
+            netcon.interrupt()
+            netcon.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
+            this.release_ring(netcon)
+            return
+        }
+
+        let connections = ++server.counters.connections
+        let too_many_connections = server.max_connections > 0 && connections > server.max_connections
+        // At the limit, an idle connection makes room for the new one
+        if too_many_connections && this.evict_idle() : too_many_connections = false
+        let rejected = too_many_connections
+        // A rejected connection gives its slot back right away, so the next
+        // accept is judged without it. `finish()` skips the decrement for it.
+        if rejected : server.counters.connections--
+        if server.show_info {
+            println("[+] New connection: " + netcon.fd)
+        }
+
+        // The first read gives it room
+        let http_con = this.take_connection(netcon, listener, rejected, false)
 
         // Under high concurrency or scheduler backlog, park plain HTTP/1.1 connections directly
         // into io_uring/epoll instead of spawning per-connection coroutine stacks and yielding accept_loop
@@ -907,6 +892,7 @@ class Worker {
         let retry = usage >= IDLE_RELEASE && now >= this.idle_retry_at && (changed || this.removed > 0)
         if !burst && !retry : return
         output_pool.clear()
+        output_pool_bytes = 0
         small_output_pool.clear()
         direct_rw_pool.clear()
         h2_clear_pools()
@@ -917,9 +903,6 @@ class Worker {
             slot.buf.release_storage()
         }
         #end
-        this.spare_inputs.clear()
-        this.spare_outputs.clear()
-        this.empty_holders.clear()
         this.spare_input_objs.clear()
         this.spare_contexts.clear()
         this.spare_writers.clear()
@@ -1051,30 +1034,6 @@ class Worker {
             if since > 0 && (!isset(victim) || since < victim.idle_since) : victim = connection
         }
         return victim
-    }
-
-    // Moves the storage of the empty `buffer` into `spares`, leaving it the smallest storage
-    fn give_buffer(buffer: ByteBuffer, spares: Array[ByteBuffer], max_size: uint (0)) {
-        if buffer.length > 0 || buffer.size <= PARKED_BUFFER_SIZE : return
-        if max_size > 0 && buffer.size > max_size {
-            buffer.release_storage()
-            return
-        }
-        let holder = this.empty_holders.pop_last() !? ByteBuffer.new(0)
-        holder.swap(buffer)
-        // Enough for the connections that are busy at once; storage past that is let go
-        if spares.length < SPARE_BUFFERS : spares.append(holder)
-    }
-
-    // Gives `buffer` storage from `spares`, or new storage of `size` when there is none
-    fn take_buffer(buffer: ByteBuffer, spares: Array[ByteBuffer], size: uint) {
-        if buffer.size > PARKED_BUFFER_SIZE : return
-        let holder = spares.pop_last() ! {
-            buffer.ensure_capacity(size)
-            return
-        }
-        buffer.swap(holder)
-        this.empty_holders.append(holder)
     }
 
     fn take_input_obj(size: uint) ByteBuffer {
@@ -1247,12 +1206,31 @@ class Worker {
         #end
     }
 
+    fn epoll_register_park(connection: Connection, keep_signaled: bool) bool $inline {
+        if !connection.polled && !this.ensure_epoll() : return false
+        if connection.input_signaled || isset(connection.netcon.ssl) {
+            let entry = ext.libc_pollfd { fd: connection.fd, events: ext.POLLIN.to(i16), revents: 0 }
+            if ext.poll(@ref(entry), 1, 0) != 0 {
+                connection.input_signaled = keep_signaled
+                return false
+            }
+            connection.input_signaled = false
+        }
+        if !connection.polled {
+            let events: u32 = io.EPOLLIN | io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP | io.EPOLLET
+            if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, connection.fd, events, connection.slot) != 0 : return false
+            connection.polled = true
+        }
+        return true
+    }
+
     // Re-parks a connection that is already in `parked_list` without unlink/link or pool churn.
     fn repark_inline(connection: Connection, now: uint, force_park: bool (false)) bool {
         if this.server.stopping != 0 || !this.parking : return false
         if !force_park && !connection.can_park() : return false
         let ssl = connection.netcon.ssl
         if isset(ssl) && ssl.has_pending() : return false
+        let parked_uring = false
         #if URING
         if this.wants_uring_park(connection) {
             if connection.input_signaled : return false
@@ -1264,38 +1242,12 @@ class Worker {
                 connection.polled = true
                 connection.uring_polled = true
             }
-        } else {
-            if connection.input_signaled || isset(ssl) {
-                let entry = ext.libc_pollfd { fd: connection.fd, events: ext.POLLIN.to(i16), revents: 0 }
-                if ext.poll(@ref(entry), 1, 0) != 0 {
-                    connection.input_signaled = true
-                    return false
-                }
-                connection.input_signaled = false
-            }
-            if !connection.polled {
-                if !this.ensure_epoll() : return false
-                let events: u32 = io.EPOLLIN | io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP | io.EPOLLET
-                if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, connection.fd, events, connection.slot) != 0 : return false
-                connection.polled = true
-            }
-        }
-        #else
-        if connection.input_signaled || isset(ssl) {
-            let entry = ext.libc_pollfd { fd: connection.fd, events: ext.POLLIN.to(i16), revents: 0 }
-            if ext.poll(@ref(entry), 1, 0) != 0 {
-                connection.input_signaled = true
-                return false
-            }
-            connection.input_signaled = false
-        }
-        if !connection.polled {
-            if !this.ensure_epoll() : return false
-            let events: u32 = io.EPOLLIN | io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP | io.EPOLLET
-            if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, connection.fd, events, connection.slot) != 0 : return false
-            connection.polled = true
+            parked_uring = true
         }
         #end
+        if !parked_uring {
+            if !this.epoll_register_park(connection, true) : return false
+        }
         let timeout = connection.served ? this.server.idle_timeout_ms : this.server.header_timeout_ms
         let dl = timeout == 0 ? 0 : now.checked_add(timeout) !? uint.$max
         connection.head_started = 0
@@ -1377,11 +1329,9 @@ class Worker {
         self_coro.on_yield_arg = this.@cast(ptr)
 
         let req_t0: uint = this.rebalance_min_req_ns > 0 ? thread_cpu_ns() : 0
-        let path_str: ?String = null
         if isset(static_match) {
             if static_match.redirect {
                 let p = context.path.to_string()
-                path_str = p
                 let q = context.query_string.length == 0 ? "" : context.query_string.to_string()
                 res.send_response(Response.redirect(static_redirect_location(p, q), 301))
             } else : res.send_file_as(static_match.path, static_match.info, null, null, 200, static_match.cached, static_match.watched)
@@ -1406,7 +1356,7 @@ class Worker {
             } else {
                 let request = Request {
                     method: http_method_string(context.method)
-                    path: path_str ?? context.path.to_string()
+                    path: context.path.to_string()
                     header_data: context.header_data.length == 0 ? "" : context.header_data.to_string()
                     query_string: context.query_string.length == 0 ? "" : context.query_string.to_string()
                     body_data: context.body
@@ -1457,7 +1407,7 @@ class Worker {
                 this.watch_parked_yielded()
                 #end
             }
-            this.finish_inline_ws_upgrade(connection, input, context, res)
+            connection.finish_ws_upgrade(input, context, res)
             return true
         }
 
@@ -1484,13 +1434,7 @@ class Worker {
             return true
         }
         if !isset(connection.netcon.ssl) {
-            if connection.rebalance_seen_epoch != this.rebalance_epoch {
-                connection.rebalance_seen_epoch = this.rebalance_epoch
-                this.rebalance_active++
-            }
-            let heavy = req_t0 > 0 && !yielded && this.rebalance_finish_heavy(connection, req_t0)
-            this.rebalance_reqs++
-            this.maybe_check_rebalance()
+            let heavy = this.rebalance_record_req(connection, yielded ? 0 : req_t0)
             if this.rebalance_budget > 0 && (this.rebalance_min_req_ns == 0 || heavy) && connection.can_migrate() {
                 if connection.migrate() : return true
             }
@@ -1508,63 +1452,6 @@ class Worker {
         connection.woken = false
         this.ready.push_back(connection)
         return true
-    }
-
-    fn finish_inline_ws_upgrade(connection: Connection, input: ByteBuffer, context: Context, res: ResponseWriter) {
-        let server = this.server
-        let ws_handler = res.websocket_handler
-        if isset(ws_handler) {
-            res.websocket_handler = null
-            res.send_bytes(connection.netcon) ! {
-                connection.finish()
-                return
-            }
-            let deflate_bits = res.websocket_deflate_bits
-            let protocol = res.websocket_protocol
-            res.reset()
-            let leftover = context.parsed_index
-            let socket = WebSocket.from_server(connection.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
-            socket.async_worker = this
-            socket.deflate_level = server.websocket_compression_level
-            socket.deflate_min_size = server.websocket_compression_min_size
-            connection.release_body()
-            input.clear()
-            connection.release_io_state()
-            connection.active = false
-            ws_handler(socket)
-            socket.abandon()
-            connection.finish()
-            return
-        }
-        let ws_on_msg = res.websocket_on_message
-        if isset(ws_on_msg) {
-            let ws_on_open = res.websocket_on_open
-            let ws_on_close = res.websocket_on_close
-            res.websocket_on_message = null
-            res.websocket_on_open = null
-            res.websocket_on_close = null
-            res.send_bytes(connection.netcon) ! {
-                connection.finish()
-                return
-            }
-            let deflate_bits = res.websocket_deflate_bits
-            let protocol = res.websocket_protocol
-            res.reset()
-            let leftover = context.parsed_index
-            let socket = WebSocket.from_server(connection.netcon, input.view(leftover, input.length - leftover), deflate_bits, protocol)
-            socket.async_worker = this
-            socket.deflate_level = server.websocket_compression_level
-            socket.deflate_min_size = server.websocket_compression_min_size
-            connection.release_body()
-            input.clear()
-            connection.release_io_state()
-            connection.ws = socket
-            connection.ws_on_message = ws_on_msg
-            connection.ws_on_close = ws_on_close
-            connection.active = false
-            if isset(ws_on_open) : ws_on_open(socket)
-            connection.serve_ws()
-        }
     }
 
     fn detach_inline_http_conn() {
@@ -1649,11 +1536,9 @@ class Worker {
     // input that arrives while it is busy shows up as `input_signaled` instead
     fn park(connection: Connection) bool {
         let fd = connection.fd
+        let parked_uring = false
         #if URING
-        let use_uring = connection.netcon.direct
-            || (this.uring_ws && isset(connection.ws) && !isset(connection.netcon.ssl))
-            || (this.uring_tls && !isset(connection.ws) && (!isset(connection.netcon.ssl) || connection.netcon.ssl_is_tls13()))
-        if use_uring {
+        if this.wants_uring_park(connection) {
             // Checking through the ring would yield while the connection counts as parked, and
             // a wake meanwhile would serve it twice: it reads on its coroutine instead
             if connection.input_signaled {
@@ -1676,29 +1561,39 @@ class Worker {
                 connection.polled = true
                 connection.uring_polled = true
             }
-            if !connection.in_parked_list {
-                this.unlink(connection)
-                this.link(connection, true)
-            }
-            return true
+            parked_uring = true
         }
         #end
-        if !this.ensure_epoll() : return false
-        if connection.input_signaled || isset(connection.netcon.ssl) {
-            connection.input_signaled = false
-            let entry = ext.libc_pollfd { fd: fd, events: ext.POLLIN.to(i16), revents: 0 }
-            if ext.poll(@ref(entry), 1, 0) != 0 : return false
-        }
-        if !connection.polled {
-            let events: u32 = io.EPOLLIN | io.EPOLLRDHUP | io.EPOLLERR | io.EPOLLHUP | io.EPOLLET
-            if io.epoll_change(this.epoll_fd, io.EPOLL_CTL_ADD, fd, events, connection.slot) != 0 : return false
-            connection.polled = true
-        }
+        if !parked_uring && !this.epoll_register_park(connection, false) : return false
         if !connection.in_parked_list {
             this.unlink(connection)
             this.link(connection, true)
         }
         return true
+    }
+
+    fn transfer_inline_input(connection: Connection, inp: ByteBuffer) {
+        @unsafe
+        let c_in = connection.take_input(inp.length)
+        c_in.reserve(inp.length)
+        mem.copy_bytes(inp.data, c_in.view_spare(inp.length).data, inp.length)
+        c_in.skip(inp.length)
+        connection.recv_bytes = inp.length
+        inp.clear()
+    }
+
+    fn finish_watch_batch(woken: uint, inline_served: uint, ws_woke: uint, now: uint) {
+        if woken > 0 || this.ready.length > 0 : this.dispatch_ready()
+        if now > 0 : this.check_rebalance_at(now)
+        let total_woken = woken + inline_served
+        if total_woken > 0 && ws_woke == 0 : this.batch_wait(total_woken, now)
+    }
+
+    fn wake_idle_servers() {
+        while true {
+            let idle = this.idle_servers.pop_last() ! break
+            coro.schedule(idle)
+        }
     }
 
     // Wakes parked connections as their descriptors become readable, on its own coroutine;
@@ -1774,24 +1669,14 @@ class Worker {
                             continue
                         }
                         // Incomplete/pipelined/close/body request: transfer read bytes and wake serve_loop
-                        let c_in = connection.take_input(inp.length)
-                        c_in.reserve(inp.length)
-                        mem.copy_bytes(inp.data, c_in.view_spare(inp.length).data, inp.length)
-                        c_in.skip(inp.length)
-                        connection.recv_bytes = inp.length
-                        inp.clear()
+                        this.transfer_inline_input(connection, inp)
                     }
                 }
                 if isset(connection.ws) : ws_woke++
                 woken++
                 this.wake(connection, now)
             }
-            if woken > 0 || this.ready.length > 0 {
-                this.dispatch_ready()
-            }
-            if now > 0 : this.check_rebalance_at(now)
-            let total_woken = woken + inline_served
-            if total_woken > 0 && ws_woke == 0 : this.batch_wait(total_woken, now)
+            this.finish_watch_batch(woken, inline_served, ws_woke, now)
         }
         if my_gen == this.watch_parked_gen {
             if this.watch_efd >= 0 {
@@ -1801,10 +1686,7 @@ class Worker {
             io.close(this.epoll_fd) ! {}
             this.epoll_fd = -1
             // The worker ended: the waiting serving coroutines end too
-            while true {
-                let idle = this.idle_servers.pop_last() ! break
-                coro.schedule(idle)
-            }
+            this.wake_idle_servers()
         }
     }
 
@@ -1829,64 +1711,54 @@ class Worker {
         return next
     }
 
-    fn submit_ws_send_frame(ws: WebSocket, first: u8, data: local &[u8]) bool {
+    fn submit_ws_send_slot(ws: WebSocket, id: uint, slot: WsSendSlot, restore_src: ?ByteBuffer) bool $inline {
         @unsafe
+        let buf = slot.buf
+        slot.ws = ws
+        let ring: uint = ws.con.direct ? ws.con.direct_ring : 0
+        if io.send_async(ring, ws.con.fd, ws.con.direct, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
+            return true
+        }
+        slot.ws = null
+        if isset(restore_src) {
+            restore_src.swap(buf)
+            buf.clear()
+            ws_give_buf(buf)
+        } else {
+            buf.clear()
+            if buf.size > 4096 || this.free_ws_sends.length >= 2048 : ws_give_buf(buf)
+        }
+        this.free_ws_sends.append(id)
+        return false
+    }
+
+    fn submit_ws_send_frame(ws: WebSocket, first: u8, data: local &[u8]) bool {
         let id = this.take_ws_send_slot() ?! return false
         let slot = this.ws_sends.get(id) ! return false
         let buf = slot.buf
         buf.clear()
         if buf.size < data.length + 10 : ws_take_buf(buf, data.length + 10)
         websocket_append_unmasked(buf, first, data)
-        slot.ws = ws
-        let ring: uint = ws.con.direct ? ws.con.direct_ring : 0
-        if io.send_async(ring, ws.con.fd, ws.con.direct, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
-            return true
-        }
-        slot.ws = null
-        buf.clear()
-        if buf.size > 4096 || this.free_ws_sends.length >= 2048 : ws_give_buf(buf)
-        this.free_ws_sends.append(id)
-        return false
+        return this.submit_ws_send_slot(ws, id, slot, null)
     }
 
     fn submit_ws_send_parts(ws: WebSocket, parts: local &[local &[u8]], total: uint) bool {
-        @unsafe
         let id = this.take_ws_send_slot() ?! return false
         let slot = this.ws_sends.get(id) ! return false
         let buf = slot.buf
         buf.clear()
         if buf.size < total : ws_take_buf(buf, total)
         each parts as part : buf.write(part)
-        slot.ws = ws
-        let ring: uint = ws.con.direct ? ws.con.direct_ring : 0
-        if io.send_async(ring, ws.con.fd, ws.con.direct, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
-            return true
-        }
-        slot.ws = null
-        buf.clear()
-        if buf.size > 4096 || this.free_ws_sends.length >= 2048 : ws_give_buf(buf)
-        this.free_ws_sends.append(id)
-        return false
+        return this.submit_ws_send_slot(ws, id, slot, null)
     }
 
     fn submit_ws_send_buf(ws: WebSocket, src: ByteBuffer) bool {
-        @unsafe
         let id = this.take_ws_send_slot() ?! return false
         let slot = this.ws_sends.get(id) ! return false
         let buf = slot.buf
         buf.clear()
         buf.swap(src)
-        slot.ws = ws
-        let ring: uint = ws.con.direct ? ws.con.direct_ring : 0
-        if io.send_async(ring, ws.con.fd, ws.con.direct, buf.data, buf.length.to(u32), this.ws_send_payload(id)) {
-            return true
-        }
-        slot.ws = null
-        src.swap(buf)
-        buf.clear()
-        ws_give_buf(buf)
-        this.free_ws_sends.append(id)
-        return false
+        return this.submit_ws_send_slot(ws, id, slot, src)
     }
 
     fn finish_ws_send(send_id: uint, res: i32) {
@@ -2171,12 +2043,7 @@ class Worker {
                                 idx++
                                 continue
                             }
-                            let c_in = connection.take_input(inp.length)
-                            c_in.reserve(inp.length)
-                            mem.copy_bytes(inp.data, c_in.view_spare(inp.length).data, inp.length)
-                            c_in.skip(inp.length)
-                            connection.recv_bytes = inp.length
-                            inp.clear()
+                            this.transfer_inline_input(connection, inp)
                         }
                         if now == 0 : now = time.mono_ms()
                         woken++
@@ -2210,19 +2077,9 @@ class Worker {
             }
             events.clear()
             io.grow_recv_buffers()
-            if woken > 0 {
-                this.dispatch_ready()
-            }
-            if now > 0 : this.check_rebalance_at(now)
-            let total_woken = woken + inline_served
-            if total_woken > 0 && ws_woke == 0 : this.batch_wait(total_woken, now)
+            this.finish_watch_batch(woken, inline_served, ws_woke, now)
         }
-        if my_gen == this.watch_gen {
-            while true {
-                let idle = this.idle_servers.pop_last() ! break
-                coro.schedule(idle)
-            }
-        }
+        if my_gen == this.watch_gen : this.wake_idle_servers()
     }
 
     // Copies what the armed receive of a parked connection got into its input, so the buffer
@@ -2775,6 +2632,23 @@ class Worker {
         this.maybe_rebalance(now)
     }
 
+    fn rebalance_record_req(conn: Connection, req_t0: uint) bool $inline {
+        if conn.rebalance_seen_epoch != this.rebalance_epoch {
+            conn.rebalance_seen_epoch = this.rebalance_epoch
+            this.rebalance_active++
+        }
+        let heavy = req_t0 > 0 && this.rebalance_finish_heavy(conn, req_t0)
+        this.rebalance_reqs++
+        this.maybe_check_rebalance()
+        return heavy
+    }
+
+    fn reset_rebalance_shed() {
+        this.rebalance_budget = 0
+        this.rebalance_min_req_ns = 0
+        this.rebalance_over_streak = 0
+    }
+
     fn maybe_rebalance(now: uint) {
         let slot = this.balance_slot ?! return
         let interval: uint = REBALANCE_INTERVAL_MS
@@ -2803,9 +2677,7 @@ class Worker {
             each this.balance_slots as s, i {
                 this.rebalance_peer_cpu.set(i, s.total_cpu_ns) _
             }
-            this.rebalance_budget = 0
-            this.rebalance_min_req_ns = 0
-            this.rebalance_over_streak = 0
+            this.reset_rebalance_shed()
             return
         }
 
@@ -2829,9 +2701,7 @@ class Worker {
         }
 
         if this.server.stopping != 0 {
-            this.rebalance_budget = 0
-            this.rebalance_min_req_ns = 0
-            this.rebalance_over_streak = 0
+            this.reset_rebalance_shed()
             return
         }
         let cooldown = interval * 2
@@ -2846,16 +2716,12 @@ class Worker {
         if test_min > 0 : min_util = test_min
         #end
         if util < min_util || active < 2 || n < 2 {
-            this.rebalance_budget = 0
-            this.rebalance_min_req_ns = 0
-            this.rebalance_over_streak = 0
+            this.reset_rebalance_shed()
             return
         }
         let avg_util = total_util / n
         if util * 2 <= avg_util * 3 {
-            this.rebalance_budget = 0
-            this.rebalance_min_req_ns = 0
-            this.rebalance_over_streak = 0
+            this.reset_rebalance_shed()
             return
         }
         this.rebalance_targets.clear()
@@ -2867,9 +2733,7 @@ class Worker {
             }
         }
         if this.rebalance_targets.length == 0 {
-            this.rebalance_budget = 0
-            this.rebalance_min_req_ns = 0
-            this.rebalance_over_streak = 0
+            this.reset_rebalance_shed()
             return
         }
 
@@ -2959,70 +2823,7 @@ class Worker {
         let netcon = net.TcpConnection.wrap_accepted(fd)
         netcon.set_timeouts(0, server.write_timeout_ms)
         netcon.min_write_rate = server.min_transfer_rate
-        let slot = this.free_slots.pop_last() !? this.parked.length
-        let pooled = this.spare_connections.pop_last() !? null
-        let http_con: Connection = @undefined
-        if isset(pooled) {
-            pooled.listener = listener
-            pooled.netcon = netcon
-            pooled.fd = fd
-            pooled.slot = slot
-            pooled.peer_address = net.SocketAddress {}
-            pooled.client_subject = null
-            pooled.client_certificate_sha256 = null
-            pooled.reserved_body_size = 0
-            pooled.peak_input_len = 0
-            pooled.input = null
-            pooled.context = null
-            pooled.res = null
-            pooled.head_started = 0
-            pooled.deadline_ms = 0
-            pooled.answer_pending = false
-            pooled.idle_since = 0
-            pooled.last_gap_ms = uint.$max
-            pooled.served = true
-            pooled.parked = false
-            pooled.woken = false
-            pooled.polled = false
-            pooled.uring_polled = false
-            pooled.recv_bytes = 0
-            pooled.input_signaled = false
-            pooled.in_parked_list = false
-            pooled.read_size = HEAD_READ_SIZE
-            pooled.active = false
-            pooled.deferred = false
-            pooled.deferred_flush = false
-            pooled.deferred_close_after = false
-            pooled.deferred_raw_out = null
-            pooled.rejected = false
-            pooled.finished = false
-            pooled.list_index = 0
-            pooled.body_window_start = 0
-            pooled.body_window_bytes = 0
-            pooled.h2 = null
-            pooled.ws = null
-            pooled.ws_on_message = null
-            pooled.ws_on_close = null
-            pooled.rebalance_seen_epoch = 0
-            pooled.rebalance_heavy_epoch = 0
-            http_con = pooled
-        } else {
-            http_con = Connection {
-                worker: this,
-                listener: listener,
-                netcon: netcon,
-                fd: fd,
-                slot: slot,
-                served: true,
-            }
-        }
-        if slot == this.parked.length {
-            this.parked.append(http_con)
-            this.slot_gens.append(0)
-        } else {
-            this.parked.set(slot, http_con) _
-        }
-        this.add_client(http_con)
+        let http_con = this.take_connection(netcon, listener, false, true)
         http_con.init_plain()
         if this.parking && http_con.park() : return
         co http_con.handle()

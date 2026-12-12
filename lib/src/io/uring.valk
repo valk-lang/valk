@@ -12,6 +12,7 @@ global uring_error: i32
 
 class URing {
     inst: *ext.io_uring
+    unsubmitted: uint (0)
     recv: ?RecvBuffers (null)
     // Unmapped only after the ring is gone, the kernel may still fill a buffer until then
     recv_memory: ?ptr (null)
@@ -49,6 +50,17 @@ value IORING_SETUP_TASKRUN_FLAG (512)
 value IORING_SETUP_SINGLE_ISSUER (4096)
 value IORING_SETUP_DEFER_TASKRUN (8192)
 
+fn try_init_ring(inst: *ext.io_uring, sq: u32, cq: u32, flags: u32) i32 {
+    @unsafe
+    let params: [u32 x 30] = @undefined
+    mem.clear_bytes(@ref(params).@cast(ptr), 120)
+    params[1] = cq
+    params[2] = flags
+    let err = ext.io_uring_queue_init_params(sq, inst, @ref(params).@cast(ptr))
+    if err >= 0 : uring_features = params[5]
+    return err
+}
+
 // The ring of this thread. Ring memory counts against the locked-memory
 // limit of the whole user, so a busy machine may only have room for a small
 // ring, or for none at all.
@@ -72,30 +84,11 @@ fn uring() *ext.io_uring !IoError {
     // Rings count against the user's locked-memory limit, which every program of the user
     // shares. Submissions go out in batches of at most 128, so 256 entries are enough; the
     // completion queue stays large for many connections that finish at once
-    let params: [u32 x 30] = @undefined
-    mem.clear_bytes(@ref(params).@cast(ptr), 120)
-    params[1] = 16384
-    params[2] = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG
-    let err = ext.io_uring_queue_init_params(512, inst, @ref(params).@cast(ptr))
-    if err < 0 {
-        mem.clear_bytes(@ref(params).@cast(ptr), 120)
-        params[1] = 4096
-        params[2] = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG
-        err = ext.io_uring_queue_init_params(512, inst, @ref(params).@cast(ptr))
-    }
-    if err < 0 {
-        mem.clear_bytes(@ref(params).@cast(ptr), 120)
-        params[1] = 2048
-        params[2] = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG
-        err = ext.io_uring_queue_init_params(256, inst, @ref(params).@cast(ptr))
-    }
-    if err < 0 {
-        mem.clear_bytes(@ref(params).@cast(ptr), 120)
-        params[1] = 2048
-        params[2] = IORING_SETUP_CQSIZE
-        err = ext.io_uring_queue_init_params(256, inst, @ref(params).@cast(ptr))
-    }
-    if err >= 0 : uring_features = params[5]
+    let defer_flags: u32 = IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG
+    let err = try_init_ring(inst, 512, 16384, defer_flags)
+    if err < 0 : err = try_init_ring(inst, 512, 4096, defer_flags)
+    if err < 0 : err = try_init_ring(inst, 256, 2048, defer_flags)
+    if err < 0 : err = try_init_ring(inst, 256, 2048, IORING_SETUP_CQSIZE)
     if err < 0 : err = ext.io_uring_queue_init(64, inst, 0)
     if err < 0 {
         mem.free(inst)
@@ -398,32 +391,7 @@ fn is_side_event(user_data: u64) bool {
 value DIRECT_RINGS_MAX (16)
 value EFD_CLOEXEC (0x80000)
 
-class ExtraRing {
-    inst: *ext.io_uring
-    unsubmitted: uint (0)
-    recv: ?RecvBuffers (null)
-    recv_memory: ?ptr (null)
-    closed: bool (false)
-
-    fn close() {
-        @unsafe
-        if this.closed : return
-        this.closed = true
-        ext.io_uring_queue_exit(this.inst)
-        mem.free(this.inst)
-        let memory = this.recv_memory
-        if isset(memory) {
-            this.recv_memory = null
-            ext.munmap(memory, RECV_MEMORY_SIZE)
-        }
-    }
-
-    fn gc_free() {
-        this.close()
-    }
-}
-
-global extra_rings: Array[ExtraRing] (.{})
+global extra_rings: Array[URing] (.{})
 global extra_efd: i32 (-1)
 global extra_efd_count: ?ptr (null)
 
@@ -455,7 +423,7 @@ fn add_direct_ring() uint {
         mem.free(inst)
         return 0
     }
-    let ring = ExtraRing { inst: inst }
+    let ring = URing { inst: inst }
     if !register_files_sparse(inst, size) : return 0
     let buffers = recv_buffers(inst) ?! return 0
     ring.recv_memory = buffers.memory
@@ -500,7 +468,7 @@ fn linked_sqe_on(coro: ?coro.Coro, index: uint) *ext.io_uring_sqe !IoError {
     return entry
 }
 
-fn submit_extra(extra: ExtraRing) uint {
+fn submit_extra(extra: URing) uint {
     let submitted = submit_ring(extra.inst)
     extra.unsubmitted = sq_unsubmitted(extra.inst)
     return submitted
@@ -548,7 +516,7 @@ fn install_fixed_fd(index: uint, slot: i32) i32 {
     let entry = sqe_on(c, index) ! return -1
     io_uring_prep_rw(ext.IORING_OP.FIXED_FD_INSTALL, entry, slot, null, 0, 0)
     entry.flags = IOSQE_FIXED_FILE.to(u8)
-    coro.yield()
+    c.yield()
     let res = c.completion_res
     if res == 0 - ext.EINVAL || res == 0 - ext.EOPNOTSUPP {
         uring_fixed_fd_install = false
@@ -684,7 +652,7 @@ fn uring_flush_space(ring: *ext.io_uring, needed: uint) {
     }
 }
 
-fn extra_flush_space(extra: ExtraRing, needed: uint) {
+fn extra_flush_space(extra: URing, needed: uint) {
     if extra.unsubmitted + needed <= 128 && sq_space_left(extra.inst) >= needed : return
     submit_extra(extra)
     while sq_space_left(extra.inst) < needed {
@@ -699,8 +667,8 @@ fn extra_flush_space(extra: ExtraRing, needed: uint) {
 // last occupied that slot, under this coroutine's id. Room is kept for a
 // second entry so that a linked timeout (see `link_timeout`) is never split
 // from its operation by a flush in between.
-fn sqe(coro: ?coro.Coro, ring: ?*ext.io_uring (null)) *ext.io_uring_sqe !IoError {
-    if !isset(ring) : ring = uring() !>
+fn sqe(coro: ?coro.Coro) *ext.io_uring_sqe !IoError {
+    let ring = uring() !>
     uring_flush_space(ring, 2)
     if sq_space_left(ring) < 2 : throw .os
     return take_sqe(coro, ring) !>
@@ -708,9 +676,8 @@ fn sqe(coro: ?coro.Coro, ring: ?*ext.io_uring (null)) *ext.io_uring_sqe !IoError
 
 // The entry linked to one taken by `sqe` just before; never submits, so the
 // pair stays in one batch
-fn linked_sqe(coro: ?coro.Coro, ring: ?*ext.io_uring (null)) *ext.io_uring_sqe !IoError {
-    if !isset(ring) : ring = uring() !>
-    return take_sqe(coro, ring) !>
+fn linked_sqe(coro: ?coro.Coro) *ext.io_uring_sqe !IoError {
+    return take_sqe(coro, uring() !>) !>
 }
 
 fn take_sqe(coro: ?coro.Coro, ring: *ext.io_uring) *ext.io_uring_sqe !IoError {
@@ -854,7 +821,7 @@ fn io_uring_prep_send(sqe: *ext.io_uring_sqe, fd: i32, buf: ptr, nbytes: u32, fl
 fn io_uring_prep_poll_add(sqe: *ext.io_uring_sqe, fd: i32, poll_mask: u32) {
     @unsafe
     io_uring_prep_rw(ext.IORING_OP.POLL_ADD, sqe, fd, null, 0, 0)
-    sqe.rw_flags = io_uring_prep_poll_mask(poll_mask)
+    sqe.rw_flags = poll_mask
 }
 fn io_uring_prep_link_timeout(sqe: *ext.io_uring_sqe, ts: local &kernel_timespec, flags: u32) {
     @unsafe
@@ -879,10 +846,6 @@ fn link_timeout(coro: coro.Coro, operation: *ext.io_uring_sqe, timeout_ms: uint,
     }
     io_uring_prep_link_timeout(timeout, &coro.timeout_ts, 0)
     timeout.user_data = timeout.user_data | 1
-}
-
-fn io_uring_prep_poll_mask(poll_mask: u32) u32 {
-    return poll_mask
 }
 
 fn io_uring_wait_cqe_nr(ring: *ext.io_uring, cqe_ptr: *?*ext.io_uring_cqe, wait_nr: u32) i32 {

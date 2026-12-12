@@ -161,10 +161,8 @@ class H2Session {
         return isset(buf) ? buf.length : this.output.length * 16
     }
 
-    fn write_raw_header(buf: ByteBuffer, kind: u8, flags: u8, stream: u32, len: uint) $inline {
-        h2_ensure_out_cap(buf, buf.length + 9 + len)
-        let dst = buf.data
-        let p = buf.length
+    fn write_frame_header_at(dst: ptr, p: uint, kind: u8, flags: u8, stream: u32, len: uint) $inline {
+        @unsafe
         @ptrv(dst, u8, p) = (len >> 16).to(u8)
         @ptrv(dst, u8, p + 1) = (len >> 8).to(u8)
         @ptrv(dst, u8, p + 2) = len.to(u8)
@@ -174,6 +172,12 @@ class H2Session {
         @ptrv(dst, u8, p + 6) = (stream >> 16).to(u8)
         @ptrv(dst, u8, p + 7) = (stream >> 8).to(u8)
         @ptrv(dst, u8, p + 8) = stream.to(u8)
+    }
+
+    fn write_raw_header(buf: ByteBuffer, kind: u8, flags: u8, stream: u32, len: uint) $inline {
+        @unsafe
+        h2_ensure_out_cap(buf, buf.length + 9 + len)
+        this.write_frame_header_at(buf.data, buf.length, kind, flags, stream, len)
         buf.skip(9)
     }
 
@@ -190,18 +194,11 @@ class H2Session {
     fn emit_u32_frame(kind: u8, flags: u8, stream: u32, value: u32) {
         let buf = this.out_buf
         if isset(buf) {
+            @unsafe
             h2_ensure_out_cap(buf, buf.length + 13)
             let dst = buf.data
             let p = buf.length
-            @ptrv(dst, u8, p) = 0
-            @ptrv(dst, u8, p + 1) = 0
-            @ptrv(dst, u8, p + 2) = 4
-            @ptrv(dst, u8, p + 3) = kind
-            @ptrv(dst, u8, p + 4) = flags
-            @ptrv(dst, u8, p + 5) = (stream >> 24).to(u8)
-            @ptrv(dst, u8, p + 6) = (stream >> 16).to(u8)
-            @ptrv(dst, u8, p + 7) = (stream >> 8).to(u8)
-            @ptrv(dst, u8, p + 8) = stream.to(u8)
+            this.write_frame_header_at(dst, p, kind, flags, stream, 4)
             @ptrv(dst, u8, p + 9) = (value >> 24).to(u8)
             @ptrv(dst, u8, p + 10) = (value >> 16).to(u8)
             @ptrv(dst, u8, p + 11) = (value >> 8).to(u8)
@@ -583,8 +580,12 @@ class H2Session {
         }
     }
 
-    fn send_headers(stream: H2Stream, fields: Array[HpackField], end_stream: bool, content_length: ?uint (null)) !H2Error {
+    fn send_header_block[const TRAILERS: bool](stream: H2Stream, fields: Array[HpackField], end_stream: bool, content_length: ?uint) !H2Error $inline {
+        #if TRAILERS
+        if stream.cancelled || stream.local_closed || !stream.headers_sent || stream.id > 0x7fffffff : throw .protocol
+        #else
         if stream.cancelled || stream.local_closed || stream.headers_sent || stream.id > 0x7fffffff : throw .protocol
+        #end
         let limit = this.peer.max_header_list_size.to(uint)
         if limit > 65_536 : limit = 65_536
         let buf = this.out_buf
@@ -598,68 +599,30 @@ class H2Session {
             }
             let block_len = buf.length - start_pos - 9
             if block_len <= this.peer.max_frame_size.to(uint) {
+                @unsafe
                 let flags: u8 = (end_stream ? 1 : 0) | 4
-                let dst = buf.data
-                @ptrv(dst, u8, start_pos) = (block_len >> 16).to(u8)
-                @ptrv(dst, u8, start_pos + 1) = (block_len >> 8).to(u8)
-                @ptrv(dst, u8, start_pos + 2) = block_len.to(u8)
-                @ptrv(dst, u8, start_pos + 3) = H2_HEADERS
-                @ptrv(dst, u8, start_pos + 4) = flags
-                @ptrv(dst, u8, start_pos + 5) = (stream.id >> 24).to(u8)
-                @ptrv(dst, u8, start_pos + 6) = (stream.id >> 16).to(u8)
-                @ptrv(dst, u8, start_pos + 7) = (stream.id >> 8).to(u8)
-                @ptrv(dst, u8, start_pos + 8) = stream.id.to(u8)
+                this.write_frame_header_at(buf.data, start_pos, H2_HEADERS, flags, stream.id, block_len)
             } else {
                 let block = buf.range(start_pos + 9, block_len)
                 buf.truncate(start_pos)
                 this.emit_header_frames(stream.id, block, end_stream)
             }
-            stream.headers_sent = true
-            if end_stream : this.close_local(stream)
-            return
+        } else {
+            let block = this.encoder.encode(fields, limit, content_length) !>
+            this.emit_header_frames(stream.id, block, end_stream)
         }
-        let block = this.encoder.encode(fields, limit, content_length) !>
-        this.emit_header_frames(stream.id, block, end_stream)
+        #if !TRAILERS
         stream.headers_sent = true
+        #end
         if end_stream : this.close_local(stream)
     }
 
+    fn send_headers(stream: H2Stream, fields: Array[HpackField], end_stream: bool, content_length: ?uint (null)) !H2Error {
+        this.send_header_block[false](stream, fields, end_stream, content_length) !>
+    }
+
     fn send_trailers(stream: H2Stream, fields: Array[HpackField]) !H2Error {
-        if stream.cancelled || stream.local_closed || !stream.headers_sent || stream.id > 0x7fffffff : throw .protocol
-        let limit = this.peer.max_header_list_size.to(uint)
-        if limit > 65_536 : limit = 65_536
-        let buf = this.out_buf
-        if isset(buf) {
-            let start_pos = buf.length
-            h2_ensure_out_cap(buf, start_pos + 128)
-            buf.skip(9)
-            this.encoder.encode_into(fields, limit, buf) ! {
-                buf.truncate(start_pos)
-                throw E
-            }
-            let block_len = buf.length - start_pos - 9
-            if block_len <= this.peer.max_frame_size.to(uint) {
-                let dst = buf.data
-                @ptrv(dst, u8, start_pos) = (block_len >> 16).to(u8)
-                @ptrv(dst, u8, start_pos + 1) = (block_len >> 8).to(u8)
-                @ptrv(dst, u8, start_pos + 2) = block_len.to(u8)
-                @ptrv(dst, u8, start_pos + 3) = H2_HEADERS
-                @ptrv(dst, u8, start_pos + 4) = 5
-                @ptrv(dst, u8, start_pos + 5) = (stream.id >> 24).to(u8)
-                @ptrv(dst, u8, start_pos + 6) = (stream.id >> 16).to(u8)
-                @ptrv(dst, u8, start_pos + 7) = (stream.id >> 8).to(u8)
-                @ptrv(dst, u8, start_pos + 8) = stream.id.to(u8)
-            } else {
-                let block = buf.range(start_pos + 9, block_len)
-                buf.truncate(start_pos)
-                this.emit_header_frames(stream.id, block, true)
-            }
-            this.close_local(stream)
-            return
-        }
-        let block = this.encoder.encode(fields, limit) !>
-        this.emit_header_frames(stream.id, block, true)
-        this.close_local(stream)
+        this.send_header_block[true](stream, fields, true, null) !>
     }
 
     fn close_local(stream: H2Stream) {

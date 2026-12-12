@@ -9903,7 +9903,7 @@ Nonzero when `__saved_mask` holds a mask saved by `sigsetjmp`.
 Signal mask saved by `sigsetjmp`.
 
 ```js
-// Mirrors glibc `struct addrinfo` on linux-x64; aliased as `libc_addrinfo` and `libc_addrinfo_fix`, used by `getaddrinfo` in `net`.
+// Mirrors glibc `struct addrinfo` on Linux; aliased as `libc_addrinfo` and `libc_addrinfo_fix`, used by `getaddrinfo` in `net`.
 + struct libc_gen_addrinfo {
     // The socket address.
     + ai_addr: *libc_gen_sockaddr
@@ -9926,7 +9926,7 @@ Signal mask saved by `sigsetjmp`.
 
 ### libc_gen_addrinfo
 
-Mirrors glibc `struct addrinfo` on linux-x64; aliased as `libc_addrinfo` and
+Mirrors glibc `struct addrinfo` on Linux; aliased as `libc_addrinfo` and
 `libc_addrinfo_fix`, used by `getaddrinfo` in `net`.
 
 #### ai_addr
@@ -9979,7 +9979,7 @@ Mirrors glibc `__sigset_t` (1024 signal bits); the saved mask in
 Signal bits, one per signal number.
 
 ```js
-// Mirrors glibc `struct dirent` on linux-x64; aliased as `libc_dirent`, returned by `readdir`.
+// Mirrors glibc `struct dirent` on Linux; aliased as `libc_dirent`, returned by `readdir`.
 + struct libc_gen_dirent {
     // Inode number.
     + d_ino: uint
@@ -9996,7 +9996,7 @@ Signal bits, one per signal number.
 
 ### libc_gen_dirent
 
-Mirrors glibc `struct dirent` on linux-x64; aliased as `libc_dirent`, returned
+Mirrors glibc `struct dirent` on Linux; aliased as `libc_dirent`, returned
 by `readdir`.
 
 #### d_ino
@@ -10020,7 +10020,7 @@ Length of this record in bytes.
 File type (`DT_*`), or `DT_UNKNOWN` when the file system does not say.
 
 ```js
-// Mirrors `struct pollfd` on linux-x64; aliased as `libc_pollfd`, passed to `poll`.
+// Mirrors `struct pollfd` on Linux; aliased as `libc_pollfd`, passed to `poll`.
 + struct libc_gen_pollfd {
     // Requested events (`POLLIN`, `POLLOUT`, ...).
     + events: i16
@@ -10033,7 +10033,7 @@ File type (`DT_*`), or `DT_UNKNOWN` when the file system does not say.
 
 ### libc_gen_pollfd
 
-Mirrors `struct pollfd` on linux-x64; aliased as `libc_pollfd`, passed to `poll`.
+Mirrors `struct pollfd` on Linux; aliased as `libc_pollfd`, passed to `poll`.
 
 #### events
 
@@ -10048,7 +10048,7 @@ File descriptor to watch; negative entries are ignored.
 Events that occurred, filled in by `poll`.
 
 ```js
-// Mirrors the generic `struct sockaddr` on linux-x64; aliased as `libc_sockaddr`.
+// Mirrors the generic `struct sockaddr` on Linux; aliased as `libc_sockaddr`.
 + struct libc_gen_sockaddr {
     // Family-specific address bytes.
     + sa_data: [i8 x 14]
@@ -10059,7 +10059,7 @@ Events that occurred, filled in by `poll`.
 
 ### libc_gen_sockaddr
 
-Mirrors the generic `struct sockaddr` on linux-x64; aliased as `libc_sockaddr`.
+Mirrors the generic `struct sockaddr` on Linux; aliased as `libc_sockaddr`.
 
 #### sa_data
 
@@ -10171,7 +10171,7 @@ Size in bytes (for a symlink: length of the target path).
 Owner user ID.
 
 ```js
-// Mirrors `struct timespec` on linux-x64; aliased as `libc_timespec`.
+// Mirrors `struct timespec` on Linux; aliased as `libc_timespec`.
 + struct libc_gen_timespec {
     // Nanoseconds, 0 to 999,999,999.
     + tv_nsec: int
@@ -10182,7 +10182,7 @@ Owner user ID.
 
 ### libc_gen_timespec
 
-Mirrors `struct timespec` on linux-x64; aliased as `libc_timespec`.
+Mirrors `struct timespec` on Linux; aliased as `libc_timespec`.
 
 #### tv_nsec
 
@@ -10193,7 +10193,7 @@ Nanoseconds, 0 to 999,999,999.
 Whole seconds.
 
 ```js
-// Mirrors `struct timeval` on linux-x64; aliased as `libc_timeval`.
+// Mirrors `struct timeval` on Linux; aliased as `libc_timeval`.
 + struct libc_gen_timeval {
     // Whole seconds.
     + tv_sec: int
@@ -10204,7 +10204,7 @@ Whole seconds.
 
 ### libc_gen_timeval
 
-Mirrors `struct timeval` on linux-x64; aliased as `libc_timeval`.
+Mirrors `struct timeval` on Linux; aliased as `libc_timeval`.
 
 #### tv_sec
 

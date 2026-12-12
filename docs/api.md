@@ -2935,7 +2935,7 @@ alias pid_t for i32
 ```
 
 ```js
-// Mirrors glibc `struct addrinfo` on linux-x64; aliased as `libc_addrinfo` and `libc_addrinfo_fix`, used by `getaddrinfo` in `net`.
+// Mirrors glibc `struct addrinfo` on Linux; aliased as `libc_addrinfo` and `libc_addrinfo_fix`, used by `getaddrinfo` in `net`.
 + struct libc_gen_addrinfo {
     // The socket address.
     + ai_addr: *libc_gen_sockaddr
@@ -2965,7 +2965,7 @@ alias pid_t for i32
 ```
 
 ```js
-// Mirrors glibc `struct dirent` on linux-x64; aliased as `libc_dirent`, returned by `readdir`.
+// Mirrors glibc `struct dirent` on Linux; aliased as `libc_dirent`, returned by `readdir`.
 + struct libc_gen_dirent {
     // Inode number.
     + d_ino: uint
@@ -2981,7 +2981,7 @@ alias pid_t for i32
 ```
 
 ```js
-// Mirrors `struct pollfd` on linux-x64; aliased as `libc_pollfd`, passed to `poll`.
+// Mirrors `struct pollfd` on Linux; aliased as `libc_pollfd`, passed to `poll`.
 + struct libc_gen_pollfd {
     // Requested events (`POLLIN`, `POLLOUT`, ...).
     + events: i16
@@ -2993,7 +2993,7 @@ alias pid_t for i32
 ```
 
 ```js
-// Mirrors the generic `struct sockaddr` on linux-x64; aliased as `libc_sockaddr`.
+// Mirrors the generic `struct sockaddr` on Linux; aliased as `libc_sockaddr`.
 + struct libc_gen_sockaddr {
     // Family-specific address bytes.
     + sa_data: [i8 x 14]
@@ -3039,7 +3039,7 @@ alias pid_t for i32
 ```
 
 ```js
-// Mirrors `struct timespec` on linux-x64; aliased as `libc_timespec`.
+// Mirrors `struct timespec` on Linux; aliased as `libc_timespec`.
 + struct libc_gen_timespec {
     // Nanoseconds, 0 to 999,999,999.
     + tv_nsec: int
@@ -3049,7 +3049,7 @@ alias pid_t for i32
 ```
 
 ```js
-// Mirrors `struct timeval` on linux-x64; aliased as `libc_timeval`.
+// Mirrors `struct timeval` on Linux; aliased as `libc_timeval`.
 + struct libc_gen_timeval {
     // Whole seconds.
     + tv_sec: int

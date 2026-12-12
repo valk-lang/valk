@@ -5,7 +5,6 @@ use ext
 use crypto
 use core
 use mem
-use time
 
 value QUIC_RX_BATCH (32)
 value QUIC_RX_SLOT_SIZE (16_384)
@@ -14,32 +13,7 @@ value QUIC_TX_SLOT_SIZE (1500)
 value QUIC_GSO_BUF_SIZE (65_536)
 
 #if OS == "linux"
-value QUIC_SOL_UDP (17)
-value QUIC_UDP_SEGMENT (103)
 value QUIC_UDP_GRO (104)
-
-struct QuicIovec {
-    iov_base: ?ptr (null)
-    iov_len: uint (0)
-}
-
-struct QuicMsghdr {
-    msg_name: ?ptr (null)
-    msg_namelen: u32 (0)
-    pad0: u32 (0)
-    msg_iov: ?ptr (null)
-    msg_iovlen: uint (0)
-    msg_control: ?ptr (null)
-    msg_controllen: uint (0)
-    msg_flags: i32 (0)
-    pad1: i32 (0)
-}
-
-struct QuicMmsghdr {
-    msg_hdr: QuicMsghdr (.{})
-    msg_len: u32 (0)
-    pad: u32 (0)
-}
 #end
 
 #if OS == "win"
@@ -76,7 +50,7 @@ class QuicListener {
         ext.setsockopt(fd, ext.SOL_SOCKET, ext.SO_SNDBUF, @ref(buf_sz), size_of(i32))
         #if OS == "linux"
         let one: i32 = 1
-        ext.setsockopt(fd, QUIC_SOL_UDP, QUIC_UDP_GRO, @ref(one), size_of(i32))
+        ext.setsockopt(fd, SOL_UDP, QUIC_UDP_GRO, @ref(one), size_of(i32))
         #end
         return SELF {
             context: context,
@@ -111,7 +85,6 @@ class QuicEndpoint {
     dirty_conns: Array[QuicConn] (.new(32))
     flush_scratch: Array[QuicConn] (.new(32))
     new_conns: Array[QuicConn] (.new(16))
-    buf_pool: Array[ByteBuffer] (.new(64))
     stream_pool: Array[QuicStream] (.new(128))
 
     // Pre-allocated I/O buffers (freed on close/gc_free)
@@ -130,10 +103,10 @@ class QuicEndpoint {
     #if OS == "linux"
     rx_addrs: ByteBuffer (.new(QUIC_RX_BATCH * 28))
     rx_cmsgs: ByteBuffer (.new(QUIC_RX_BATCH * 64))
-    rx_iovs: [QuicIovec x 32] ({ QuicIovec {} ... })
-    rx_msgs: [QuicMmsghdr x 32] ({ QuicMmsghdr {} ... })
-    tx_iovs: [QuicIovec x 64] ({ QuicIovec {} ... })
-    tx_msgs: [QuicMmsghdr x 64] ({ QuicMmsghdr {} ... })
+    rx_iovs: [IoVec x 32] ({ IoVec {} ... })
+    rx_msgs: [MMsgHdr x 32] ({ MMsgHdr {} ... })
+    tx_iovs: [IoVec x 64] ({ IoVec {} ... })
+    tx_msgs: [MMsgHdr x 64] ({ MMsgHdr {} ... })
     #end
 
     static fn new(listener: atomic QuicListener, max_connections: uint (0)) SELF {
@@ -160,18 +133,6 @@ class QuicEndpoint {
         z = z ^ (z >> 31)
         if z == 0 : z = 1
         return z
-    }
-
-    fn take_buf(min_cap: uint) ByteBuffer {
-        let buf = this.buf_pool.pop_last() !? ByteBuffer.new(min_cap)
-        buf.clear()
-        return buf
-    }
-
-    fn give_buf(buf: ByteBuffer) {
-        buf.clear()
-        if buf.size > 65_536 : buf.shrink_capacity(4096)
-        if this.buf_pool.length < 256 : this.buf_pool.append(buf)
     }
 
     fn take_stream(id: u64, conn: QuicConn, recv_max: u64, send_max: u64) QuicStream {
@@ -205,7 +166,6 @@ class QuicEndpoint {
             st.send_retrans = null
             st.need_max_stream_data = false
             st.in_send_queue = false
-            st.app_accepted = false
             st.app_done = false
             st.has_partial_app = false
             st.closed = false
@@ -214,14 +174,20 @@ class QuicEndpoint {
         return QuicStream {
             id: id,
             conn: conn,
-            recv_buf: this.take_buf(256),
-            send_hdr: this.take_buf(256),
+            recv_buf: ByteBuffer.new(256),
+            send_hdr: ByteBuffer.new(256),
             recv_max_data: recv_max,
             send_max_data: send_max
         }
     }
 
     fn give_stream(st: QuicStream) {
+        st.closed = true
+        st.send_body = ""
+        st.send_tail = null
+        st.send_retrans = null
+        st.send_acked_ranges = null
+        st.recv_ooo = null
         st.recv_buf.clear()
         if st.recv_buf.size > 65_536 : st.recv_buf.shrink_capacity(4096)
         st.send_hdr.clear()
@@ -255,17 +221,17 @@ class QuicEndpoint {
         let cmsg_base = this.rx_cmsgs.data
         let i: uint = 0
         while i < QUIC_RX_BATCH {
-            this.rx_iovs[i].iov_base = rx_base.@offset(i * QUIC_RX_SLOT_SIZE)
-            this.rx_iovs[i].iov_len = QUIC_RX_SLOT_SIZE
-            let hdr = @ref(this.rx_msgs[i].msg_hdr)
-            hdr.msg_name = addr_base.@offset(i * 28)
-            hdr.msg_namelen = 28
-            hdr.msg_iov = @ref(this.rx_iovs[i]).@cast(ptr)
-            hdr.msg_iovlen = 1
-            hdr.msg_control = cmsg_base.@offset(i * 64)
-            hdr.msg_controllen = 64
-            hdr.msg_flags = 0
-            this.rx_msgs[i].msg_len = 0
+            this.rx_iovs[i].base = rx_base.@offset(i * QUIC_RX_SLOT_SIZE)
+            this.rx_iovs[i].length = QUIC_RX_SLOT_SIZE
+            let hdr = @ref(this.rx_msgs[i].hdr)
+            hdr.name = addr_base.@offset(i * 28)
+            hdr.name_length = 28
+            hdr.iov = @ref(this.rx_iovs[i]).@cast(ptr)
+            hdr.iov_count = 1
+            hdr.control = cmsg_base.@offset(i * 64)
+            hdr.control_length = 64
+            hdr.flags = 0
+            this.rx_msgs[i].len = 0
             i++
         }
         let n = ext.recvmmsg(this.fd, @ref(this.rx_msgs[0]).@cast(ptr), QUIC_RX_BATCH.to(u32), ext.MSG_DONTWAIT, null)
@@ -273,11 +239,11 @@ class QuicEndpoint {
         let cnt = n.to(uint)
         i = 0
         while i < cnt {
-            let mlen = this.rx_msgs[i].msg_len.to(uint)
+            let mlen = this.rx_msgs[i].len.to(uint)
             let addr = addr_base.@offset(i * 28)
-            let alen = this.rx_msgs[i].msg_hdr.msg_namelen
+            let alen = this.rx_msgs[i].hdr.name_length
             let pkt = rx_base.@offset(i * QUIC_RX_SLOT_SIZE)
-            let gso_sz = quic_parse_gro_cmsg(cmsg_base.@offset(i * 64), this.rx_msgs[i].msg_hdr.msg_controllen)
+            let gso_sz = quic_parse_gro_cmsg(cmsg_base.@offset(i * 64), this.rx_msgs[i].hdr.control_length)
             if gso_sz > 0 && gso_sz < mlen {
                 let off: uint = 0
                 while off < mlen {
@@ -415,7 +381,7 @@ class QuicEndpoint {
         if dcid_len == 0 || dcid_len > 20 || scid_len > 20 : return
         if this.max_connections > 0 && this.conns.length >= this.max_connections : return
 
-        let conn = QuicConn.create(this, dcid_ptr, dcid_len, scid_ptr, scid_len, addr, alen, now_us) ?! return
+        let conn = QuicConn.create(this, dcid_ptr, dcid_len, scid_ptr, scid_len, addr, alen) ?! return
         this.conns.append(conn)
         this.conns_by_scid.set(conn.scid_u64, conn)
         let odcid_key = String.copy_from_ptr(dcid_ptr, dcid_len)
@@ -451,17 +417,17 @@ class QuicEndpoint {
         let addr_base = this.tx_addrs.data
         let i: uint = 0
         while i < cnt {
-            this.tx_iovs[i].iov_base = tx_base.@offset(i * QUIC_TX_SLOT_SIZE)
-            this.tx_iovs[i].iov_len = this.tx_lens[i]
-            let hdr = @ref(this.tx_msgs[i].msg_hdr)
-            hdr.msg_name = addr_base.@offset(i * 28)
-            hdr.msg_namelen = this.tx_addr_lens[i]
-            hdr.msg_iov = @ref(this.tx_iovs[i]).@cast(ptr)
-            hdr.msg_iovlen = 1
-            hdr.msg_control = null
-            hdr.msg_controllen = 0
-            hdr.msg_flags = 0
-            this.tx_msgs[i].msg_len = 0
+            this.tx_iovs[i].base = tx_base.@offset(i * QUIC_TX_SLOT_SIZE)
+            this.tx_iovs[i].length = this.tx_lens[i]
+            let hdr = @ref(this.tx_msgs[i].hdr)
+            hdr.name = addr_base.@offset(i * 28)
+            hdr.name_length = this.tx_addr_lens[i]
+            hdr.iov = @ref(this.tx_iovs[i]).@cast(ptr)
+            hdr.iov_count = 1
+            hdr.control = null
+            hdr.control_length = 0
+            hdr.flags = 0
+            this.tx_msgs[i].len = 0
             i++
         }
         ext.sendmmsg(this.fd, @ref(this.tx_msgs[0]).@cast(ptr), cnt.to(u32), ext.MSG_DONTWAIT)
@@ -491,22 +457,22 @@ class QuicEndpoint {
         @unsafe
         #if OS == "linux"
         if this.gso_enabled {
-            let iov = QuicIovec { iov_base: buf, iov_len: total_len }
+            let iov = IoVec { base: buf, length: total_len }
             // CMSG_SPACE(sizeof(u16)) = 24 bytes, 8-byte aligned
             let cmsg_mem: [u64 x 3] = { 0, 0, 0 }
             let cptr = @ref(cmsg_mem).@cast(ptr)
             @ptrv(cptr, uint, 0) = 18 // CMSG_LEN(sizeof(u16)) = 16 + 2
-            @ptrv(cptr, i32, 2) = QUIC_SOL_UDP // offset 8
-            @ptrv(cptr, i32, 3) = QUIC_UDP_SEGMENT // offset 12
+            @ptrv(cptr, i32, 2) = SOL_UDP // offset 8
+            @ptrv(cptr, i32, 3) = UDP_SEGMENT // offset 12
             @ptrv(cptr, u16, 8) = seg_size // offset 16
-            let msg = QuicMsghdr {
-                msg_name: addr,
-                msg_namelen: alen,
-                msg_iov: @ref(iov).@cast(ptr),
-                msg_iovlen: 1,
-                msg_control: cptr,
-                msg_controllen: 24,
-                msg_flags: 0
+            let msg = MsgHdr {
+                name: addr,
+                name_length: alen,
+                iov: @ref(iov).@cast(ptr),
+                iov_count: 1,
+                control: cptr,
+                control_length: 24,
+                flags: 0
             }
             let r = ext.sendmsg(this.fd, @ref(msg).@cast(ptr), ext.MSG_DONTWAIT)
             if r >= 0 : return
@@ -597,7 +563,7 @@ fn quic_parse_gro_cmsg(cmsg_buf: ptr, controllen: uint) uint $inline {
         if clen < 16 || off + clen > controllen : break
         let level = @ptrv(cmsg_buf, i32, (off + 8) / 4)
         let ctype = @ptrv(cmsg_buf, i32, (off + 12) / 4)
-        if level == QUIC_SOL_UDP && ctype == QUIC_UDP_GRO && clen >= 18 {
+        if level == SOL_UDP && ctype == QUIC_UDP_GRO && clen >= 18 {
             return @ptrv(cmsg_buf, u16, (off + 16) / 2).to(uint)
         }
         let step = (clen + 7) & ~7.to(uint)

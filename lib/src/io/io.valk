@@ -1,6 +1,5 @@
 use ext
 use coro
-use core
 use gc
 use mem
 use time
@@ -47,18 +46,14 @@ use time
     gc.unlock()
     #if OS == "win"
     failed = ext.FlushFileBuffers(fd) == 0
-    #elif OS == "linux"
-    while true {
-        let result = data_only ? ext.fdatasync(fd) : ext.fsync(fd)
-        if result == 0 : break
-        if ext.get_errno() != ext.EINTR {
-            failed = true
-            break
-        }
-    }
     #else
     while true {
-        if ext.fsync(fd) == 0 : break
+        #if OS == "linux"
+        let result = data_only ? ext.fdatasync(fd) : ext.fsync(fd)
+        #else
+        let result = ext.fsync(fd)
+        #end
+        if result == 0 : break
         if ext.get_errno() != ext.EINTR {
             failed = true
             break
@@ -283,28 +278,6 @@ fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
         return res.to(uint)
     }
     return 0
-
-    #elif OS == "bsd"
-    let cb = aio()
-    cb.fd = fd
-    cb.offset = offset.to(i64)
-    cb.buf = buf
-    cb.len = amount.to(i64)
-
-    let kq = kqueue()
-    cb.sig.kq = kq
-    cb.sig.kevent_flags = EV_ADD | EV_ENABLE | EV_ONESHOT
-    cb.sig.notify = SIGEV_KEVENT
-
-    if ext.aio_read(cb) != 0 {
-        aio_free(cb)
-        throw .read
-    }
-    coro.yield()
-    let rcvd = ext.aio_return(cb)
-    aio_free(cb)
-    if rcvd < 0 : throw .read
-    return rcvd.to(uint)
 
     #else
     #error "IO read: Unsupported OS"
@@ -617,20 +590,7 @@ fn cancel_kqueue_wait_events(kq: i32, current: coro.Coro) {
         coro.io_wait_write_armed = true
     }
 
-    if timeout_ms > 0 {
-        // A longer span is armed again by the wait loop below for the time left
-        let budget: uint = timeout_ms > MAX_TIMER_MS ? MAX_TIMER_MS : timeout_ms
-        coro.io_timer_ident = coro.timer_id++
-        coro.arm_kernel_event()
-        EV_SET(&ev, coro.io_timer_ident, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_CRITICAL, budget.to(i64), (coro.event_id() | 1).@cast(ptr))
-        if !kqueue_change(kq, &ev) {
-            coro.disarm_kernel_event()
-            coro.io_wait_active = false
-            cancel_kqueue_wait_events(kq, coro)
-            return ext.POLLERR
-        }
-        coro.io_wait_timer_armed = true
-    }
+    if timeout_ms > 0 && !arm_kqueue_timer(kq, coro, timeout_ms) : return ext.POLLERR
 
     #elif OS == "win"
     @unsafe
@@ -693,19 +653,9 @@ fn cancel_kqueue_wait_events(kq: i32, current: coro.Coro) {
         let now = time.mono_ms()
         if now >= deadline : break
         let left = deadline - now
-        if left > MAX_TIMER_MS : left = MAX_TIMER_MS
         coro.io_wait_active = true
         coro.io_wait_timed_out = false
-        coro.io_timer_ident = coro.timer_id++
-        coro.arm_kernel_event()
-        EV_SET(&ev, coro.io_timer_ident, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_CRITICAL, left.to(i64), (coro.event_id() | 1).@cast(ptr))
-        if !kqueue_change(kq, &ev) {
-            coro.disarm_kernel_event()
-            coro.io_wait_active = false
-            cancel_kqueue_wait_events(kq, coro)
-            return ext.POLLERR
-        }
-        coro.io_wait_timer_armed = true
+        if !arm_kqueue_timer(kq, coro, left) : return ext.POLLERR
     }
     coro.io_wait_active = false
     cancel_kqueue_wait_events(kq, coro)
@@ -716,6 +666,23 @@ fn cancel_kqueue_wait_events(kq: i32, current: coro.Coro) {
 }
 
 #if OS == "macos"
+fn arm_kqueue_timer(kq: i32, c: coro.Coro, timeout_ms: uint) bool {
+    @unsafe
+    let budget: uint = timeout_ms > MAX_TIMER_MS ? MAX_TIMER_MS : timeout_ms
+    let ev: ext.kEvent = @undefined
+    c.io_timer_ident = coro.timer_id++
+    c.arm_kernel_event()
+    EV_SET(&ev, c.io_timer_ident, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_CRITICAL, budget.to(i64), (c.event_id() | 1).@cast(ptr))
+    if !kqueue_change(kq, &ev) {
+        c.disarm_kernel_event()
+        c.io_wait_active = false
+        cancel_kqueue_wait_events(kq, c)
+        return false
+    }
+    c.io_wait_timer_armed = true
+    return true
+}
+
 // Suspends the current coroutine until child process `pid` exits or `timeout_ms` passes
 // (0: no limit; a longer span than one kqueue timer ends early). Returns false when the
 // wait cannot be set up; a process that is already gone ends the wait at once.
@@ -745,19 +712,7 @@ fn await_process_exit(pid: i32, timeout_ms: uint) bool {
     }
     coro.io_wait_proc_armed = true
 
-    if timeout_ms > 0 {
-        let budget: uint = timeout_ms > MAX_TIMER_MS ? MAX_TIMER_MS : timeout_ms
-        coro.io_timer_ident = coro.timer_id++
-        coro.arm_kernel_event()
-        EV_SET(&ev, coro.io_timer_ident, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_CRITICAL, budget.to(i64), (coro.event_id() | 1).@cast(ptr))
-        if !kqueue_change(kq, &ev) {
-            coro.disarm_kernel_event()
-            coro.io_wait_active = false
-            cancel_kqueue_wait_events(kq, coro)
-            return false
-        }
-        coro.io_wait_timer_armed = true
-    }
+    if timeout_ms > 0 && !arm_kqueue_timer(kq, coro, timeout_ms) : return false
 
     coro.yield()
     coro.io_wait_active = false
@@ -837,30 +792,23 @@ fn await_process_exit(pid: i32, timeout_ms: uint) bool {
         return await_overlaps(fd, read_ov.@cast(ptr), write_ov.@cast(ptr), coro, timeout_ms)
     }
 
+    let ov = overlap()
+    ov.buf = null
+    let res: i32 = 0
     if read {
-        let ov = overlap()
-        ov.buf = null
         ov.base.socket_read = true
         ov.base.fd = fd
         ov.base.event = ext.POLLIN
-        let res = ext.WSARecv(fd, @ref(ov.buflen), 1, null, @ref(ov.flags), ov.@cast(ptr), null)
-        if res == ext.SOCKET_ERROR && socket_io_failed() {
-            ov.base.in_use = false
-            return ext.POLLERR
-        }
-        if await_overlap(fd, ov.@cast(ptr), coro, timeout_ms) : return POLL_TIMEOUT
-        return coro.poll_event
+        res = ext.WSARecv(fd, @ref(ov.buflen), 1, null, @ref(ov.flags), ov.@cast(ptr), null)
     } else {
-        let ov = overlap()
-        ov.buf = null
         ov.base.event = ext.POLLOUT
-        let res = ext.WSASend(fd, @ref(ov.buflen), 1, null, 0, ov.@cast(ptr), null)
-        if res == ext.SOCKET_ERROR && socket_io_failed() {
-            ov.base.in_use = false
-            return ext.POLLERR
-        }
-        if await_overlap(fd, ov.@cast(ptr), coro, timeout_ms) : return POLL_TIMEOUT
-        return coro.poll_event
+        res = ext.WSASend(fd, @ref(ov.buflen), 1, null, 0, ov.@cast(ptr), null)
     }
+    if res == ext.SOCKET_ERROR && socket_io_failed() {
+        ov.base.in_use = false
+        return ext.POLLERR
+    }
+    if await_overlap(fd, ov.@cast(ptr), coro, timeout_ms) : return POLL_TIMEOUT
+    return coro.poll_event
     #end
 }

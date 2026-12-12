@@ -1,6 +1,5 @@
 use io
 use time
-use core
 use ext
 use sync
 use coro
@@ -481,21 +480,41 @@ value WRITE_PART_SIZE (64 * 1024)
                 throw .write
             }
             remaining = remaining.view(sent, remaining.length - sent)
-            if rate == 0 || remaining.length == 0 || this.write_timeout_ms == 0 : continue
-            let now = time.mono_ms()
-            if window_start == 0 {
-                window_start = now
-                window_left = remaining.length
-                continue
+            if rate > 0 && remaining.length > 0 && this.write_timeout_ms > 0 {
+                let ws, wl = this.check_write_rate(remaining.length, rate, window_start, window_left) !>
+                window_start = ws
+                window_left = wl
             }
-            let elapsed = now - window_start
-            if elapsed < this.write_timeout_ms : continue
-            if window_left - remaining.length < rate * elapsed / 1000 : throw .timeout
-            window_start = now
-            window_left = remaining.length
         }
         return data.length
     }
+
+    fn check_write_rate(remaining: uint, rate: uint, window_start: uint, window_left: uint) (uint, uint) !io.IoError $inline {
+        let now = time.mono_ms()
+        if window_start == 0 : return (now, remaining)
+        let elapsed = now - window_start
+        if elapsed < this.write_timeout_ms : return (window_start, window_left)
+        if window_left - remaining < rate * elapsed / 1000 : throw .timeout
+        return (now, remaining)
+    }
+
+    #if OS != "win"
+    fn await_writable() !io.IoError {
+        #if OS == "linux"
+        if io.use_epoll_backend() {
+            let ev = io.await_owned_fd(this.fd, false, true, this.write_timeout_ms, this.owner())
+            if ev.is_timeout() : throw .timeout
+            if this.is_cancelled() : throw .cancelled
+            if io.is_gone(ev) || !ev.is_writable() : throw .closed
+            return
+        }
+        #end
+        let ev = io.await_socket_fd(this.fd, false, true, this.write_timeout_ms)
+        if ev.is_timeout() : throw .timeout
+        if this.is_cancelled() : throw .cancelled
+        if !ev.is_writable() : throw .closed
+    }
+    #end
 
     /// Sends all of `parts` one after the other, as if they were one buffer, and returns
     /// their total length.
@@ -547,19 +566,7 @@ value WRITE_PART_SIZE (64 * 1024)
             done += sent
             if sent > 0 || done == total : continue
             if !wait || this.direct : break
-            #if OS == "linux"
-            if io.use_epoll_backend() {
-                let ev = io.await_owned_fd(this.fd, false, true, this.write_timeout_ms, this.owner())
-                if ev.is_timeout() : throw .timeout
-                if this.is_cancelled() : throw .cancelled
-                if io.is_gone(ev) || !ev.is_writable() : throw .closed
-                continue
-            }
-            #end
-            let ev = io.await_socket_fd(this.fd, false, true, this.write_timeout_ms)
-            if ev.is_timeout() : throw .timeout
-            if this.is_cancelled() : throw .cancelled
-            if !ev.is_writable() : throw .closed
+            this.await_writable() !>
         }
         return done
         #end
@@ -596,35 +603,18 @@ value WRITE_PART_SIZE (64 * 1024)
                 let n = sent.to(uint)
                 if n > remaining : throw .write
                 remaining -= n
-                if rate == 0 || remaining == 0 || this.write_timeout_ms == 0 : continue
-                let now = time.mono_ms()
-                if window_start == 0 {
-                    window_start = now
-                    window_left = remaining
-                    continue
+                if rate > 0 && remaining > 0 && this.write_timeout_ms > 0 {
+                    let ws, wl = this.check_write_rate(remaining, rate, window_start, window_left) !>
+                    window_start = ws
+                    window_left = wl
                 }
-                let elapsed = now - window_start
-                if elapsed < this.write_timeout_ms : continue
-                if window_left - remaining < rate * elapsed / 1000 : throw .timeout
-                window_start = now
-                window_left = remaining
                 continue
             }
             if sent == 0 : throw .write
             let error = ext.get_errno()
             if error == ext.EINTR : continue
             if error == ext.EAGAIN {
-                if io.use_epoll_backend() {
-                    let ev = io.await_owned_fd(this.fd, false, true, this.write_timeout_ms, this.owner())
-                    if ev.is_timeout() : throw .timeout
-                    if this.is_cancelled() : throw .cancelled
-                    if io.is_gone(ev) || !ev.is_writable() : throw .closed
-                    continue
-                }
-                let ev = io.await_socket_fd(this.fd, false, true, this.write_timeout_ms)
-                if ev.is_timeout() : throw .timeout
-                if this.is_cancelled() : throw .cancelled
-                if !ev.is_writable() : throw .closed
+                this.await_writable() !>
                 continue
             }
             if remaining == count && (error == ext.EINVAL || error == 38) : return false
@@ -717,33 +707,10 @@ value WRITE_PART_SIZE (64 * 1024)
     // Reads like `read` when the socket is known to be readable: one direct receive, and the
     // wait through the event loop only if it found nothing
     fn read_ready(buf: local mut &[u8]) uint !io.IoError {
-        let ssl = this.ssl
-        if isset(ssl) && !this.closed && buf.length > 0 && !this.is_cancelled() {
-            let got = ssl.recv_now(buf) ! {
-                if this.is_cancelled() : throw .cancelled
-                if E == .io(.closed) : throw .closed
-                throw .read
-            }
-            if isset(got) {
-                if got == 0 {
-                    if this.is_cancelled() : throw .cancelled
-                    throw .closed
-                }
-                return got
-            }
-            return this.read(buf) !>
+        if !this.direct {
+            let got = this.read_now(buf) !>
+            if isset(got) : return got
         }
-        #if OS == "linux"
-        if !this.direct && !isset(ssl) && !this.closed && buf.length > 0 && !this.is_cancelled() {
-            @unsafe
-            let res = ext.recv(this.fd, buf.data, buf.length, ext.MSG_DONTWAIT)
-            if res > 0 {
-                this.received(res.to(uint), buf.length)
-                return res.to(uint)
-            }
-            if res == 0 : throw .closed
-        }
-        #end
         return this.read(buf) !>
     }
 

@@ -34,7 +34,6 @@ class H3ClientStream {
     waker: sync.Waker (.{})
     send_buf: ByteBuffer (.new(256))
     send_pos: uint (0)
-    send_fin: bool (true)
     sent_fin: bool (false)
     bytes_sent: uint (0)
     recv_buf: ByteBuffer (.new(512))
@@ -86,7 +85,6 @@ class H3ClientConnection {
     quic: net.QuicClient
     idle_timeout_ms: uint (60_000)
     closed: bool (false)
-    reader_done: bool (false)
     goaway: bool (false)
     ctrl_out: ?net.OSSL (null)
     ctrl_out_buf: ByteBuffer (.new(32))
@@ -121,7 +119,7 @@ class H3ClientConnection {
     }
 
     fn can_take_stream() bool {
-        if this.closed || this.reader_done || this.goaway : return false
+        if this.closed || this.goaway : return false
         return this.streams.length + this.pending_streams.length < H3_CLIENT_MAX_STREAMS
     }
 
@@ -145,7 +143,6 @@ class H3ClientConnection {
     fn close() {
         if this.closed : return
         this.closed = true
-        this.reader_done = true
         each this.pending_streams as st : st.fail(H2_FAIL_CLOSED, true)
         this.pending_streams.clear()
         each this.streams as st {
@@ -367,17 +364,7 @@ class H3ClientConnection {
             if u.frame_type == H3_FRAME_SETTINGS {
                 if u.got_settings : return false
                 u.got_settings = true
-                let seen = HashMap[u64, bool].new()
-                let sp: uint = 0
-                while sp < payload.length {
-                    let ok1, id, p1 = h3_varint_try_read(payload, sp)
-                    if !ok1 : return false
-                    let ok2, _, p2 = h3_varint_try_read(payload, p1)
-                    if !ok2 : return false
-                    if h3_is_forbidden_setting(id) || seen.has(id) : return false
-                    seen.set(id, true)
-                    sp = p2
-                }
+                if h3_validate_settings(payload) != 0 : return false
             } else if u.frame_type == H3_FRAME_GOAWAY {
                 this.goaway = true
             }
@@ -409,15 +396,14 @@ class H3ClientConnection {
                 @unsafe
                 while st.send_pos < st.send_buf.length {
                     let rem = st.send_buf.length - st.send_pos
-                    let flags: u64 = st.send_fin ? net.SSL_WRITE_FLAG_CONCLUDE : 0
                     let written: uint = 0
-                    let ok = net.SSL_write_ex2(s, st.send_buf.data.@offset(st.send_pos), rem, flags, @ref(written).@cast(ptr))
+                    let ok = net.SSL_write_ex2(s, st.send_buf.data.@offset(st.send_pos), rem, net.SSL_WRITE_FLAG_CONCLUDE, @ref(written).@cast(ptr))
                     if ok == 1 && written > 0 {
                         progressed = true
                         this.last_activity_ms = time.mono_ms()
                         st.send_pos += written
                         st.bytes_sent += written
-                        if st.send_fin && written == rem : st.sent_fin = true
+                        if written == rem : st.sent_fin = true
                         continue
                     }
                     let err = net.SSL_get_error(s, ok)
@@ -429,7 +415,7 @@ class H3ClientConnection {
                 if !st.done && st.send_pos == st.send_buf.length {
                     st.send_buf.clear()
                     st.send_pos = 0
-                    if st.send_fin && !st.sent_fin {
+                    if !st.sent_fin {
                         if net.SSL_stream_conclude(s, 0) == 1 {
                             st.sent_fin = true
                             progressed = true
@@ -630,21 +616,14 @@ class H3ClientConnection {
             h3_write_frame_header(st.send_buf, H3_FRAME_DATA, req_body.bytes.to(u64))
             st.send_buf.write(req_body)
         }
-        st.send_fin = true
-
-        if this.closed || this.reader_done : return null
+        if this.closed : return null
         this.pending_streams.append(st)
         this.waker.wake()
 
         let read_deadline = read_timeout_ms > 0 ? time.deadline_ms(read_timeout_ms) : 0
         while !st.done {
             let now = time.mono_ms()
-            if deadline_ms > 0 && now >= deadline_ms {
-                st.cancelled = true
-                this.waker.wake()
-                throw .io(.timeout)
-            }
-            if read_deadline > 0 && now >= read_deadline {
+            if (deadline_ms > 0 && now >= deadline_ms) || (read_deadline > 0 && now >= read_deadline) {
                 st.cancelled = true
                 this.waker.wake()
                 throw .io(.timeout)
@@ -697,45 +676,6 @@ fn h3_configure_ssl(ssl: net.Ssl, host: String, options: ?Options) !net.NetError
     ssl.set_alpn(alpn) !>
 }
 
-fn h3_take_pooled(client: Client, key: String) ?H3ClientConnection {
-    let list = client.h3_conns.get(key) !? null
-    if !isset(list) : return null
-    let i = list.length
-    while i > 0 {
-        i--
-        let c = list.get(i) ! continue
-        if c.closed || c.reader_done || c.goaway {
-            list.remove(i)
-            continue
-        }
-        if c.can_take_stream() : return c
-    }
-    return null
-}
-
-fn h3_remove_pooled(client: Client, key: String, target: H3ClientConnection) {
-    let list = client.h3_conns.get(key) !? null
-    if !isset(list) : return
-    let i = list.length
-    while i > 0 {
-        i--
-        let c = list.get(i) ! continue
-        if c == target {
-            list.remove(i)
-            return
-        }
-    }
-}
-
-fn h3_store_pooled(client: Client, key: String, conn: H3ClientConnection) {
-    let list = client.h3_conns.get(key) !? <{
-        let created = Array[H3ClientConnection]{}
-        client.h3_conns.set(key, created)
-        return created
-    }
-    list.append(conn)
-}
-
 fn send_h3_once(method: String, raw_url: String, options: ?Options, deadline_ms: uint, client: ?Client) ClientResponse !HttpError {
     let connect_timeout_ms: uint = 5000
     if isset(options) {
@@ -745,28 +685,20 @@ fn send_h3_once(method: String, raw_url: String, options: ?Options, deadline_ms:
         }
     }
 
-    let u = url.parse(raw_url)
-    if u.scheme != "http" && u.scheme != "https" : throw .invalid_url
-    if !request_host_is_safe(u.host) || u.host.bytes == 0 : throw .invalid_url
-    if u.scheme != "https" {
+    let u, port, is_https = parse_http_url(raw_url) !>
+    if !is_https {
         let use_h2 = (isset(options) && options.http2) || (isset(client) && client.http2)
         if use_h2 : return send_h2_once(method, raw_url, options, deadline_ms, client) !>
         return send_http1_once(method, raw_url, options, deadline_ms, client, null) !>
     }
-    let port: u16 = 443
-    let parsed_port = u.port
-    if isset(parsed_port) {
-        if parsed_port == 0 || parsed_port > 65535 : throw .invalid_url
-        port = parsed_port.to(u16)
-    }
 
     let key = isset(client) ? "h3|" + connection_key(u.scheme, u.host, port, options) : ""
     if isset(client) {
-        let pooled = h3_take_pooled(client, key)
+        let pooled = take_pooled_conn[H3ClientConnection](client.h3_conns, key)
         if isset(pooled) {
             let res = pooled.execute(method, u, options, deadline_ms) !>
             if isset(res) : return res
-            h3_remove_pooled(client, key, pooled)
+            remove_pooled_conn[H3ClientConnection](client.h3_conns, key, pooled)
         }
     }
 
@@ -777,28 +709,18 @@ fn send_h3_once(method: String, raw_url: String, options: ?Options, deadline_ms:
         if E == .io(.timeout) : throw .io(.timeout)
         throw .net(E)
     }
-    if isset(options) {
-        let expected = options.certificate_sha256
-        if isset(expected) {
-            expected = expected.replace(":", "")
-            let actual = ssl.peer_certificate_sha256() ! {
-                quic.close()
-                throw .net(.ssl)
-            }
-            if expected.bytes != 64 || !actual.equals_ignore_ascii_case(expected) {
-                quic.close()
-                throw .net(.ssl)
-            }
-        }
+    verify_cert_sha256(ssl, options) ! {
+        quic.close()
+        throw E
     }
 
     let idle_ms: uint = isset(client) ? client.idle_timeout_ms : 60_000
     let h3c = H3ClientConnection.open(quic, idle_ms) !>
     if isset(client) {
-        h3_store_pooled(client, key, h3c)
+        store_pooled_conn(client.h3_conns, key, h3c)
         let res = h3c.execute(method, u, options, deadline_ms) !>
         if isset(res) : return res
-        h3_remove_pooled(client, key, h3c)
+        remove_pooled_conn(client.h3_conns, key, h3c)
         h3c.close()
         throw .io(.closed)
     }

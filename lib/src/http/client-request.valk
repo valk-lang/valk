@@ -1,10 +1,31 @@
 
 use net
 use url
-use compress
 use time
 use core
 use io
+
+fn parse_http_url(raw_url: String) (url.Url, u16, bool) !HttpError {
+    let u = url.parse(raw_url)
+    if u.scheme != "http" && u.scheme != "https" : throw .invalid_url
+    if !request_host_is_safe(u.host) || u.host.bytes == 0 : throw .invalid_url
+    let is_https = u.scheme == "https"
+    let port: u16 = is_https ? 443 : 80
+    let parsed_port = u.port
+    if isset(parsed_port) {
+        if parsed_port == 0 || parsed_port > 65535 : throw .invalid_url
+        port = parsed_port.to(u16)
+    }
+    return (u, port, is_https)
+}
+
+fn verify_cert_sha256(ssl: net.Ssl, options: ?Options) !HttpError {
+    if !isset(options) : return
+    let expected = options.certificate_sha256 ?! return
+    let clean = expected.replace(":", "")
+    let actual = ssl.peer_certificate_sha256() ! throw .net(.ssl)
+    if clean.bytes != 64 || !actual.equals_ignore_ascii_case(clean) : throw .net(.ssl)
+}
 
 fn request_method_is_safe(method: String) bool {
     return response_header_name_is_safe(method)
@@ -140,20 +161,8 @@ fn request_header_is_reserved(name: String) bool {
         }
 
         // Validate URL
-        let u = url.parse(url)
-        if u.scheme != "http" && u.scheme != "https" : throw .invalid_url
-        if !request_host_is_safe(u.host) : throw .invalid_url
-        let is_https = u.scheme == "https"
-
+        let u, port, is_https = parse_http_url(url) !>
         let host = u.host
-        let port: u16 = is_https ? 443 : 80
-        let parsed_port = u.port
-        if isset(parsed_port) {
-            if parsed_port == 0 || parsed_port > 65535 : throw .invalid_url
-            port = parsed_port.to(u16)
-        }
-
-        if host.bytes == 0 : throw .invalid_url
 
         // Build and validate the complete request before opening a socket. This
         // keeps rejected input local and makes every Options construction path,
@@ -196,52 +205,29 @@ fn request_header_is_reserved(name: String) bool {
         let connect_host = isset(proxy) ? proxy.host : host
         let connect_port = isset(proxy) ? proxy.port : port
         let con = net.tcp_client(connect_host, connect_port, SELF.remaining_timeout(connect_deadline_ms, 0) !>) !>
-        SELF.remaining_timeout(connect_deadline_ms, 0) ! {
+        SELF.setup_socket(con, is_https, host, port, proxy, options, connect_deadline_ms, read_timeout_ms, write_timeout_ms, default_alpn) ! {
             con.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
             throw E
         }
-        con.set_timeouts(read_timeout_ms, write_timeout_ms)
-
-        if is_https {
-            if isset(proxy) {
-                open_proxy_tunnel(con, host, port, proxy, connect_deadline_ms) ! {
-                    con.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
-                    throw E
-                }
-            }
-            let ssl = net.Ssl.new()
-            SELF.configure_ssl(ssl, options, default_alpn) ! {
-                con.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
-                throw .net(.ssl)
-            }
-            // Through a tunnel the connection names the proxy; TLS talks to the URL's host
-            if isset(proxy) {
-                ssl.set_host(host) ! {
-                    con.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
-                    throw .net(.ssl)
-                }
-            }
-            con.ssl_connect(ssl, SELF.remaining_timeout(connect_deadline_ms, 0) !>) ! {
-                con.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
-                if E == .io(.timeout) : throw .io(.timeout)
-                throw .net(.ssl)
-            }
-            if isset(options) {
-                let expected = options.certificate_sha256
-                if isset(expected) {
-                    expected = expected.replace(":", "")
-                    let actual = ssl.peer_certificate_sha256() ! {
-                        con.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
-                        throw .net(.ssl)
-                    }
-                    if expected.bytes != 64 || !actual.equals_ignore_ascii_case(expected) {
-                        con.close() ! core.cleanup_warning("Failed to close HTTP connection", __FILE__, __LINE__)
-                        throw .net(.ssl)
-                    }
-                }
-            }
-        }
         return con
+    }
+
+    static fn setup_socket(con: net.TcpConnection, is_https: bool, host: String, port: u16, proxy: ?ProxyTarget,
+        options: ?Options, connect_deadline_ms: uint, read_timeout_ms: uint, write_timeout_ms: uint,
+        default_alpn: ?Array[String]) !HttpError {
+        SELF.remaining_timeout(connect_deadline_ms, 0) !>
+        con.set_timeouts(read_timeout_ms, write_timeout_ms)
+        if !is_https : return
+        if isset(proxy) : open_proxy_tunnel(con, host, port, proxy, connect_deadline_ms) !>
+        let ssl = net.Ssl.new()
+        SELF.configure_ssl(ssl, options, default_alpn) ! throw .net(.ssl)
+        // Through a tunnel the connection names the proxy; TLS talks to the URL's host
+        if isset(proxy) : ssl.set_host(host) ! throw .net(.ssl)
+        con.ssl_connect(ssl, SELF.remaining_timeout(connect_deadline_ms, 0) !>) ! {
+            if E == .io(.timeout) : throw .io(.timeout)
+            throw .net(.ssl)
+        }
+        verify_cert_sha256(ssl, options) !>
     }
 
     static fn start(method: String, options: ?Options, con: net.TcpConnection, payload: ByteBuffer, deadline_ms: uint,
@@ -528,7 +514,7 @@ fn request_header_is_reserved(name: String) bool {
             body: context.body
         }
         if this.accepts_gzip {
-            this.decompress_body(resp) ! {
+            h2_decompress_response(resp, this.max_response_body_size) ! {
                 this.stop()
                 throw E
             }
@@ -542,29 +528,6 @@ fn request_header_is_reserved(name: String) bool {
         this.resp = resp
 
         return false
-    }
-
-    // Undoes `Content-Encoding: gzip` or `zstd`; the headers then describe the body as it is
-    - fn decompress_body(resp: ClientResponse) !HttpError {
-        let encoding = (resp.headers.get("content-encoding") !? "").trim()
-        let is_gzip = encoding.equals_ignore_ascii_case("gzip")
-        let is_zstd = !is_gzip && encoding.equals_ignore_ascii_case("zstd")
-        if !is_gzip && !is_zstd : return
-        if resp.body.bytes > 0 {
-            if is_zstd {
-                resp.body = compress.unzstd(resp.body, this.max_response_body_size) ! {
-                    if E == .too_large : throw .response_too_large
-                    throw .invalid_response
-                }
-            } else {
-                resp.body = compress.gunzip(resp.body, this.max_response_body_size) ! {
-                    if E == .too_large : throw .response_too_large
-                    throw .invalid_response
-                }
-            }
-        }
-        resp.headers.remove("content-encoding")
-        resp.headers.remove("content-length")
     }
 
     // Sets `bytes_to_recv` once the final head is parsed and frames the body by length

@@ -346,51 +346,46 @@ fn ws_clear_pools() {
 
         let connect_deadline_ms = ClientRequest.operation_deadline(deadline_ms, connect_timeout_ms)
         let con = net.tcp_client(u.host, port, websocket_remaining(connect_deadline_ms, 0) !>) !>
+        return SELF.complete_connect(con, is_tls, key, request, options, deflate_offer, deadline_ms, connect_deadline_ms, read_timeout_ms, write_timeout_ms) ! {
+            websocket_close_socket(con)
+            throw E
+        }
+    }
+
+    static fn complete_connect(con: net.TcpConnection, is_tls: bool, key: String, request: String,
+        options: ?Options, deflate_offer: String, deadline_ms: uint, connect_deadline_ms: uint,
+        read_timeout_ms: uint, write_timeout_ms: uint) SELF !WebSocketError {
         con.set_timeouts(read_timeout_ms, write_timeout_ms)
 
         if is_tls {
             let ssl = net.Ssl.new()
-            ClientRequest.configure_ssl(ssl, options) ! {
-                websocket_close_socket(con)
-                throw .net(.ssl)
-            }
+            ClientRequest.configure_ssl(ssl, options) ! throw .net(.ssl)
             con.ssl_connect(ssl, websocket_remaining(connect_deadline_ms, 0) !>) ! {
-                websocket_close_socket(con)
                 if E == .io(.timeout) : throw .net(.io(.timeout))
                 throw .net(.ssl)
             }
         }
 
         // Send the handshake
-        con.write_timeout_ms = websocket_remaining(deadline_ms, write_timeout_ms) ! { websocket_close_socket(con); throw E }
-        con.write(request) ! {
-            websocket_close_socket(con)
-            throw E
-        }
+        con.write_timeout_ms = websocket_remaining(deadline_ms, write_timeout_ms) !>
+        con.write(request) !>
 
         // Read the answer; bytes after the head already belong to the frame stream
         let input = ByteBuffer.new(2048)
         let context = Context.new(input)
         while true {
-            con.read_timeout_ms = websocket_remaining(deadline_ms, read_timeout_ms) ! { websocket_close_socket(con); throw E }
+            con.read_timeout_ms = websocket_remaining(deadline_ms, read_timeout_ms) !>
             input.reserve(WS_READ_SIZE)
-            let bytes = con.read(input.view_spare(WS_READ_SIZE)) ! {
-                websocket_close_socket(con)
-                throw E
-            }
+            let bytes = con.read(input.view_spare(WS_READ_SIZE)) !>
             input.skip(bytes)
             parse_http(input, context, true, 8192, 0) ! {
                 // Only the head of a refusal matters: its body is not buffered
                 if E == .incomplete && (context.stage < 2 || context.status == 101) : continue
-                websocket_close_socket(con)
                 throw .handshake
             }
             break
         }
-        if context.status != 101 {
-            websocket_close_socket(con)
-            throw .handshake
-        }
+        if context.status != 101 : throw .handshake
         let headers = context.headers()
         let upgrade = headers.get("upgrade") !? ""
         let connection = headers.get("connection") !? ""
@@ -398,14 +393,12 @@ fn ws_clear_pools() {
         if !upgrade.equals_ignore_ascii_case("websocket")
             || !websocket_header_has_token(connection, "upgrade")
             || accept != websocket_accept_value(key) {
-            websocket_close_socket(con)
             throw .handshake
         }
         // A subprotocol or extension the request did not offer fails the connection
         // (RFC 6455 §4.1)
         let protocol = (headers.get("sec-websocket-protocol") !? "").trim(" ")
         if protocol.bytes > 0 && !websocket_header_has_token(websocket_offered(options, "sec-websocket-protocol"), protocol) {
-            websocket_close_socket(con)
             throw .handshake
         }
         let offered_extensions = websocket_offered(options, "sec-websocket-extensions")
@@ -414,15 +407,11 @@ fn ws_clear_pools() {
         each headers.get_all("sec-websocket-extensions") as value {
             each value.split(",") as extension {
                 let name = extension.split(";")[0].trim(" ")
-                if name.bytes > 0 && !websocket_extension_offered(offered_extensions, name) {
-                    websocket_close_socket(con)
-                    throw .handshake
-                }
+                if name.bytes > 0 && !websocket_extension_offered(offered_extensions, name) : throw .handshake
                 if name.equals_ignore_ascii_case("permessage-deflate") {
                     // Accepted once, with parameters a response may carry (RFC 7692 §7.1)
                     let params = websocket_deflate_params(extension)
                     if isset(deflate) || !isset(params) || (params.client_bits_given && params.client_bits == 0) {
-                        websocket_close_socket(con)
                         throw .handshake
                     }
                     deflate = params
@@ -707,13 +696,6 @@ fn ws_clear_pools() {
         return this.input_pos < this.input.length
     }
 
-    fn append_received(data: local &[u8]) {
-        if data.length == 0 : return
-        let input = this.input
-        ws_take_buf(input, input.length + data.length)
-        input.write(data)
-    }
-
     fn append_received_raw(data: ptr, bytes: uint) {
         if bytes == 0 : return
         @unsafe
@@ -952,9 +934,21 @@ fn ws_clear_pools() {
     // Reads one frame. Returns true when a data message is complete; its payload was
     // written to `out` (or kept in `fragments` when `out` is null, as during `close`).
     - fn read_frame_into(out: ?io.Writer) bool !WebSocketError {
+        return (this.read_frame_impl[true](out, true) !>) == 2
+    }
+
+    // Blocking (`BLOCKING == true`) or non-blocking frame reader.
+    // Returns 0: would block, 1: frame consumed (non-final fragment), 2: message complete,
+    // 3: complete message needs an output buffer before consuming (non-blocking only),
+    // 4: control frame consumed.
+    - fn read_frame_impl[const BLOCKING: bool](out: ?io.Writer, allow_io: bool) uint !WebSocketError {
         if this.closed : throw .net(.io(.closed))
         let input = this.input
-        this.fill(2) !>
+        if BLOCKING {
+            this.fill(2) !>
+        } else if !this.try_fill(2, allow_io) !> {
+            return 0
+        }
         let pos = this.input_pos
         let b0 = input.get(pos)
         let b1 = input.get(pos + 1)
@@ -971,19 +965,22 @@ fn ws_clear_pools() {
         let length = (b1 & 0x7f).to(uint)
         let header: uint = 2
         if length == 126 {
-            this.fill(4) !>
+            if BLOCKING {
+                this.fill(4) !>
+            } else if !this.try_fill(4, allow_io) !> {
+                return 0
+            }
             pos = this.input_pos
             length = (input.get(pos + 2).to(uint) << 8) | input.get(pos + 3).to(uint)
             header = 4
         } else if length == 127 {
-            this.fill(10) !>
-            pos = this.input_pos
-            length = 0
-            let i: uint = 2
-            while i < 10 {
-                length = (length << 8) | input.get(pos + i).to(uint)
-                i++
+            if BLOCKING {
+                this.fill(10) !>
+            } else if !this.try_fill(10, allow_io) !> {
+                return 0
             }
+            pos = this.input_pos
+            length = u64.read_big_endian(input.view(pos + 2, 8)).to(uint)
             if (length >> 63) != 0 : this.fail(1002, "Invalid length") !>
             header = 10
         }
@@ -1005,7 +1002,12 @@ fn ws_clear_pools() {
             let flen = this.fragments_len()
             if max > 0 && (length > max || flen > max || length > max - flen) : this.fail(1009, "Message too large") !>
         }
-        this.fill(header + length) !>
+        if BLOCKING {
+            this.fill(header + length) !>
+        } else {
+            if !this.try_fill(header + length, allow_io) !> : return 0
+            if !is_control && fin && !isset(out) : return 3
+        }
         pos = this.input_pos
         let payload = input.view(pos + header, length)
         if masked {
@@ -1089,7 +1091,8 @@ fn ws_clear_pools() {
         }
 
         this.consume_input(header + length)
-        return complete
+        if is_control : return 4
+        return complete ? 2 : 1
     }
 
     - fn consume_input(amount: uint) $inline {
@@ -1269,18 +1272,12 @@ fn ws_clear_pools() {
                 on_message(this, &view)
                 dispatched = true
                 if this.input_pos >= input.length {
-                    input.clear()
-                    if input.size > 65536 : input.shrink_capacity(WS_READ_SIZE)
-                    this.input_pos = 0
+                    this.consume_input(0)
                     break
                 }
             }
             if dispatched {
-                if this.input_pos >= input.length {
-                    input.clear()
-                    if input.size > 65536 : input.shrink_capacity(WS_READ_SIZE)
-                    this.input_pos = 0
-                }
+                this.consume_input(0)
                 return true
             }
         }
@@ -1288,7 +1285,7 @@ fn ws_clear_pools() {
         let ctrl_steps: uint = 0
         while true {
             let writer: ?io.Writer = isset(out) ? out.to(io.Writer) : null
-            let state = this.try_read_frame_into(writer, allow_io) !>
+            let state = this.read_frame_impl[false](writer, allow_io) !>
             if state == 0 : return false
             if state == 2 {
                 let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
@@ -1305,7 +1302,7 @@ fn ws_clear_pools() {
                 // First payload frame needed an output buffer; retry once with `out` allocated
                 let buf = ByteBuffer.new(256)
                 out = buf
-                let s2 = this.try_read_frame_into(buf.to(io.Writer), allow_io) !>
+                let s2 = this.read_frame_impl[false](buf.to(io.Writer), allow_io) !>
                 if s2 == 0 : return false
                 if s2 == 2 {
                     let kind = this.fragment_opcode == WS_OP_TEXT ? WebSocketMessageType.text : WebSocketMessageType.binary
@@ -1319,67 +1316,6 @@ fn ws_clear_pools() {
                 return false
             }
         }
-    }
-
-    // 0: would block, 1: frame consumed (control or non-final fragment), 2: message complete,
-    // 3: complete message needs an output buffer before consuming
-    - fn try_read_frame_into(out: ?io.Writer, allow_io: bool) uint !WebSocketError {
-        if this.closed : throw .net(.io(.closed))
-        if !this.try_fill(2, allow_io) !> : return 0
-        let input = this.input
-        let pos = this.input_pos
-        let b0 = input.get(pos)
-        let b1 = input.get(pos + 1)
-        let fin = (b0 & 0x80) != 0
-        let opcode = (b0 & 0x0f).to(uint)
-        let rsv1 = (b0 & 0x40) != 0
-        if (b0 & 0x30) != 0 || (rsv1 && (this.deflate_bits == 0 || opcode == WS_OP_CONTINUATION || opcode >= 8)) {
-            this.fail(1002, "Reserved bits set") !>
-        }
-        let masked = (b1 & 0x80) != 0
-        if masked == this.is_client : this.fail(1002, masked ? "Masked server frame" : "Unmasked client frame") !>
-        let length = (b1 & 0x7f).to(uint)
-        let header: uint = 2
-        if length == 126 {
-            if !this.try_fill(4, allow_io) !> : return 0
-            pos = this.input_pos
-            length = (input.get(pos + 2).to(uint) << 8) | input.get(pos + 3).to(uint)
-            header = 4
-        } else if length == 127 {
-            if !this.try_fill(10, allow_io) !> : return 0
-            pos = this.input_pos
-            length = 0
-            let i: uint = 2
-            while i < 10 {
-                length = (length << 8) | input.get(pos + i).to(uint)
-                i++
-            }
-            if (length >> 63) != 0 : this.fail(1002, "Invalid length") !>
-            header = 10
-        }
-        if masked : header += 4
-        let is_control = opcode >= 8
-        if is_control {
-            if opcode > WS_OP_PONG : this.fail(1002, "Unknown opcode") !>
-            if !fin : this.fail(1002, "Fragmented control frame") !>
-            if length > 125 : this.fail(1002, "Control frame too long") !>
-        } else {
-            if opcode == WS_OP_CONTINUATION {
-                if !this.in_fragment : this.fail(1002, "Unexpected continuation") !>
-            } else if opcode == WS_OP_TEXT || opcode == WS_OP_BINARY {
-                if this.in_fragment : this.fail(1002, "Expected continuation") !>
-            } else {
-                this.fail(1002, "Unknown opcode") !>
-            }
-            let max = this.max_message_size
-            let flen = this.fragments_len()
-            if max > 0 && (length > max || flen > max || length > max - flen) : this.fail(1009, "Message too large") !>
-        }
-        if !this.try_fill(header + length, allow_io) !> : return 0
-        if !is_control && fin && !isset(out) : return 3
-        let done = this.read_frame_into(out) !>
-        if is_control : return 4
-        return done ? 2 : 1
     }
 
     // Non-blocking version of `fill`: returns true when `needed` bytes are buffered, false on EAGAIN
@@ -1590,19 +1526,8 @@ class WebSocketFrameCache {
 
 // An unmasked frame with first byte `first` and `payload`
 fn websocket_server_frame(first: uint, payload: local &[u8]) String {
-    let length = payload.length
-    let out = ByteBuffer.new(length + 10)
-    out.write_byte(first.to(u8))
-    if length < 126 {
-        out.write_byte(length.to(u8))
-    } else if length < 65536 {
-        out.write_byte(126)
-        out.write_u16_be(length.to(u16))
-    } else {
-        out.write_byte(127)
-        out.write_u64_be(length.to(u64))
-    }
-    out.write(payload)
+    let out = ByteBuffer.new(payload.length + 10)
+    websocket_append_unmasked(out, first.to(u8), payload)
     return out.into_string()
 }
 
@@ -1749,21 +1674,13 @@ fn websocket_accept_value_in(key: local &[u8], out: local mut &[u8]) {
     crypto.base64_encode_in(dv, out)
 }
 
-fn websocket_view_trim_ows(v: local &[u8]) local &[u8] $inline {
-    let start: uint = 0
-    let end = v.length
-    while start < end && (v[start] == ' ' || v[start] == '\t') : start++
-    while end > start && (v[end - 1] == ' ' || v[end - 1] == '\t') : end--
-    return v.view(start, end - start)
-}
-
 fn websocket_view_has_token(value: local &[u8], token: String) bool {
     let i: uint = 0
     let len = value.length
     while i < len {
         let start = i
         while i < len && value[i] != ',' : i++
-        let part = websocket_view_trim_ows(value.view(start, i - start))
+        let part = trim_blanks(value.view(start, i - start))
         if part.equals_ignore_ascii_case(token) : return true
         if i < len : i++
     }
@@ -1778,8 +1695,7 @@ fn websocket_accept_key_view(method: local &[u8], header_data: local &[u8], out_
     let got_conn = false
     let got_version = false
     let got_key = false
-    let key_start: uint = 0
-    let key_len: uint = 0
+    let key: local &[u8] = ""
     let pos: uint = 0
     let len = header_data.length
     while pos < len {
@@ -1793,7 +1709,7 @@ fn websocket_accept_key_view(method: local &[u8], header_data: local &[u8], out_
         let nlen = name.length
         if nlen == 7 && name.equals_ignore_ascii_case("upgrade") {
             if got_upgrade : return false
-            let val = websocket_view_trim_ows(line.view(colon + 1, line.length - colon - 1))
+            let val = trim_blanks(line.view(colon + 1, line.length - colon - 1))
             if !val.equals_ignore_ascii_case("websocket") : return false
             got_upgrade = true
         } else if nlen == 10 && name.equals_ignore_ascii_case("connection") {
@@ -1801,26 +1717,20 @@ fn websocket_accept_key_view(method: local &[u8], header_data: local &[u8], out_
             if websocket_view_has_token(val, "upgrade") : got_conn = true
         } else if nlen == 21 && name.equals_ignore_ascii_case("sec-websocket-version") {
             if got_version : return false
-            let val = websocket_view_trim_ows(line.view(colon + 1, line.length - colon - 1))
+            let val = trim_blanks(line.view(colon + 1, line.length - colon - 1))
             if !val.equals("13") : return false
             got_version = true
         } else if nlen == 17 && name.equals_ignore_ascii_case("sec-websocket-key") {
             if got_key : return false
-            let raw = line.view(colon + 1, line.length - colon - 1)
-            let s: uint = 0
-            let e = raw.length
-            while s < e && (raw[s] == ' ' || raw[s] == '\t') : s++
-            while e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t') : e--
-            if e - s != 24 : return false
-            key_start = (end - line.length) + colon + 1 + s
-            key_len = 24
+            let val = trim_blanks(line.view(colon + 1, line.length - colon - 1))
+            if val.length != 24 : return false
+            key = val
             got_key = true
         } else if nlen == 24 && name.equals_ignore_ascii_case("sec-websocket-extensions") {
             has_extensions[0] = true
         }
     }
     if !got_upgrade || !got_conn || !got_version || !got_key : return false
-    let key = header_data.view(key_start, key_len)
     let decoded: [u8 x 24] = @undefined
     let dv: local mut &[u8] = &decoded
     let dec_len = crypto.base64_decode_in(key, dv) ! return false

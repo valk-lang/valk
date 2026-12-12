@@ -134,26 +134,7 @@ extend Coro {
         let fiber = this.fiber
         if !isset(fiber) : panic("Coroutine fiber was released before completion")
         SELF.switch_fiber(fiber, null)
-
-        this.active = false
-        current_coro = null
-
-        if this.done {
-            this.on_yield_fn = null
-            this.on_yield_arg = null
-            // Clean up
-            this.free_stacks()
-
-            this.wake_waiters()
-        } else {
-            let hook = this.on_yield_fn
-            if isset(hook) {
-                let arg = this.on_yield_arg.@cast(ptr)
-                this.on_yield_fn = null
-                this.on_yield_arg = null
-                hook(arg)
-            }
-        }
+        this.finish_resume()
     }
 
     fn sleep(ns: uint) {
@@ -233,17 +214,12 @@ extend Coro {
                 if key == HOME_EVENT {
                     // Another thread woke coroutines of this one
                     drain_home()
-                    bytes = 0
-                    key = 0
-                    ov = null
-                    result = ext.GetQueuedCompletionStatus(cport.@cast(ptr), @ref(bytes), @ref(key), @ref(ov), 0)
-                    last_err = result == 0 ? ext.GetLastError() : 0
-                    continue
-                }
-                let coro = key.@cast(Coro)
-                if !coro.iocp_ready {
-                    coro.iocp_ready = true
-                    schedule(coro)
+                } else {
+                    let coro = key.@cast(Coro)
+                    if !coro.iocp_ready {
+                        coro.iocp_ready = true
+                        schedule(coro)
+                    }
                 }
             } else {
                 let coro = ov.base.coro.@cast(Coro)
@@ -293,99 +269,19 @@ fn win_coro_entry(value: ptr) {
 }
 
 fn win_sleep_add(coro: Coro) {
-    sleep_coros.append(coro)
-    win_sleep_up(sleep_coros.length - 1, coro)
+    min_heap_insert[Coro, Coro, HEAP_WIN_SLEEP](sleep_coros, coro)
 }
 
 fn win_sleep_remove(coro: Coro) {
-    let slot = coro.sleep_slot
-    if slot == 0 : return
-    coro.sleep_slot = 0
-    let last = sleep_coros.pop_last() ! return
-    if slot - 1 == sleep_coros.length : return
-    win_sleep_down(win_sleep_up(slot - 1, last), last)
-}
-
-fn win_sleep_up(index: uint, coro: Coro) uint {
-    while index > 0 {
-        let above = (index - 1) / 2
-        let parent = sleep_coros.get(above) ! break
-        if parent.sleep_deadline_ms <= coro.sleep_deadline_ms : break
-        sleep_coros.set(index, parent) _
-        parent.sleep_slot = index + 1
-        index = above
-    }
-    sleep_coros.set(index, coro) _
-    coro.sleep_slot = index + 1
-    return index
-}
-
-fn win_sleep_down(index: uint, coro: Coro) {
-    let len = sleep_coros.length
-    while true {
-        let below = index * 2 + 1
-        if below >= len : break
-        let child = sleep_coros.get(below) ! break
-        let other = sleep_coros.get(below + 1) !? child
-        if other.sleep_deadline_ms < child.sleep_deadline_ms {
-            child = other
-            below++
-        }
-        if coro.sleep_deadline_ms <= child.sleep_deadline_ms : break
-        sleep_coros.set(index, child) _
-        child.sleep_slot = index + 1
-        index = below
-    }
-    sleep_coros.set(index, coro) _
-    coro.sleep_slot = index + 1
+    min_heap_remove[Coro, Coro, HEAP_WIN_SLEEP](sleep_coros, coro)
 }
 
 fn win_io_timeout_add(coro: Coro) {
-    io_timeout_coros.append(coro)
-    win_io_timeout_up(io_timeout_coros.length - 1, coro)
+    min_heap_insert[Coro, Coro, HEAP_WIN_IO](io_timeout_coros, coro)
 }
 
 fn win_io_timeout_remove(coro: Coro) {
-    let slot = coro.io_timeout_slot
-    if slot == 0 : return
-    coro.io_timeout_slot = 0
-    let last = io_timeout_coros.pop_last() ! return
-    if slot - 1 == io_timeout_coros.length : return
-    win_io_timeout_down(win_io_timeout_up(slot - 1, last), last)
-}
-
-fn win_io_timeout_up(index: uint, coro: Coro) uint {
-    while index > 0 {
-        let above = (index - 1) / 2
-        let parent = io_timeout_coros.get(above) ! break
-        if parent.io_deadline_ms <= coro.io_deadline_ms : break
-        io_timeout_coros.set(index, parent) _
-        parent.io_timeout_slot = index + 1
-        index = above
-    }
-    io_timeout_coros.set(index, coro) _
-    coro.io_timeout_slot = index + 1
-    return index
-}
-
-fn win_io_timeout_down(index: uint, coro: Coro) {
-    let len = io_timeout_coros.length
-    while true {
-        let below = index * 2 + 1
-        if below >= len : break
-        let child = io_timeout_coros.get(below) ! break
-        let other = io_timeout_coros.get(below + 1) !? child
-        if other.io_deadline_ms < child.io_deadline_ms {
-            child = other
-            below++
-        }
-        if coro.io_deadline_ms <= child.io_deadline_ms : break
-        io_timeout_coros.set(index, child) _
-        child.io_timeout_slot = index + 1
-        index = below
-    }
-    io_timeout_coros.set(index, coro) _
-    coro.io_timeout_slot = index + 1
+    min_heap_remove[Coro, Coro, HEAP_WIN_IO](io_timeout_coros, coro)
 }
 
 fn win_wake_sleepers() {
@@ -399,32 +295,17 @@ fn win_wake_sleepers() {
     }
 }
 
-fn win_sleep_timeout() u32 {
-    while sleep_coros.length > 0 {
-        let coro = sleep_coros.get(0) ! return ext.INFINITE
-        if coro.done {
-            win_sleep_remove(coro)
+fn win_heap_timeout[const KIND: uint](heap: Array[Coro]) u32 {
+    while heap.length > 0 {
+        let coro = heap.get(0) ! return ext.INFINITE
+        let deadline = min_heap_deadline[Coro, KIND](coro)
+        if coro.done || (KIND == HEAP_WIN_IO && deadline == 0) {
+            min_heap_remove[Coro, Coro, KIND](heap, coro)
             continue
         }
         let now = time.mono_ms().to(u64)
-        if coro.sleep_deadline_ms <= now : return 0
-        let delay = coro.sleep_deadline_ms - now
-        if delay >= ext.INFINITE.to(u64) : return ext.INFINITE - 1
-        return delay.to(u32)
-    }
-    return ext.INFINITE
-}
-
-fn win_io_timeout() u32 {
-    while io_timeout_coros.length > 0 {
-        let coro = io_timeout_coros.get(0) ! return ext.INFINITE
-        if coro.done || coro.io_deadline_ms == 0 {
-            win_io_timeout_remove(coro)
-            continue
-        }
-        let now = time.mono_ms().to(u64)
-        if coro.io_deadline_ms <= now : return 0
-        let delay = coro.io_deadline_ms - now
+        if deadline <= now : return 0
+        let delay = deadline - now
         if delay >= ext.INFINITE.to(u64) : return ext.INFINITE - 1
         return delay.to(u32)
     }
@@ -432,8 +313,8 @@ fn win_io_timeout() u32 {
 }
 
 fn win_next_timeout() u32 {
-    let sleep_timeout = win_sleep_timeout()
-    let io_timeout = win_io_timeout()
+    let sleep_timeout = win_heap_timeout[HEAP_WIN_SLEEP](sleep_coros)
+    let io_timeout = win_heap_timeout[HEAP_WIN_IO](io_timeout_coros)
     return sleep_timeout < io_timeout ? sleep_timeout : io_timeout
 }
 

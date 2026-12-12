@@ -544,10 +544,6 @@ class H2Connection {
             client_certificate_sha256: owner.client_certificate_sha256
         }
         let response: ?Response = null
-        // The static file's metadata, read by the lookup
-        let static_info: ?fs.FileInfo = null
-        let path_str: ?String = null
-        let query_str: ?String = null
         let escaped_fields = false
         if method != "CONNECT" && isset(server.static_dirs) && static_dirs_may_match(server.static_dirs, path_view) {
             let found = static_file_view(server.static_dirs, path_view, server.static_watch)
@@ -555,8 +551,6 @@ class H2Connection {
                 if found.redirect {
                     let p = has_query ? target.range(0, qpos) : target
                     let q = has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : ""
-                    path_str = p
-                    query_str = q
                     response = Response.redirect(static_redirect_location(p, q), 301)
                 } else {
                     if owner.worker.over_memory() {
@@ -599,27 +593,10 @@ class H2Connection {
                     }
                     return
                 }
-                if !rw.responded {
-                    response = Response.empty(400)
-                } else if isset(rw.direct_response) {
-                    response = rw.direct_response
-                } else if isset(rw.direct_file) {
-                    response = Response {
-                        status: rw.direct_status
-                        header_list: rw.direct_headers
-                        source: ResponseSource { filepath: rw.direct_file, filename: rw.direct_filename }
-                    }
-                } else if isset(rw.direct_stream) {
-                    response = Response {
-                        status: rw.direct_status
-                        content_type: rw.direct_content_type
-                        header_list: rw.direct_headers
-                        source: ResponseSource { stream_reader: rw.direct_stream, stream_size: rw.direct_stream_size, filename: rw.direct_filename }
-                    }
-                }
+                response = rw.to_buffered_response()
             } else {
-                let p = path_str ?? (has_query ? target.range(0, qpos) : target)
-                let q = query_str ?? (has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : "")
+                let p = has_query ? target.range(0, qpos) : target
+                let q = has_query ? target.range(qpos + 1, target.bytes - qpos - 1) : ""
                 let request = Request {
                     method: method
                     path: p
@@ -637,7 +614,7 @@ class H2Connection {
         }
         if !isset(response) : return
         if stream.cancelled || this.closed : return
-        this.respond(stream, &req_view, response, static_info) ! {
+        this.respond(stream, &req_view, response) ! {
             if !this.closed {
                 this.session.reset_stream(stream.id, 2)
             }
@@ -661,6 +638,13 @@ class H2Connection {
         }
     }
 
+    fn finish_deferred_state() {
+        if this.handlers == 0 && this.session.draining && this.session.streams.length == 0 {
+            this.finish_drain()
+        }
+        if this.session.has_output() : this.owner.worker.dispatch_h2_flush(this)
+    }
+
     // Zero-copy direct response called synchronously from `ResponseWriter.send()`.
     // Emits headers + body straight into `session.out_buf`; if flow control requires
     // yielding, copies only the remaining tail into `rw.output` before yielding so a
@@ -676,10 +660,7 @@ class H2Connection {
         if stream.local_closed && stream.remote_closed && !stream.cancelled {
             h2_recycle_stream(stream)
         }
-        if this.handlers == 0 && this.session.draining && this.session.streams.length == 0 {
-            this.finish_drain()
-        }
-        if this.session.has_output() : this.owner.worker.dispatch_h2_flush(this)
+        this.finish_deferred_state()
     }
 
     fn finish_deferred_tail(stream: H2Stream, own: ByteBuffer, trailers: ?Array[HpackField]) {
@@ -698,10 +679,7 @@ class H2Connection {
         if stream.local_closed && stream.remote_closed && !stream.cancelled {
             h2_recycle_stream(stream)
         }
-        if this.handlers == 0 && this.session.draining && this.session.streams.length == 0 {
-            this.finish_drain()
-        }
-        if this.session.has_output() : worker.dispatch_h2_flush(this)
+        this.finish_deferred_state()
     }
 
     fn finish_deferred_tail_inner(stream: H2Stream, own: ByteBuffer, trailers: ?Array[HpackField]) !H2Error {
@@ -713,10 +691,7 @@ class H2Connection {
     fn cancel_deferred(stream: H2Stream) {
         if stream.cancelled || this.closed : return
         this.session.reset_stream(stream.id, 8)
-        if this.handlers == 0 && this.session.draining && this.session.streams.length == 0 {
-            this.finish_drain()
-        }
-        if this.session.has_output() : this.owner.worker.dispatch_h2_flush(this)
+        this.finish_deferred_state()
     }
 
     fn respond_direct_body(stream: H2Stream, body: local &[u8], code: u16, content_type: String, extra: ?Headers, rw: ResponseWriter, trailer_headers: ?Headers, no_yield: bool (false)) {
@@ -743,37 +718,13 @@ class H2Connection {
         if isset(extra) : content_type = extra.get("content-type") !? content_type
 
         let compressed: ?ByteBuffer = null
-        if this.owner.worker.server.compress && status != 204 && status != 304 && size >= GZIP_MIN_SIZE
-            && response_gzip_type(content_type) && !(isset(extra) && extra.has("content-encoding")) {
-            headers.append(.{ name: "vary", value: "Accept-Encoding" })
-            let accept_enc = find_h2_header_view(stream.fields, "accept-encoding") ?? ""
-            if accept_enc.length > 0 {
-                if request_accepts_zstd(accept_enc) {
-                    let scratch = gzip_scratch
-                    scratch.clear()
-                    compress.zstd_into(body, scratch, this.owner.worker.server.compress_level) ! panic("Compressing into memory cannot fail")
-                    compressed = scratch
-                    size = scratch.length
-                    headers.append(.{ name: "content-encoding", value: "zstd" })
-                } else if request_accepts_gzip(accept_enc) {
-                    let scratch = gzip_scratch
-                    scratch.clear()
-                    compress.gzip_into(body, scratch, this.owner.worker.server.compress_level) ! panic("Compressing into memory cannot fail")
-                    compressed = scratch
-                    size = scratch.length
-                    headers.append(.{ name: "content-encoding", value: "gzip" })
-                }
-            }
+        if this.owner.worker.server.compress && size >= GZIP_MIN_SIZE {
+            compressed = h2_compress_scratch(headers, body, content_type, status, stream.fields, this.owner.worker.server, extra)
+            if isset(compressed) : size = compressed.length
         }
 
         if response_content_type_is_safe(content_type) : headers.append(.{ name: "content-type", value: content_type })
-        if isset(extra) {
-            each extra as value, name {
-                if response_header_is_framing(name) : continue
-                let field = HpackField { name: name.lower(), value: value, never_index: true }
-                if h2_regular_field(field) : headers.append(field)
-            }
-        }
+        if isset(extra) : h2_append_extra_headers(headers, extra)
         let alt_svc = this.alt_svc
         if alt_svc.bytes > 0 && (!isset(extra) || !extra.has("alt-svc")) {
             headers.append(.{ name: "alt-svc", value: alt_svc })
@@ -828,9 +779,9 @@ class H2Connection {
 
     // Zero-Response-alloc static file path for HTTP/2 `static_dirs`.
     fn respond_static_file(stream: H2Stream, request: &RequestView, path: String, known_info: ?fs.FileInfo, known_cached: ?CachedFile, known_watched: bool (false)) !H2Error {
-        let info = known_info
-        if !isset(info) : info = fs.stat(path) !? null
-        if !isset(info) || info.kind == fs.FileKind.directory {
+        let rf = resolve_framed_file(path, request.method, stream.fields, this.owner.worker.server, 200, "", null, known_info, known_cached, known_watched) !>
+        defer h2_close_file(rf.file)
+        if !rf.found {
             let headers = h2_resp_headers
             headers.clear()
             headers.append(.{ name: ":status", value: "404" })
@@ -839,128 +790,45 @@ class H2Connection {
             this.session.send_headers(stream, headers, true) !>
             return
         }
-        let cached = known_cached ?? cached_file(path, info)
-        let content_type = isset(cached) ? cached.content_type : fs.mime_type(fs.extension(path))
-        let is_get = request.method.equals("GET")
-        let is_head = !is_get && request.method.equals("HEAD")
-        let has_plan = is_get || is_head
-        let fh = scan_h2_file_headers(stream.fields, is_get)
-        let plan = has_plan
-            ? file_plan(isset(cached) ? cached.meta : file_meta(info.size, info.modified_time), content_type, this.owner.worker.server.compress,
-                fh.if_none_match, fh.if_modified_since, fh.range, fh.if_range, fh.accept_encoding)
-            : FilePlan {}
-        let body = ""
-        let file: ?fs.FileStream = null
-        let source: ?io.Reader = null
-        let size: uint = 0
-        let status: u16 = 200
-        let cached_body = false
-        let open_body = false
-        if isset(cached) && !(has_plan && (plan.status == 304 || plan.status == 416)) {
-            let sidecar: ?String = null
-            if has_plan : sidecar = cached_precompressed(cached, content_type, this.owner.worker.server.compress, fh.accept_encoding, &plan, known_watched)
-            if isset(sidecar) {
-                body = sidecar
-            } else {
-                let data = cached_file_data(cached)
-                if !isset(data) {
-                    has_plan = false
-                    status = 500
-                    body = ""
-                } else if has_plan && plan.zstd {
-                    body = cached_file_zstd(cached, data, this.owner.worker.server.compress_level)
-                } else if has_plan && plan.gzip {
-                    body = cached_file_gzip(cached, data, this.owner.worker.server.compress_level)
-                } else if has_plan {
-                    body = (plan.start == 0 && plan.length == data.bytes) ? data : data.range(plan.start, plan.length)
-                } else {
-                    body = data
-                }
-            }
-            size = body.bytes
-            cached_body = true
-        } else if has_plan {
-            if plan.status == 304 || plan.status == 416 {
-                size = 0
-            } else {
-                file = open_precompressed_sidecar(path, info, content_type, this.owner.worker.server.compress, fh.accept_encoding, &plan)
-                if isset(file) {
-                    source = file.to(io.Reader)
-                    size = plan.length
-                }
-            }
-        }
-        if !cached_body && !isset(file) && !(has_plan && (plan.status == 304 || plan.status == 416)) {
-            file = fs.stream(path) !? null
-            if isset(file) {
-                source = file.to(io.Reader)
-                size = info.size
-            } else {
-                has_plan = false
-                status = 404
-                size = 0
-            }
-        }
-        defer h2_close_file(file)
-        if has_plan {
-            status = plan.status
-            if !cached_body || plan.status == 304 || plan.status == 416 : size = plan.length
-            if isset(file) && plan.start > 0 : file.seek(plan.start.to(int)) ! throw .protocol
-            if (plan.zstd || plan.gzip) && isset(file) && is_head {
-                source = null
-                open_body = true
-            } else if (plan.zstd || plan.gzip) && isset(file) {
-                let data = io.read_all(file.to(io.Reader)) ! throw .protocol
-                if data.length != plan.size : throw .protocol
-                source = null
-                body = plan.zstd ? compress.zstd(data, this.owner.worker.server.compress_level) : compress.gzip(data, this.owner.worker.server.compress_level)
-                size = body.bytes
-            }
-            if status == 304 || status == 416 : source = null
-        }
+        let status = rf.status
+        let content_type = rf.content_type
         let headers = h2_resp_headers
         headers.clear()
         headers.append(.{ name: ":status", value: status == 200 ? "200" : status.to_string() })
-        if has_plan {
-            if status == 416 {
-                content_type = "text/plain"
-                headers.append(.{ name: "content-range", value: "bytes */" + plan.size })
-            } else {
-                h2_file_plan_fields(headers, plan)
-            }
-        }
+        if rf.has_plan : content_type = h2_apply_file_plan_headers(headers, status, rf.plan, content_type)
         let cl: ?uint = null
-        if status != 304 || !has_plan {
+        if status != 304 || !rf.has_plan {
             if response_content_type_is_safe(content_type) : headers.append(.{ name: "content-type", value: content_type })
-            if status != 204 && !open_body {
-                if size < 64 : headers.append(.{ name: "content-length", value: h2_small_ints[size] })
-                else : cl = size
+            if status != 204 && !rf.open_body {
+                if rf.size < 64 : headers.append(.{ name: "content-length", value: h2_small_ints[rf.size] })
+                else : cl = rf.size
             }
         }
         let alt_svc = this.alt_svc
         if alt_svc.bytes > 0 : headers.append(.{ name: "alt-svc", value: alt_svc })
-        let no_body = is_head || status == 204 || status == 304 || (size == 0 && !open_body)
+        let no_body = rf.is_head || status == 204 || status == 304 || (rf.size == 0 && !rf.open_body)
         this.session.send_headers(stream, headers, no_body, cl) !>
         if no_body : return
+        let source = rf.source
         if isset(source) {
             if this.session.out_len() >= H2_WRITE_BATCH && !this.flush() : return
             let offset: uint = 0
             let chunk_buf = h2_take_chunk_buf()
             defer h2_give_chunk_buf(chunk_buf)
-            while offset < size && !stream.cancelled && !this.closed {
-                let amount = size - offset
+            while offset < rf.size && !stream.cancelled && !this.closed {
+                let amount = rf.size - offset
                 if amount > 16_384 : amount = 16_384
                 let read = source.read(chunk_buf.view_spare(amount)) ! throw .protocol
                 if read == 0 || read > amount : throw .protocol
-                if !this.send_all_data_slice(stream, chunk_buf.view_spare(amount).view(0, read), offset + read == size) !> : return
+                if !this.send_all_data_slice(stream, chunk_buf.view_spare(amount).view(0, read), offset + read == rf.size) !> : return
                 offset += read
             }
             return
         }
-        this.send_all_data_slice(stream, body.view(0, size), true) !>
+        this.send_all_data_slice(stream, rf.body.view(0, rf.size), true) !>
     }
 
-    fn respond(stream: H2Stream, request: &RequestView, response: Response, known_info: ?fs.FileInfo (null)) !H2Error {
+    fn respond(stream: H2Stream, request: &RequestView, response: Response) !H2Error {
         let source = response.stream_reader
         let file: ?fs.FileStream = null
         let body = response.body
@@ -974,126 +842,33 @@ class H2Connection {
         let extra = response.header_list
         let has_plan = false
         let plan = FilePlan {}
-        let path = response.filepath
-        let cached: ?CachedFile = null
         let cached_body = false
+        let path = response.filepath
         if isset(path) {
-            let info = known_info
-            if !isset(info) : info = fs.stat(path) !? null
-            if isset(info) && info.kind != fs.FileKind.directory {
-                cached = cached_file(path, info)
-                content_type = isset(cached) ? cached.content_type : fs.mime_type(fs.extension(path))
-                if isset(extra) : content_type = extra.get("content-type") !? content_type
-                let is_get = request.method.equals("GET")
-                let is_head = !is_get && request.method.equals("HEAD")
-                has_plan = status == 200 && (is_get || is_head) && !(isset(extra) && (extra.has("etag") || extra.has("last-modified") || extra.has("content-encoding")))
-                let fh = scan_h2_file_headers(stream.fields, is_get)
-                if has_plan {
-                    plan = file_plan(isset(cached) ? cached.meta : file_meta(info.size, info.modified_time), content_type, this.owner.worker.server.compress,
-                        fh.if_none_match, fh.if_modified_since, fh.range, fh.if_range, fh.accept_encoding)
-                }
-                let in_memory = cached
-                if isset(in_memory) && !(has_plan && (plan.status == 304 || plan.status == 416)) {
-                    // Sent from memory: a sidecar, the gzipped file or (part of) the file itself
-                    let sidecar: ?String = null
-                    if has_plan : sidecar = cached_precompressed(in_memory, content_type, this.owner.worker.server.compress, fh.accept_encoding, &plan)
-                    if isset(sidecar) {
-                        body = sidecar
-                    } else {
-                        let data = cached_file_data(in_memory)
-                        if !isset(data) {
-                            has_plan = false
-                            status = 500
-                            body = ""
-                        } else if has_plan && plan.zstd {
-                            body = cached_file_zstd(in_memory, data, this.owner.worker.server.compress_level)
-                        } else if has_plan && plan.gzip {
-                            body = cached_file_gzip(in_memory, data, this.owner.worker.server.compress_level)
-                        } else if has_plan {
-                            body = (plan.start == 0 && plan.length == data.bytes) ? data : data.range(plan.start, plan.length)
-                        } else {
-                            body = data
-                        }
-                    }
-                    source = null
-                    size = body.bytes
-                    cached_body = true
-                } else if has_plan {
-                    if plan.status == 304 || plan.status == 416 {
-                        size = 0
-                    } else {
-                        file = open_precompressed_sidecar(path, info, content_type, this.owner.worker.server.compress, fh.accept_encoding, &plan)
-                        if isset(file) {
-                            source = file.to(io.Reader)
-                            size = plan.length
-                        }
-                    }
-                }
-                if !cached_body && !isset(file) && !(has_plan && (plan.status == 304 || plan.status == 416)) {
-                    file = fs.stream(path) !? null
-                    if isset(file) {
-                        source = file.to(io.Reader)
-                        size = info.size
-                    } else {
-                        has_plan = false
-                        status = 404
-                        size = 0
-                    }
-                }
-            } else {
-                status = 404
-                size = 0
-            }
+            let rf = resolve_framed_file(path, request.method, stream.fields, this.owner.worker.server, status, content_type, extra, null, null, false) !>
+            status = rf.status
+            content_type = rf.content_type
+            body = rf.body
+            file = rf.file
+            source = rf.source
+            size = rf.size
+            has_plan = rf.has_plan
+            plan = rf.plan
+            cached_body = rf.cached_body
+            open_body = rf.open_body
         }
         defer h2_close_file(file)
-        if has_plan {
-            status = plan.status
-            if !cached_body || plan.status == 304 || plan.status == 416 : size = plan.length
-            open_body = false
-            if isset(file) && plan.start > 0 : file.seek(plan.start.to(int)) ! throw .protocol
-            // A HEAD answer is not compressed only to count its bytes: the length is left out
-            if (plan.zstd || plan.gzip) && isset(file) && request.method.equals("HEAD") {
-                source = null
-                open_body = true
-            } else if (plan.zstd || plan.gzip) && isset(file) {
-                let data = io.read_all(file.to(io.Reader)) ! throw .protocol
-                if data.length != plan.size : throw .protocol
-                source = null
-                body = plan.zstd ? compress.zstd(data, this.owner.worker.server.compress_level) : compress.gzip(data, this.owner.worker.server.compress_level)
-                size = body.bytes
-            }
-            if status == 304 || status == 416 : source = null
-        }
         if status < 200 || status > 599 : status = 500
         let headers = h2_resp_headers
         headers.clear()
         headers.append(.{ name: ":status", value: status == 200 ? "200" : status.to_string() })
         if isset(extra) : content_type = extra.get("content-type") !? content_type
         // `Server.compress`: a body in memory is sent compressed (zstd or gzip) to a client that takes it
-        if !isset(source) && !has_plan && !cached_body && this.owner.worker.server.compress && status != 204 && status != 304 && body.bytes >= GZIP_MIN_SIZE
-            && response_gzip_type(content_type) && !(isset(extra) && extra.has("content-encoding")) {
-            headers.append(.{ name: "vary", value: "Accept-Encoding" })
-            let accept_enc = request.header_view("accept-encoding") !? ""
-            if accept_enc.length > 0 {
-                if request_accepts_zstd(accept_enc) {
-                    body = compress.zstd(body, this.owner.worker.server.compress_level)
-                    size = body.bytes
-                    headers.append(.{ name: "content-encoding", value: "zstd" })
-                } else if request_accepts_gzip(accept_enc) {
-                    body = compress.gzip(body, this.owner.worker.server.compress_level)
-                    size = body.bytes
-                    headers.append(.{ name: "content-encoding", value: "gzip" })
-                }
-            }
+        if !isset(source) && !has_plan && !cached_body && this.owner.worker.server.compress && body.bytes >= GZIP_MIN_SIZE {
+            body = h2_compress_body_string(headers, body, content_type, status, stream.fields, this.owner.worker.server, extra)
+            size = body.bytes
         }
-        if has_plan {
-            if status == 416 {
-                content_type = "text/plain"
-                headers.append(.{ name: "content-range", value: "bytes */" + plan.size })
-            } else {
-                h2_file_plan_fields(headers, plan)
-            }
-        }
+        if has_plan : content_type = h2_apply_file_plan_headers(headers, status, plan, content_type)
         // Its own list: the body below can wait for the peer while other responses go out
         let trailer_headers = response.trailer_list
         let trailers = isset(trailer_headers) ? h2_trailer_fields(trailer_headers, Array[HpackField].new(trailer_headers.length)) : null
@@ -1106,25 +881,13 @@ class H2Connection {
                 else : cl = size
             }
         }
-        if isset(extra) {
-            each extra as value, name {
-                if response_header_is_framing(name) : continue
-                let field = HpackField { name: h2_lower_name(name), value: value, never_index: true }
-                if h2_regular_field(field) : headers.append(field)
-            }
-        }
+        if isset(extra) : h2_append_extra_headers(headers, extra)
         let alt_svc = this.alt_svc
         if alt_svc.bytes > 0 && (!isset(extra) || !extra.has("alt-svc")) {
             headers.append(.{ name: "alt-svc", value: alt_svc })
         }
         let filename = response.filename
-        if isset(filename) && response_header_value_is_safe(filename) && (!isset(extra) || !extra.has("content-disposition")) {
-            let disposition = ByteBuffer.new()
-            disposition.write("attachment; filename=\"")
-            write_response_quoted_header_value(disposition, filename)
-            disposition.write("\"")
-            headers.append(.{ name: "content-disposition", value: disposition.into_string() })
-        }
+        if isset(filename) : h2_append_content_disposition(headers, filename, extra)
         let no_body = request.method.equals("HEAD") || status == 204 || status == 304 || (size == 0 && !open_body)
         this.session.send_headers(stream, headers, no_body && !has_trailers, cl) !>
         if no_body {
@@ -1275,5 +1038,206 @@ fn h2_file_plan_fields(headers: Array[HpackField], plan: FilePlan) {
     else if plan.encoding.bytes > 0 : headers.append(.{ name: "content-encoding", value: plan.encoding })
     if plan.status == 206 {
         headers.append(.{ name: "content-range", value: "bytes " + plan.start + "-" + (plan.start + plan.length - 1) + "/" + plan.size })
+    }
+}
+
+fn h2_apply_file_plan_headers(headers: Array[HpackField], status: u16, plan: FilePlan, content_type: String) String $inline {
+    if status == 416 {
+        headers.append(.{ name: "content-range", value: "bytes */" + plan.size })
+        return "text/plain"
+    }
+    h2_file_plan_fields(headers, plan)
+    return content_type
+}
+
+fn h2_append_extra_headers(headers: Array[HpackField], extra: Headers) {
+    each extra as value, name {
+        if response_header_is_framing(name) : continue
+        let field = HpackField { name: h2_lower_name(name), value: value, never_index: true }
+        if h2_regular_field(field) : headers.append(field)
+    }
+}
+
+fn h2_append_content_disposition(headers: Array[HpackField], filename: String, extra: ?Headers) {
+    if !response_header_value_is_safe(filename) || (isset(extra) && extra.has("content-disposition")) : return
+    let disposition = ByteBuffer.new()
+    disposition.write("attachment; filename=\"")
+    write_response_quoted_header_value(disposition, filename)
+    disposition.write("\"")
+    headers.append(.{ name: "content-disposition", value: disposition.into_string() })
+}
+
+fn h2_compress_scratch(headers: Array[HpackField], body: local &[u8], content_type: String, status: u16, req_fields: ?Array[HpackField], server: atomic ServerWorkerData, extra: ?Headers) ?ByteBuffer {
+    if !server.compress || status == 204 || status == 304 || body.length < GZIP_MIN_SIZE
+        || !response_gzip_type(content_type) || (isset(extra) && extra.has("content-encoding")) : return null
+    headers.append(.{ name: "vary", value: "Accept-Encoding" })
+    let accept_enc: local &[u8] = isset(req_fields) ? (find_h2_header_view(req_fields, "accept-encoding") ?? "") : ""
+    if accept_enc.length == 0 : return null
+    let use_zstd = request_accepts_zstd(accept_enc)
+    if !use_zstd && !request_accepts_gzip(accept_enc) : return null
+    let scratch = gzip_scratch
+    scratch.clear()
+    if use_zstd {
+        compress.zstd_into(body, scratch, server.compress_level) ! panic("Compressing into memory cannot fail")
+        headers.append(.{ name: "content-encoding", value: "zstd" })
+    } else {
+        compress.gzip_into(body, scratch, server.compress_level) ! panic("Compressing into memory cannot fail")
+        headers.append(.{ name: "content-encoding", value: "gzip" })
+    }
+    return scratch
+}
+
+fn h2_compress_body_string(headers: Array[HpackField], body: String, content_type: String, status: u16, req_fields: ?Array[HpackField], server: atomic ServerWorkerData, extra: ?Headers) String {
+    if !server.compress || status == 204 || status == 304 || body.bytes < GZIP_MIN_SIZE
+        || !response_gzip_type(content_type) || (isset(extra) && extra.has("content-encoding")) : return body
+    headers.append(.{ name: "vary", value: "Accept-Encoding" })
+    let accept_enc: local &[u8] = isset(req_fields) ? (find_h2_header_view(req_fields, "accept-encoding") ?? "") : ""
+    if accept_enc.length == 0 : return body
+    if request_accepts_zstd(accept_enc) {
+        headers.append(.{ name: "content-encoding", value: "zstd" })
+        return compress.zstd(body, server.compress_level)
+    }
+    if request_accepts_gzip(accept_enc) {
+        headers.append(.{ name: "content-encoding", value: "gzip" })
+        return compress.gzip(body, server.compress_level)
+    }
+    return body
+}
+
+struct ResolvedFile {
+    found: bool (true)
+    status: u16 (200)
+    content_type: String ("")
+    body: String ("")
+    file: ?fs.FileStream (null)
+    source: ?io.Reader (null)
+    size: uint (0)
+    has_plan: bool (false)
+    plan: FilePlan (.{})
+    cached_body: bool (false)
+    open_body: bool (false)
+    is_head: bool (false)
+}
+
+fn resolve_framed_file(
+    path: String,
+    method: local &[u8],
+    fields: ?Array[HpackField],
+    server: atomic ServerWorkerData,
+    initial_status: u16,
+    default_ct: String,
+    extra: ?Headers,
+    known_info: ?fs.FileInfo,
+    known_cached: ?CachedFile,
+    known_watched: bool
+) ResolvedFile !H2Error $inline {
+    let info = known_info ?? (fs.stat(path) !? null)
+    if !isset(info) || info.kind == fs.FileKind.directory {
+        return ResolvedFile { found: false, status: 404, content_type: default_ct }
+    }
+    let cached = known_cached ?? cached_file(path, info)
+    let content_type = isset(cached) ? cached.content_type : fs.mime_type(fs.extension(path))
+    if isset(extra) : content_type = extra.get("content-type") !? content_type
+    let is_get = method.equals("GET")
+    let is_head = !is_get && method.equals("HEAD")
+    let has_plan = initial_status == 200 && (is_get || is_head)
+        && !(isset(extra) && (extra.has("etag") || extra.has("last-modified") || extra.has("content-encoding")))
+    let fh = isset(fields) ? scan_h2_file_headers(fields, is_get) : FileRequestHeaders {}
+    let plan = has_plan
+        ? file_plan(isset(cached) ? cached.meta : file_meta(info.size, info.modified_time), content_type, server.compress,
+            fh.if_none_match, fh.if_modified_since, fh.range, fh.if_range, fh.accept_encoding)
+        : FilePlan {}
+    let body = ""
+    let file: ?fs.FileStream = null
+    let source: ?io.Reader = null
+    let size: uint = 0
+    let status = initial_status
+    let cached_body = false
+    let open_body = false
+    if isset(cached) && !(has_plan && (plan.status == 304 || plan.status == 416)) {
+        let sidecar: ?String = null
+        if has_plan : sidecar = cached_precompressed(cached, content_type, server.compress, fh.accept_encoding, &plan, known_watched)
+        if isset(sidecar) {
+            body = sidecar
+        } else {
+            let data = cached_file_data(cached)
+            if !isset(data) {
+                has_plan = false
+                status = 500
+                body = ""
+            } else if has_plan && plan.zstd {
+                body = cached_file_zstd(cached, data, server.compress_level)
+            } else if has_plan && plan.gzip {
+                body = cached_file_gzip(cached, data, server.compress_level)
+            } else if has_plan {
+                body = (plan.start == 0 && plan.length == data.bytes) ? data : data.range(plan.start, plan.length)
+            } else {
+                body = data
+            }
+        }
+        size = body.bytes
+        cached_body = true
+    } else if has_plan {
+        if plan.status == 304 || plan.status == 416 {
+            size = 0
+        } else {
+            file = open_precompressed_sidecar(path, info, content_type, server.compress, fh.accept_encoding, &plan)
+            if isset(file) {
+                source = file.to(io.Reader)
+                size = plan.length
+            }
+        }
+    }
+    if !cached_body && !isset(file) && !(has_plan && (plan.status == 304 || plan.status == 416)) {
+        file = fs.stream(path) !? null
+        if isset(file) {
+            source = file.to(io.Reader)
+            size = info.size
+        } else {
+            has_plan = false
+            status = 404
+            size = 0
+        }
+    }
+    if has_plan {
+        status = plan.status
+        if !cached_body || plan.status == 304 || plan.status == 416 : size = plan.length
+        if isset(file) && plan.start > 0 {
+            file.seek(plan.start.to(int)) ! {
+                h2_close_file(file)
+                throw .protocol
+            }
+        }
+        if (plan.zstd || plan.gzip) && isset(file) && is_head {
+            source = null
+            open_body = true
+        } else if (plan.zstd || plan.gzip) && isset(file) {
+            let data = io.read_all(file.to(io.Reader)) ! {
+                h2_close_file(file)
+                throw .protocol
+            }
+            if data.length != plan.size {
+                h2_close_file(file)
+                throw .protocol
+            }
+            source = null
+            body = plan.zstd ? compress.zstd(data, server.compress_level) : compress.gzip(data, server.compress_level)
+            size = body.bytes
+        }
+        if status == 304 || status == 416 : source = null
+    }
+    return ResolvedFile {
+        found: true,
+        status: status,
+        content_type: content_type,
+        body: body,
+        file: file,
+        source: source,
+        size: size,
+        has_plan: has_plan,
+        plan: plan,
+        cached_body: cached_body,
+        open_body: open_body,
+        is_head: is_head
     }
 }

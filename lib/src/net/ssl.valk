@@ -79,18 +79,7 @@ global ca_paths: ?Array[String]
     /// the file.
     + fn set_client_ca(ca_file: String, required: bool (true)) !NetError {
         @unsafe
-        // The name list last: once loaded, nothing fails before the context owns it
-        if SSL_CTX_load_verify_locations(this.ctx, ca_file.data_cstring, null) != 1 {
-            ERR_clear_error()
-            throw .ssl
-        }
-        let names = SSL_load_client_CA_file(ca_file.data_cstring)
-        if !isset(names) {
-            ERR_clear_error()
-            throw .ssl
-        }
-        SSL_CTX_set_client_CA_list(this.ctx, names)
-        SSL_CTX_set_verify(this.ctx, required ? SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT : SSL_VERIFY_PEER, null)
+        ssl_ctx_set_client_ca(this.ctx, ca_file, required) !>
     }
 
     /// Returns a new server session using `context`, for one connection.
@@ -110,6 +99,53 @@ global ca_paths: ?Array[String]
         @unsafe
         SSL_CTX_free(this.ctx)
     }
+}
+
+fn ssl_ctx_set_client_ca(ctx: SSL_CTX, ca_file: String, required: bool) !NetError {
+    @unsafe
+    // The name list last: once loaded, nothing fails before the context owns it
+    if SSL_CTX_load_verify_locations(ctx, ca_file.data_cstring, null) != 1 {
+        ERR_clear_error()
+        throw .ssl
+    }
+    let names = SSL_load_client_CA_file(ca_file.data_cstring)
+    if !isset(names) {
+        ERR_clear_error()
+        throw .ssl
+    }
+    SSL_CTX_set_client_CA_list(ctx, names)
+    SSL_CTX_set_verify(ctx, required ? SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT : SSL_VERIFY_PEER, null)
+}
+
+fn x509_sha256(cert: X509) ?String {
+    @unsafe
+    let digest: [u8 x 32] = { 0... }
+    let digest_length: u32 = 0
+    if X509_digest(cert, EVP_sha256(), @ref(digest).@cast(*u8), @ref(digest_length)) != 1
+        || digest_length != 32 : return null
+    let output: [u8 x 64] = { 0... }
+    let i: uint = 0
+    while i < 32 {
+        let offset = i * 2
+        let length = digest[i].to_base_to_ptr(16, &output[offset], true)
+        if length == 1 {
+            output[offset + 1] = output[offset]
+            output[offset] = '0'
+        }
+        i++
+    }
+    return String.copy_from_ptr(&output, 64)
+}
+
+fn x509_subject(cert: X509) ?String {
+    @unsafe
+    let bio = BIO_new(BIO_s_mem()) ?! return null
+    let written = X509_NAME_print_ex(bio, X509_get_subject_name(cert), 0, XN_FLAG_RFC2253)
+    let data: ?ptr = null
+    let length = BIO_ctrl(bio, BIO_CTRL_INFO, 0, @ref(data)).to(int)
+    let subject = written >= 0 && length >= 0 && isset(data) ? String.copy_from_ptr(data, length.to(uint)) : null
+    BIO_free(bio)
+    return subject
 }
 
 /// One TLS session over one socket, either client or server side.
@@ -188,16 +224,9 @@ global ca_paths: ?Array[String]
         return paths.copy()
     }
 
-    /// Returns a client session that verifies the server certificate.
-    ///
-    /// Loads the first CA bundle from `default_ca_cert_paths` that OpenSSL accepts, or
-    /// OpenSSL's default verify paths when none does; on Windows it then also trusts the
-    /// certificates of the system store, so no `cacert.pem` is needed. Each session owns its
-    /// own OpenSSL context. Tagged `$default`, so it also supplies `Ssl`'s default value.
-    + static fn new() Ssl $default {
+    static fn new_client(quic: bool) Ssl {
         @unsafe
-        let method = TLS_client_method()
-        let ctx = SSL_CTX_new(method)
+        let ctx = SSL_CTX_new(quic ? OSSL_QUIC_client_method() : TLS_client_method())
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null)
 
         let found = false
@@ -214,7 +243,7 @@ global ca_paths: ?Array[String]
             trust_windows_roots(ctx)
             #end
         }
-        SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_RELEASE_BUFFERS, null)
+        if !quic : SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_RELEASE_BUFFERS, null)
         ERR_clear_error()
 
         return Ssl {
@@ -223,28 +252,18 @@ global ca_paths: ?Array[String]
         }
     }
 
+    /// Returns a client session that verifies the server certificate.
+    ///
+    /// Loads the first CA bundle from `default_ca_cert_paths` that OpenSSL accepts, or
+    /// OpenSSL's default verify paths when none does; on Windows it then also trusts the
+    /// certificates of the system store, so no `cacert.pem` is needed. Each session owns its
+    /// own OpenSSL context. Tagged `$default`, so it also supplies `Ssl`'s default value.
+    + static fn new() Ssl $default {
+        return SELF.new_client(false)
+    }
+
     static fn new_quic() Ssl {
-        @unsafe
-        let ctx = SSL_CTX_new(OSSL_QUIC_client_method())
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null)
-        let found = false
-        let ca_paths = SELF.default_ca_cert_paths()
-        each ca_paths as path {
-            if SSL_CTX_load_verify_locations(ctx, path.data_cstring, null) != 1 : continue
-            found = true
-            break
-        }
-        if !found {
-            SSL_CTX_set_default_verify_paths(ctx)
-            #if OS == "win"
-            trust_windows_roots(ctx)
-            #end
-        }
-        ERR_clear_error()
-        return Ssl {
-            ctx: ctx
-            ssl: SSL_new(ctx)
-        }
+        return SELF.new_client(true)
     }
 
     /// Trusts the CA certificates in the PEM file `path` and stores it as `cert_file`.
@@ -394,24 +413,7 @@ global ca_paths: ?Array[String]
         if this.ssl_freed : return this.cached_peer_sha256 ?! throw .ssl
         @unsafe
         let certificate = this.peer_certificate() ?! throw .ssl
-
-        let digest: [u8 x 32] = { 0... }
-        let digest_length: u32 = 0
-        if X509_digest(certificate, EVP_sha256(), @ref(digest).@cast(*u8), @ref(digest_length)) != 1
-            || digest_length != 32 : throw .ssl
-
-        let output: [u8 x 64] = { 0... }
-        let i: uint = 0
-        while i < 32 {
-            let offset = i * 2
-            let length = digest[i].to_base_to_ptr(16, &output[offset], true)
-            if length == 1 {
-                output[offset + 1] = output[offset]
-                output[offset] = '0'
-            }
-            i++
-        }
-        return String.copy_from_ptr(&output, 64)
+        return x509_sha256(certificate) ?! throw .ssl
     }
 
     /// Returns the subject of the peer certificate in RFC 2253 form, such as
@@ -423,13 +425,7 @@ global ca_paths: ?Array[String]
         if this.ssl_freed : return this.cached_peer_subject ?! throw .ssl
         @unsafe
         let certificate = this.peer_certificate() ?! throw .ssl
-        let bio = BIO_new(BIO_s_mem()) ?! throw .ssl
-        let written = X509_NAME_print_ex(bio, X509_get_subject_name(certificate), 0, XN_FLAG_RFC2253)
-        let data: ?ptr = null
-        let length = BIO_ctrl(bio, BIO_CTRL_INFO, 0, @ref(data)).to(int)
-        let subject = written >= 0 && length >= 0 && isset(data) ? String.copy_from_ptr(data, length.to(uint)) : null
-        BIO_free(bio)
-        return subject ?! throw .ssl
+        return x509_subject(certificate) ?! throw .ssl
     }
 
     // The certificate the peer sent in the handshake
@@ -714,20 +710,8 @@ global ca_paths: ?Array[String]
                     if spent >= timeout_ms : throw .io(.timeout)
                     wait = timeout_ms - spent
                 }
-                if err == ERROR.WANT_READ {
-                    let ev = this.await_io(fd, true, false, wait)
-                    // Closed meanwhile: the number may name another socket by now
-                    if this.closed : throw .io(.closed)
-                    if ev.is_timeout() : throw .io(.timeout)
-                    if !ev.is_readable() : throw .io(.closed)
-                    continue
-                }
-                if err == ERROR.WANT_WRITE {
-                    if fd == io.INVALID_FD : throw .ssl
-                    let ev = this.await_io(fd, false, true, wait)
-                    if this.closed : throw .io(.closed)
-                    if ev.is_timeout() : throw .io(.timeout)
-                    if ev.is_closed() || !ev.is_writable() : throw .io(.closed)
+                if err == ERROR.WANT_READ || err == ERROR.WANT_WRITE {
+                    this.await_want(fd, err, wait, true) !>
                     continue
                 }
                 this.update_error()
@@ -798,13 +782,37 @@ global ca_paths: ?Array[String]
             if result >= 0 : break
             let err = SSL_get_error(this.ssl, result)
             if err != ERROR.WANT_READ && err != ERROR.WANT_WRITE : throw .ssl
-            let ev = this.await_io(this.fd, err == ERROR.WANT_READ, err == ERROR.WANT_WRITE, timeout_ms)
-            if ev.is_timeout() : throw .io(.timeout)
-            if err == ERROR.WANT_READ {
-                if !ev.is_readable() : throw .io(.closed)
-            } else if ev.is_closed() || !ev.is_writable() : throw .io(.closed)
+            this.await_want(this.fd, err, timeout_ms, false) !>
         }
         this.connected = false
+    }
+
+    fn await_want(fd: Fd, err: ERROR, timeout_ms: uint, check_closed: bool) !NetError {
+        let ev = this.await_io(fd, err == ERROR.WANT_READ, err == ERROR.WANT_WRITE, timeout_ms)
+        if check_closed && this.closed : throw .io(.closed)
+        if ev.is_timeout() : throw .io(.timeout)
+        if err == ERROR.WANT_READ {
+            if !ev.is_readable() : throw .io(.closed)
+        } else if ev.is_closed() || !ev.is_writable() : throw .io(.closed)
+    }
+
+    fn read_mem_rbio(buf: local mut &[u8], timeout_ms: uint, ignore_finish_err: bool) ?uint !NetError {
+        @unsafe
+        ERR_clear_error()
+        let rcvd = SSL_read(this.ssl, buf.data, buf.length)
+        if rcvd > 0 {
+            if ignore_finish_err : this.maybe_finish_mem_bio(timeout_ms) ! {}
+            else : this.maybe_finish_mem_bio(timeout_ms) !>
+            return rcvd.to(uint)
+        }
+        let err = SSL_get_error(this.ssl, rcvd)
+        if err == ERROR.ZERO_RETURN : return 0
+        if err == ERROR.WANT_READ {
+            this.maybe_finish_mem_bio(timeout_ms) !>
+            return null
+        }
+        this.record_io_error("read", err)
+        throw .ssl
     }
 
     /// Encrypts and sends all of `data`; returns the number of bytes written.
@@ -840,14 +848,11 @@ global ca_paths: ?Array[String]
                 let err = SSL_get_error(this.ssl, wbytes);
                 if err == ERROR.WANT_READ || err == ERROR.WANT_WRITE {
                     this.write_blocked = err == ERROR.WANT_WRITE
-                    let ev = this.await_io(this.fd, err == ERROR.WANT_READ, err == ERROR.WANT_WRITE, timeout_ms)
+                    this.await_want(this.fd, err, timeout_ms, true) ! {
+                        this.write_blocked = false
+                        throw E
+                    }
                     this.write_blocked = false
-                    // Closed meanwhile: the number may name another socket by now
-                    if this.closed : throw .io(.closed)
-                    if ev.is_timeout() : throw .io(.timeout)
-                    if err == ERROR.WANT_READ {
-                        if !ev.is_readable() : throw .io(.closed)
-                    } else if ev.is_closed() || !ev.is_writable() : throw .io(.closed)
                     continue
                 }
                 this.record_io_error("write", err)
@@ -867,21 +872,8 @@ global ca_paths: ?Array[String]
             return t13.recv_impl(this.fd, buf, 0, this.owner(), this.stream, true) !>
         }
         if isset(this.mem_rbio) {
-            ERR_clear_error()
-            let rcvd = SSL_read(this.ssl, buf.data, buf.length)
-            if rcvd > 0 {
-                this.maybe_finish_mem_bio(0) ! {}
-                return rcvd.to(uint)
-            }
-            let err = SSL_get_error(this.ssl, rcvd)
-            if err == ERROR.ZERO_RETURN : return 0
-            if err == ERROR.WANT_READ {
-                this.maybe_finish_mem_bio(0) !>
-                // Fall through to normal socket non-blocking SSL_read
-            } else {
-                this.record_io_error("read", err)
-                throw .ssl
-            }
+            let r = this.read_mem_rbio(buf, 0, true) !>
+            if isset(r) : return r
         }
         if this.write_blocked : return null
         ERR_clear_error()
@@ -910,20 +902,8 @@ global ca_paths: ?Array[String]
         }
 
         if isset(this.mem_rbio) {
-            ERR_clear_error()
-            let r = SSL_read(this.ssl, buf.data, buf.length)
-            if r > 0 {
-                this.maybe_finish_mem_bio(timeout_ms) !>
-                return r.to(uint)
-            }
-            let err = SSL_get_error(this.ssl, r)
-            if err == ERROR.ZERO_RETURN : return 0
-            if err == ERROR.WANT_READ {
-                this.maybe_finish_mem_bio(timeout_ms) !>
-            } else {
-                this.record_io_error("read", err)
-                throw .ssl
-            }
+            let r = this.read_mem_rbio(buf, timeout_ms, false) !>
+            if isset(r) : return r
         }
 
         let rcvd: i32 = 0
@@ -957,12 +937,7 @@ global ca_paths: ?Array[String]
                 let err = SSL_get_error(this.ssl, rcvd);
                 if err == ERROR.ZERO_RETURN : return 0
                 if err == ERROR.WANT_READ || err == ERROR.WANT_WRITE {
-                    let ev = this.await_io(this.fd, err == ERROR.WANT_READ, err == ERROR.WANT_WRITE, timeout_ms)
-                    if this.closed : throw .io(.closed)
-                    if ev.is_timeout() : throw .io(.timeout)
-                    if err == ERROR.WANT_READ {
-                        if !ev.is_readable() : throw .io(.closed)
-                    } else if ev.is_closed() || !ev.is_writable() : throw .io(.closed)
+                    this.await_want(this.fd, err, timeout_ms, true) !>
                     continue
                 }
                 this.record_io_error("read", err)
