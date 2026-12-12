@@ -1691,6 +1691,58 @@ for fn_name in sum_array_borrow sum_slice_borrow; do
     fi
 done
 
+echo "> Prevent TLS hoisting across coroutine suspensions while keeping leaf functions direct"
+tls_src="$workdir/tls-suspend.valk"
+tls_ir="$workdir/tls-suspend.ll"
+cat > "$tls_src" << 'EOF'
+class TlsBox {
+    v: int
+}
+global tls_counter: int (0)
+fn susp_point() $suspend {}
+fn leaf_tls_alloc(x: int) TlsBox {
+    tls_counter += 1
+    return TlsBox { v: x }
+}
+fn susp_tls_worker(x: int) int {
+    let a = leaf_tls_alloc(x)
+    tls_counter += 10
+    susp_point()
+    let b = leaf_tls_alloc(x + 1)
+    tls_counter += 20
+    return a.v + b.v + tls_counter
+}
+fn main() {
+    let _ = susp_tls_worker(5)
+}
+EOF
+if ! out=$("$VALK" build "$tls_src" --release --ir --no-warn -o "$tls_ir" 2>&1); then
+    echo "# Failed to emit IR for tls-suspend fixture"
+    echo "$out"
+    exit 1
+fi
+leaf_body=$(sed -n '/^define .*__leaf_tls_alloc__/,/^}/p' "$tls_ir")
+susp_body=$(sed -n '/^define .*__susp_tls_worker__/,/^}/p' "$tls_ir")
+if echo "$leaf_body" | grep -q 'valk\.tls\.'; then
+    echo "# Non-suspending leaf_tls_alloc should access TLS directly without valk.tls wrappers"
+    echo "$leaf_body"
+    exit 1
+fi
+if ! echo "$susp_body" | grep -q 'call ptr @"valk\.tls\..*__tls_counter"()'; then
+    echo "# Suspending susp_tls_worker did not route tls_counter through valk.tls wrapper"
+    echo "$susp_body"
+    exit 1
+fi
+if ! echo "$susp_body" | grep -q '__leaf_tls_alloc__.*) noinline'; then
+    echo "# Suspending susp_tls_worker did not mark TLS-using leaf call noinline"
+    echo "$susp_body"
+    exit 1
+fi
+if ! grep -q 'define internal ptr @"valk\.tls\..*__tls_counter"() nounwind noinline' "$tls_ir"; then
+    echo "# Missing noinline valk.tls wrapper definition"
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 58"
+echo "# Test count: 59"
 echo ""
