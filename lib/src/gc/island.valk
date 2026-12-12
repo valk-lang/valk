@@ -1,0 +1,426 @@
+@unsafe
+
+use mem
+use core
+
+value EPOCH_RING_SIZE (64)
+value EPOCH_RING_MASK (63)
+
+// Refcounted per-worker epoch pin table so detached islands (and unused blocks of exited threads)
+// can safely release epoch pins even if the originating worker thread has already exited.
+struct WorkerMail {
+    refs: uint (1)
+    epoch_pins: [uint x EPOCH_RING_SIZE] ({ 0... })
+}
+
+fn worker_mail_new() *WorkerMail {
+    return mem.new[WorkerMail]()
+}
+
+fn worker_mail_release(m: *WorkerMail) {
+    if atomic(m.refs - 1) == 1 : mem.free(m)
+}
+
+// Per-island persistent ownership-graph state.
+// A stealable coroutine (or local-sharing group) owns one IslandGc; all delta
+// buffers are allocated lazily on first mutation/collection so idle coroutines
+// carry no heap buffer overhead. Migrating an island between worker threads
+// transfers this single pointer in O(1).
++ struct IslandGc {
+    id: u32
+    is_detached: bool
+    // Persistent delta lists (lazy on detached islands; eager on a worker's root island)
+    prev_stack_items: ?*Bump (null)
+    props_removed: ?*Lifo (null)
+    updated_list: ?*Bump (null)
+    updated_slots: ?*Bump (null)
+    blanks: ?*Bump (null)
+    adopted: ?*Bump (null)
+    orphans: ?*Bump (null)
+    weak_cells: ?*Bump (null)
+    shared_roots: ?*Bump (null)
+
+    // Worker allocation epoch currently pinned by uncollected `is_new()` slots of this island
+    pinned_worker: ?*Gc (null)
+    pinned_mail: ?*WorkerMail (null)
+    pinned_epoch: uint (0)
+
+    // Per-island trigger and accounting
+    log_entries: uint (0)
+    log_limit: uint (131072)
+    mem_marked: uint (0)
+    mem_new: uint (0)
+    mem_trigger: uint (mem_minimum_trigger)
+    step_max: uint (mark_step_max)
+    collect_count: uint (0)
+    shared_roots_limit: uint (65536)
+    marked_max_reset_at: uint (0)
+    marked_max: uint (0)
+    marked_max_next: uint (0)
+    trigger_list: [uint x 5] ({ 0... })
+    dis_own_list: [uint x 5] ({ 0... })
+
+    // Saved suspended stack range when a detached island is parked/migrated
+    stack_sp: ?ptr (null)
+    stack_top: ?ptr (null)
+
+    static fn new(detached: bool) *IslandGc {
+        let isl = mem.new[IslandGc](.{
+            id: alloc_island_id()
+            is_detached: detached
+        })
+        if !detached {
+            isl.prev_stack_items = Bump.new()
+            isl.props_removed = Lifo.new()
+            isl.updated_list = Bump.new()
+            isl.updated_slots = Bump.new()
+            isl.blanks = Bump.new()
+            isl.adopted = Bump.new()
+            isl.orphans = Bump.new()
+            isl.weak_cells = Bump.new(64)
+            isl.shared_roots = Bump.new()
+        } else {
+            register_detached_island(isl)
+        }
+        return isl
+    }
+
+    fn ensure_prev_stack_items() *Bump $inline {
+        let l = this.prev_stack_items
+        if isset(l) : return l
+        let created = Bump.new(128)
+        this.prev_stack_items = created
+        return created
+    }
+
+    fn ensure_props_removed() *Lifo $inline {
+        let l = this.props_removed
+        if isset(l) : return l
+        let created = Lifo.new()
+        this.props_removed = created
+        return created
+    }
+
+    fn ensure_updated_list() *Bump $inline {
+        let l = this.updated_list
+        if isset(l) : return l
+        let created = Bump.new(128)
+        this.updated_list = created
+        return created
+    }
+
+    fn ensure_updated_slots() *Bump $inline {
+        let l = this.updated_slots
+        if isset(l) : return l
+        let created = Bump.new(128)
+        this.updated_slots = created
+        return created
+    }
+
+    fn ensure_blanks() *Bump $inline {
+        let l = this.blanks
+        if isset(l) : return l
+        let created = Bump.new(64)
+        this.blanks = created
+        return created
+    }
+
+    fn ensure_adopted() *Bump $inline {
+        let l = this.adopted
+        if isset(l) : return l
+        let created = Bump.new(64)
+        this.adopted = created
+        return created
+    }
+
+    fn ensure_orphans() *Bump $inline {
+        let l = this.orphans
+        if isset(l) : return l
+        let created = Bump.new(64)
+        this.orphans = created
+        return created
+    }
+
+    fn ensure_weak_cells() *Bump $inline {
+        let l = this.weak_cells
+        if isset(l) : return l
+        let created = Bump.new(64)
+        this.weak_cells = created
+        return created
+    }
+
+    fn ensure_shared_roots() *Bump $inline {
+        let l = this.shared_roots
+        if isset(l) : return l
+        let created = Bump.new(64)
+        this.shared_roots = created
+        return created
+    }
+
+    // Pins `worker`'s current allocation epoch so `worker` will not settle/reuse blocks
+    // holding this island's uncollected `is_new()` slots. Called at most once per epoch.
+    fn pin_worker_epoch(worker: *Gc) {
+        if !this.is_detached : return
+        let ep = worker.alloc_epoch
+        if this.pinned_worker == worker && this.pinned_epoch == ep : return
+        if isset(this.pinned_mail) {
+            panic("GC error: island attempted to pin a second worker epoch before promoting")
+        }
+        let m = worker.mail
+        atomic(m.refs + 1)
+        atomic(m.epoch_pins[ep & EPOCH_RING_MASK] + 1)
+        this.pinned_worker = worker
+        this.pinned_mail = m
+        this.pinned_epoch = ep
+    }
+
+    fn unpin_worker_epoch() {
+        let m = this.pinned_mail ?! return
+        let ep = this.pinned_epoch
+        this.pinned_worker = null
+        this.pinned_mail = null
+        this.pinned_epoch = 0
+        atomic(m.epoch_pins[ep & EPOCH_RING_MASK] - 1)
+        worker_mail_release(m)
+    }
+
+    fn shrink_lists(max_bytes: uint) {
+        let max_items = max_bytes / size_of(ptr)
+        let pr = this.props_removed
+        if isset(pr) : pr.shrink(max_items)
+        let ul = this.updated_list
+        if isset(ul) : ul.shrink(max_bytes)
+        let us = this.updated_slots
+        if isset(us) : us.shrink(max_bytes)
+        let bl = this.blanks
+        if isset(bl) : bl.shrink(max_bytes)
+        let wc = this.weak_cells
+        if isset(wc) : wc.shrink(65536)
+    }
+
+    fn free() {
+        if this.is_detached : unregister_detached_island(this.@cast(*IslandGc))
+        this.unpin_worker_epoch()
+        let ps = this.prev_stack_items
+        if isset(ps) : ps.free()
+        let pr = this.props_removed
+        if isset(pr) : pr.free()
+        let ul = this.updated_list
+        if isset(ul) : ul.free()
+        let us = this.updated_slots
+        if isset(us) : us.free()
+        let bl = this.blanks
+        if isset(bl) : bl.free()
+        let ad = this.adopted
+        if isset(ad) : ad.free()
+        let orp = this.orphans
+        if isset(orp) : orp.free()
+        let wc = this.weak_cells
+        if isset(wc) : wc.free()
+        let sr = this.shared_roots
+        if isset(sr) : sr.free()
+        mem.free(this)
+    }
+}
+
+//////////////////////////
+// Remote block operations
+//////////////////////////
+
+// In-flight cross-thread remote queue operations; thread shutdown waits for this to drain
+// after clearing `b_owner` so `owner.remote_reclaim_head` is never touched after `Gc.free()`.
+shared active_remote_ops: uint (@undefined)
+
+// Queues `block` on its owning worker's lock-free remote-reclaim list (once until drained).
+fn block_queue_remote(block: ptr) {
+    atomic(active_remote_ops + 1)
+    let owner_p = atomic_load(@ptrv(block, ?ptr, b_owner))
+    if isset(owner_p) {
+        let owner = owner_p.@cast(*Gc)
+        if atomic_cas(@ptrv(block, uint, b_remote_queued), 0, 1) {
+            while true {
+                let head = atomic_load(owner.remote_reclaim_head)
+                @ptrv(block, ?ptr, b_remote_next) = head
+                if atomic_cas(owner.remote_reclaim_head, head, block) : break
+            }
+        }
+    }
+    atomic(active_remote_ops - 1)
+}
+
+// Foreign worker promoted `count` surviving `is_new()` slots in `block`.
+fn block_remote_mark_add(block: ptr, count: uint) {
+    if count == 0 : return
+    atomic(@ptrv(block, uint, b_remote_added) + count)
+    block_queue_remote(block)
+}
+
+// Foreign worker pushes an intrusive linked chain `[chain_head .. chain_tail]` of dead items
+// onto `block.remote_free` with a single atomic CAS loop.
+fn block_remote_free_push(block: ptr, chain_head: ptr, chain_tail: ptr) {
+    while true {
+        let head = atomic_load(@ptrv(block, ?ptr, b_remote_free))
+        @ptrv(chain_tail, ?ptr) = head
+        if atomic_cas(@ptrv(block, ?ptr, b_remote_free), head, chain_head) : break
+    }
+    block_queue_remote(block)
+}
+
+// Owner (or STW shared_lock holder for unused blocks) drains `b_remote_free` and
+// `b_remote_added`, applying them non-atomically to `b_slots_used`.
+// `b_remote_free` is swapped BEFORE `b_remote_added` so any item freed in `head` is
+// guaranteed to have its matching promotion already accounted in `b_slots_used`.
+fn block_drain_remote(block: ptr) bool {
+    let changed = false
+
+    let head = atomic_load(@ptrv(block, ?ptr, b_remote_free))
+    if isset(head) {
+        while true {
+            head = atomic_load(@ptrv(block, ?ptr, b_remote_free))
+            if !isset(head) : break
+            if atomic_cas(@ptrv(block, ?ptr, b_remote_free), head, null) : break
+        }
+    }
+
+    let added = atomic_load(@ptrv(block, uint, b_remote_added))
+    if added > 0 {
+        while true {
+            let cur = atomic_load(@ptrv(block, uint, b_remote_added))
+            if cur == 0 : break
+            if atomic_cas(@ptrv(block, uint, b_remote_added), cur, 0) {
+                @ptrv(block, uint, b_slots_used) = @ptrv(block, uint, b_slots_used) + cur
+                changed = true
+                break
+            }
+        }
+    }
+
+    if isset(head) {
+        let freed: uint = 0
+        let cur = head
+        while isset(cur) {
+            let next = @ptrv(cur, ?ptr)
+            let data = gcdata(cur)
+            data.co_count = 0
+            data.flags = 0
+            data.island_lo = 0
+            data.island_hi = 0
+            #if GC_DEBUG
+            poison_fill(data.@cast(ptr), @ptrv(block, uint, b_isize))
+            #end
+            freed++
+            cur = next
+        }
+        if freed > 0 {
+            let used = @ptrv(block, uint, b_slots_used)
+            if freed > used : panic("GC error: remote free underflow on block slots_used")
+            @ptrv(block, uint, b_slots_used) = used - freed
+            changed = true
+        }
+    }
+    return changed
+}
+
+// Detached island registry protected by a lightweight spinlock so STW `collect_shared`
+// can visit every live detached island's stack and shared_roots.
+@shared detached_islands_lock: uint (@undefined)
+@shared detached_islands: ?*Bump (@undefined)
+shared detached_island_count: uint (@undefined)
+
+fn detached_islands_init() {
+    active_remote_ops = 0
+    detached_islands_lock = 0
+    detached_island_count = 0
+    detached_islands = Bump.new(64)
+}
+
+fn detached_lock() {
+    while atomic(detached_islands_lock | 1) != 0 {
+        $pause()
+    }
+}
+
+fn detached_unlock() {
+    atomic_store(detached_islands_lock, 0)
+}
+
+fn register_detached_island(isl: *IslandGc) {
+    detached_lock()
+    let list = detached_islands
+    if isset(list) {
+        list.add_ptr(isl.@cast(ptr))
+        atomic(detached_island_count + 1)
+    }
+    detached_unlock()
+}
+
+fn unregister_detached_island(isl: *IslandGc) {
+    detached_lock()
+    let list = detached_islands
+    if isset(list) {
+        let base = list.data
+        let count = list.index / size_of(ptr)
+        let i: uint = 0
+        while i < count {
+            if @ptrv(base, ptr, i) == isl.@cast(ptr) {
+                let last = count - 1
+                if i != last : @ptrv(base, ptr, i) = @ptrv(base, ptr, last)
+                list.index = last * size_of(ptr)
+                atomic(detached_island_count - 1)
+                break
+            }
+            i++
+        }
+    }
+    detached_unlock()
+}
+
+//////////////////////////
+// Public Island API (used by scheduler & tests)
+//////////////////////////
+
++ fn island_new() *IslandGc {
+    return IslandGc.new(true)
+}
+
++ fn island_enter(isl: *IslandGc) *IslandGc {
+    return gc.enter_island(isl)
+}
+
++ fn island_leave(prev: *IslandGc) {
+    gc.leave_island(prev)
+}
+
++ fn island_promote_on_steal(isl: *IslandGc, sp: ptr, stack_top: ptr) {
+    gc.promote_island_on_steal(isl, sp, stack_top)
+}
+
++ fn island_collect(isl: *IslandGc, sp: ?ptr, stack_top: ?ptr) {
+    gc.collect_island(isl, sp, stack_top)
+}
+
++ fn island_destroy(isl: *IslandGc) {
+    gc.destroy_island(isl)
+}
+
++ fn island_set_stack(isl: *IslandGc, sp: ?ptr, stack_top: ?ptr) {
+    isl.stack_sp = sp
+    isl.stack_top = stack_top
+}
+
++ fn island_current() *IslandGc {
+    return gc.island
+}
+
++ fn island_id(isl: *IslandGc) u32 {
+    return isl.id
+}
+
++ fn island_mem_marked(isl: *IslandGc) uint {
+    if gc.island == isl : return gc.mem_marked
+    return isl.mem_marked
+}
+
++ fn island_is_pinned(isl: *IslandGc) bool {
+    return isset(isl.pinned_mail)
+}

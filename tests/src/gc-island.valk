@@ -1,0 +1,536 @@
+@unsafe
+@ignore_access
+
+use valk.gc
+use valk.mem
+use valk.core
+use valk.thread
+use valk.time
+
+shared island_freed_count: uint (0)
+
+class IslandNode {
+    id: uint
+    next: ?IslandNode (null)
+    other: ?IslandNode (null)
+    items: ?Array[IslandNode] (null)
+    weak: ?Weak[IslandNode] (null)
+    shared_ref: ?atomic IslandSharedBox (null)
+
+    fn gc_free() {
+        atomic(island_freed_count + 1)
+    }
+}
+
+class IslandSharedBox {
+    tag: uint
+}
+
+fn build_island_chain(count: uint, start_id: uint) IslandNode $noinline {
+    let head = IslandNode { id: start_id }
+    let cur = head
+    let i: uint = 1
+    while i < count {
+        let n = IslandNode { id: start_id + i }
+        cur.next = n
+        cur = n
+        i++
+    }
+    return head
+}
+
+fn verify_island_chain(head: IslandNode, count: uint, start_id: uint) bool $noinline {
+    let cur: ?IslandNode = head
+    let i: uint = 0
+    while i < count {
+        let node = cur ?! return false
+        if node.id != start_id + i : return false
+        cur = node.next
+        i++
+    }
+    return !isset(cur)
+}
+
+fn alloc_detached_and_store(isl: *gc.IslandGc, root_slot: ptr, count: uint, start_id: uint) $noinline {
+    let prev = gc.island_enter(isl)
+    let head = build_island_chain(count, start_id)
+    // Also attach an array and a cycle off head
+    let arr = Array[IslandNode].new(8)
+    let c1 = IslandNode { id: start_id + 10000 }
+    let c2 = IslandNode { id: start_id + 10001 }
+    c1.other = c2
+    c2.other = c1
+    arr.append(c1)
+    arr.append(c2)
+    head.items = arr
+    @ptrv(root_slot, ptr) = head.@cast(ptr)
+    gc.island_leave(prev)
+}
+
+synctest "GC Island: detached island survives root collections and cleans up on destroy" {
+    atomic_store(island_freed_count, 0)
+    let isl = gc.island_new()
+    let stack_buf = mem.calloc(64)
+    let stack_top = stack_buf + 64
+
+    // Root island allocates an uncollected is_new() object before entering detached island
+    let root_obj = IslandNode { id: 999 }
+    alloc_detached_and_store(isl, stack_buf, 200, 100)
+    assert(gc.island_is_pinned(isl))
+
+    // Multiple root collections must NOT poison or reclaim isl's live is_new() slots
+    gc.collect()
+    gc.collect()
+    assert(root_obj.id == 999)
+
+    // Promote/collect the detached island using its simulated stack range
+    gc.island_collect(isl, stack_buf, stack_top)
+    assert(!gc.island_is_pinned(isl))
+    assert(gc.island_mem_marked(isl) > 0)
+
+    // Verify all 200 chain nodes + 2 cycle nodes are completely intact
+    let prev = gc.island_enter(isl)
+    let head = @ptrv(stack_buf, ptr).@cast(IslandNode)
+    assert(verify_island_chain(head, 200, 100))
+    let arr = head.items
+    assert(isset(arr) && arr.length == 2)
+    if isset(arr) {
+        let a0 = arr.get(0) ! panic("missing")
+        let a1 = arr.get(1) ! panic("missing")
+        assert(a0.id == 10100 && a1.id == 10101)
+        assert(a0.other == a1 && a1.other == a0)
+    }
+    gc.island_leave(prev)
+
+    // Destroy the island: all 202 nodes (including the cycle!) must be dis-owned and finalized
+    gc.island_destroy(isl)
+    mem.free(stack_buf)
+    assert(atomic_load(island_freed_count) == 202)
+    assert(root_obj.id == 999)
+
+    // Root collection settles previously epoch-pinned blocks cleanly with GC_DEBUG leak_check
+    gc.collect()
+    gc.collect()
+}
+
+struct MigrateHandoff {
+    isl: ?*gc.IslandGc (null)
+    stack_buf: ?ptr (null)
+    stack_top: ?ptr (null)
+    step: uint (0)
+    ok: bool (false)
+}
+
+@shared migrate_handoff_ptr: uint (0)
+
+fn worker1_build_and_wait(h: *MigrateHandoff) $noinline {
+    let isl = gc.island_new()
+    let stack_buf = mem.calloc(128)
+    let stack_top = stack_buf + 128
+
+    // Allocate 300 nodes + Weak + cycle inside `isl` WITHOUT collecting `isl` (all is_new()!)
+    let prev = gc.island_enter(isl)
+    let head = build_island_chain(300, 1000)
+    let target = IslandNode { id: 7777 }
+    let weak_alive = Weak[IslandNode].new(target)
+    let dead_target = IslandNode { id: 8888 }
+    let weak_dead = Weak[IslandNode].new(dead_target)
+    head.other = target
+    head.weak = weak_alive
+    @ptrv(stack_buf, ptr, 0) = head.@cast(ptr)
+    @ptrv(stack_buf, ptr, 1) = weak_dead.@cast(ptr)
+    gc.island_leave(prev)
+
+    // Publish to Thread 2 while `isl` is still epoch-pinned on Thread 1
+    h.isl = isl
+    h.stack_buf = stack_buf
+    h.stack_top = stack_top
+    atomic_store(h.step, 1)
+
+    // Concurrently run local collections on Thread 1 while Thread 2 steals, promotes,
+    // mutates, and remote-frees objects residing in Thread 1's blocks!
+    let root_keep = build_island_chain(50, 50000)
+    while atomic_load(h.step) < 2 {
+        let tmp = build_island_chain(20, 60000)
+        assert(tmp.id == 60000)
+        gc.collect()
+        time.sleep_ms(1)
+    }
+    assert(verify_island_chain(root_keep, 50, 50000))
+
+    // Wait for Thread 2 to finish destroying `isl`, then collect on Thread 1 to drain remote frees
+    while atomic_load(h.step) < 3 {
+        gc.collect()
+        time.sleep_ms(1)
+    }
+    gc.collect()
+    gc.collect()
+}
+
+fn worker2_steal_mutate_and_destroy(h: *MigrateHandoff) $noinline {
+    while atomic_load(h.step) < 1 {
+        time.sleep_ms(1)
+    }
+    let isl = h.isl ?! panic("missing island")
+    let stack_buf = h.stack_buf ?! panic("missing stack_buf")
+    let stack_top = h.stack_top ?! panic("missing stack_top")
+
+    // Mid-flight steal: promote all `is_new()` slots in Thread 1's blocks without pausing Thread 1!
+    gc.island_promote_on_steal(isl, stack_buf, stack_top)
+    assert(!gc.island_is_pinned(isl))
+    assert(gc.island_mem_marked(isl) > 0)
+
+    // Signal Thread 1 that promotion is done
+    atomic_store(h.step, 2)
+
+    // Enter `isl` on Thread 2, verify Thread 1's objects, link new Thread 2 objects with them,
+    // drop half of Thread 1's chain to trigger `remote_free` back to Thread 1!
+    let prev = gc.island_enter(isl)
+    let head = @ptrv(stack_buf, ptr, 0).@cast(IslandNode)
+    let weak_dead = @ptrv(stack_buf, ptr, 1).@cast(Weak[IslandNode])
+    assert(verify_island_chain(head, 300, 1000))
+    // `dead_target` was unreachable during promote_island_on_steal, so its weak ref must be cleared!
+    assert(!weak_dead.is_alive)
+    let wa = head.weak
+    assert(isset(wa) && wa.is_alive)
+
+    // Walk to node 150 and sever the second half (150 foreign nodes -> remote_free!)
+    let cur: ?IslandNode = head
+    let i: uint = 0
+    while i < 149 {
+        let c = cur ?! panic("short chain")
+        cur = c.next
+        i++
+    }
+    let mid = cur ?! panic("missing mid")
+    // Attach a new chain allocated on Thread 2 + a cross-worker cycle (T1 head <-> T2 tail)
+    let t2_chain = build_island_chain(100, 20000)
+    mid.next = t2_chain
+    t2_chain.other = head
+    head.other = t2_chain
+    gc.island_leave(prev)
+
+    // Collect `isl` on Thread 2: frees 150 foreign nodes (remote_free) + `target` (remote_free)
+    gc.island_collect(isl, stack_buf, stack_top)
+
+    // Verify surviving mixed T1+T2 graph and that `weak_alive` cleared because `target` was dropped
+    prev = gc.island_enter(isl)
+    let head2 = @ptrv(stack_buf, ptr, 0).@cast(IslandNode)
+    let wa2 = head2.weak
+    assert(isset(wa2) && !wa2.is_alive)
+    assert(head2.id == 1000)
+    let c2: ?IslandNode = head2
+    let count: uint = 0
+    while isset(c2) {
+        count++
+        c2 = c2.next
+    }
+    assert(count == 250) // 150 from T1 + 100 from T2
+    gc.island_leave(prev)
+
+    // Destroy `isl` on Thread 2: frees all remaining T1 + T2 nodes (including the cross-worker cycle!)
+    gc.island_destroy(isl)
+    mem.free(stack_buf)
+    h.ok = true
+    atomic_store(h.step, 3)
+}
+
+synctest "GC Island: mid-flight cross-thread steal, remote mark, remote free, and cycles" {
+    atomic_store(island_freed_count, 0)
+    let h = mem.new[MigrateHandoff]()
+    atomic_store(migrate_handoff_ptr, h.@cast(uint))
+
+    let t1 = thread.start(fn() {
+        let hp = atomic_load(migrate_handoff_ptr).@cast(*MigrateHandoff)
+        worker1_build_and_wait(hp)
+    }) ! panic("Failed to start worker 1")
+
+    let t2 = thread.start(fn() {
+        let hp = atomic_load(migrate_handoff_ptr).@cast(*MigrateHandoff)
+        worker2_steal_mutate_and_destroy(hp)
+    }) ! panic("Failed to start worker 2")
+
+    t1.await()
+    t2.await()
+
+    assert(h.ok)
+    // Total IslandNodes created inside `isl`: 300 (T1 chain) + 1 (target) + 1 (dead_target) + 100 (T2 chain) = 402
+    // Plus root_keep (50) + tmp chains on T1: freed_count >= 402
+    assert(atomic_load(island_freed_count) >= 402)
+    mem.free(h)
+}
+
+@shared exit_test_isl: uint (0)
+@shared exit_test_buf: uint (0)
+@shared exit_test_top: uint (0)
+
+fn origin_thread_alloc_and_exit() $noinline {
+    let isl = gc.island_new()
+    let stack_buf = mem.calloc(64)
+    let stack_top = stack_buf + 64
+    let prev = gc.island_enter(isl)
+    let head = build_island_chain(120, 3000)
+    @ptrv(stack_buf, ptr, 0) = head.@cast(ptr)
+    gc.island_leave(prev)
+    atomic_store(exit_test_isl, isl.@cast(uint))
+    atomic_store(exit_test_buf, stack_buf.@cast(uint))
+    atomic_store(exit_test_top, stack_top.@cast(uint))
+}
+
+synctest "GC Island: promote and free after originating thread has exited" {
+    gc.collect()
+    atomic_store(island_freed_count, 0)
+    let t = thread.start(fn() {
+        origin_thread_alloc_and_exit()
+    }) ! panic("Failed to start origin thread")
+    // Origin thread exits completely (calls gc.shutdown() + gc.free()) BEFORE promotion!
+    t.await()
+
+    let isl = atomic_load(exit_test_isl).@cast(*gc.IslandGc)
+    let stack_buf = atomic_load(exit_test_buf).@cast(ptr)
+    let stack_top = atomic_load(exit_test_top).@cast(ptr)
+
+    // Promote from exited thread's unused_blocks and unpin via refcounted WorkerMail
+    gc.island_promote_on_steal(isl, stack_buf, stack_top)
+    assert(!gc.island_is_pinned(isl))
+
+    let prev = gc.island_enter(isl)
+    let head = @ptrv(stack_buf, ptr, 0).@cast(IslandNode)
+    assert(verify_island_chain(head, 120, 3000))
+    gc.island_leave(prev)
+
+    gc.collect_shared()
+    gc.island_destroy(isl)
+    mem.free(stack_buf)
+    assert(atomic_load(island_freed_count) == 120)
+
+    // Shared collection drains unused_blocks and releases the exited thread's blocks
+    gc.collect_shared()
+    gc.collect()
+}
+
+struct PingPongSlot {
+    isl: *gc.IslandGc
+    stack_buf: ptr
+    stack_top: ptr
+    hops: uint
+}
+
+@shared pp_lock: core.SyncMutex (core.SyncMutex.new())
+@shared pp_slots: [?ptr x 16] (.{ null... })
+@shared pp_done_count: uint (0)
+
+fn pp_worker_loop() $noinline {
+    while atomic_load(pp_done_count) < 16 {
+        let claimed: ?*PingPongSlot = null
+        let slot_idx: uint = 0
+        pp_lock.lock()
+        let i: uint = 0
+        while i < 16 {
+            let p = pp_slots[i]
+            if isset(p) {
+                pp_slots[i] = null
+                claimed = p.@cast(*PingPongSlot)
+                slot_idx = i
+                break
+            }
+            i++
+        }
+        pp_lock.unlock()
+
+        if !isset(claimed) {
+            gc.collect()
+            time.sleep_ms(1)
+            continue
+        }
+        let s = claimed
+        // Promote if migrated from another worker or older epoch
+        gc.island_promote_on_steal(s.isl, s.stack_buf, s.stack_top)
+        gc.island_set_stack(s.isl, null, null)
+
+        let prev = gc.island_enter(s.isl)
+        let cur_head = @ptrv(s.stack_buf, ?ptr, 0)
+        if isset(cur_head) {
+            let old = cur_head.@cast(IslandNode)
+            assert(old.id == s.hops)
+            let sb = old.shared_ref
+            assert(isset(sb) && sb.tag == s.hops)
+        }
+        // Build a fresh mini-graph linked to old + shared object + cycle, leaving prior items garbage
+        let next_hop = s.hops + 1
+        let nh = IslandNode { id: next_hop }
+        nh.shared_ref = IslandSharedBox { tag: next_hop }
+        let c1 = IslandNode { id: next_hop + 1000 }
+        let c2 = IslandNode { id: next_hop + 2000 }
+        c1.other = c2
+        c2.other = c1
+        nh.next = c1
+        if isset(cur_head) {
+            // Keep one cross-thread link for one hop, then drop it on the next hop
+            let old_n = cur_head.@cast(IslandNode)
+            old_n.other = null
+            nh.other = old_n
+        }
+        @ptrv(s.stack_buf, ptr, 0) = nh.@cast(ptr)
+        s.hops = next_hop
+        gc.island_leave(prev)
+
+        if next_hop >= 25 {
+            gc.island_destroy(s.isl)
+            mem.free(s.stack_buf)
+            mem.free(s)
+            atomic(pp_done_count + 1)
+        } else {
+            // Publish suspended stack range for STW collect_shared, then hand back to pool
+            gc.island_set_stack(s.isl, s.stack_buf, s.stack_top)
+            if next_hop % 7 == 0 : gc.collect_shared()
+            pp_lock.lock()
+            pp_slots[slot_idx] = s.@cast(ptr)
+            pp_lock.unlock()
+        }
+    }
+    gc.collect()
+}
+
+synctest "GC Island: 4-thread ping-pong migration with cycles and concurrent shared GC" {
+    atomic_store(island_freed_count, 0)
+    atomic_store(pp_done_count, 0)
+
+    let i: uint = 0
+    while i < 16 {
+        let buf = mem.calloc(64)
+        let s = mem.new[PingPongSlot](.{
+            isl: gc.island_new()
+            stack_buf: buf
+            stack_top: buf + 64
+            hops: 0
+        })
+        pp_slots[i] = s.@cast(ptr)
+        i++
+    }
+
+    let threads = Array[thread.Thread[void]]{}
+    let t: uint = 0
+    while t < 4 {
+        let th = thread.start(fn() {
+            pp_worker_loop()
+        }) ! panic("Failed to start ping-pong worker")
+        threads.append(th)
+        t++
+    }
+    each threads as th : th.await()
+
+    assert(atomic_load(pp_done_count) == 16)
+    // 16 islands * 25 hops * 3 IslandNodes per hop = 1200 nodes all finalized!
+    assert(atomic_load(island_freed_count) == 1200)
+    gc.collect_shared()
+    gc.collect()
+}
+
+fn detached_churn_loop(isl: *gc.IslandGc) $noinline {
+    let prev = gc.island_enter(isl)
+    let round: uint = 0
+    while round < 40 {
+        let head = build_island_chain(2000, round * 2000)
+        assert(head.id == round * 2000)
+        round++
+    }
+    gc.island_leave(prev)
+}
+
+synctest "GC Island: long-running detached island bounds memory while root holds is_new()" {
+    atomic_store(island_freed_count, 0)
+    let isl = gc.island_new()
+    // Allocate uncollected is_new() object on root_island (triggers root_dirty_mask on enter_island)
+    let root_uncollected = IslandNode { id: 424242 }
+
+    let usage_before = gc.mem_usage()
+    detached_churn_loop(isl)
+    let usage_after = gc.mem_usage()
+
+    // 80,000 nodes allocated (~4.5 MB+); epoch advancement must recycle detached blocks
+    // rather than letting memory grow unboundedly, while protecting root_uncollected!
+    assert(root_uncollected.id == 424242)
+    assert(usage_after < usage_before + 32 * 1024 * 1024)
+
+    gc.island_destroy(isl)
+    assert(root_uncollected.id == 424242)
+    gc.collect()
+    gc.collect()
+}
+
+@shared fastpath_isl: uint (0)
+@shared fastpath_buf: uint (0)
+@shared fastpath_top: uint (0)
+@shared fastpath_step: uint (0)
+
+fn fastpath_origin() $noinline {
+    // Prime IslandNode pool with a settled active fresh block (item < fresh_limit)
+    let prime = IslandNode { id: 1 }
+    gc.collect()
+    assert(prime.id == 1)
+
+    // Now allocate ONLY ONE node on the Pool.get() fast path inside a detached island
+    // without triggering Pool.get_slow() or another collection on this thread!
+    let isl = gc.island_new()
+    let buf = mem.calloc(64)
+    let prev = gc.island_enter(isl)
+    let single = IslandNode { id: 987654 }
+    @ptrv(buf, ptr, 0) = single.@cast(ptr)
+    gc.island_leave(prev)
+
+    atomic_store(fastpath_isl, isl.@cast(uint))
+    atomic_store(fastpath_buf, buf.@cast(uint))
+    atomic_store(fastpath_top, (buf + 64).@cast(uint))
+    atomic_store(fastpath_step, 1)
+
+    while atomic_load(fastpath_step) < 2 {
+        time.sleep_ms(1)
+    }
+    // Collect after thief promoted & unpinned; must NOT poison `single`!
+    gc.collect()
+    atomic_store(fastpath_step, 3)
+
+    while atomic_load(fastpath_step) < 4 {
+        time.sleep_ms(1)
+    }
+    gc.collect()
+    gc.collect()
+}
+
+synctest "GC Island: fast-path alloc in previously settled block is visible to thief" {
+    atomic_store(fastpath_step, 0)
+    let t = thread.start(fn() {
+        fastpath_origin()
+    }) ! panic("Failed to start fastpath origin")
+
+    while atomic_load(fastpath_step) < 1 {
+        time.sleep_ms(1)
+    }
+    let isl = atomic_load(fastpath_isl).@cast(*gc.IslandGc)
+    let buf = atomic_load(fastpath_buf).@cast(ptr)
+    let top = atomic_load(fastpath_top).@cast(ptr)
+
+    // Promote immediately (origin did NOT collect after fast-path alloc!)
+    gc.island_promote_on_steal(isl, buf, top)
+    assert(!gc.island_is_pinned(isl))
+    assert(gc.island_mem_marked(isl) > 0)
+    atomic_store(fastpath_step, 2)
+
+    // Wait for origin to collect & settle that block
+    while atomic_load(fastpath_step) < 3 {
+        time.sleep_ms(1)
+    }
+
+    // `single` MUST still be alive and unpoisoned!
+    let prev = gc.island_enter(isl)
+    let single = @ptrv(buf, ptr, 0).@cast(IslandNode)
+    assert(single.id == 987654)
+    single.other = null
+    gc.island_leave(prev)
+
+    gc.island_destroy(isl)
+    mem.free(buf)
+    atomic_store(fastpath_step, 4)
+    t.await()
+}

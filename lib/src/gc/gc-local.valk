@@ -73,18 +73,17 @@ struct ConditionalGlobalRange {
 
 struct Gc {
     mutex: *core.MutexStruct[void] (core.MutexStruct[void].new())
-    island_id: u32 (alloc_island_id())
+    root_island: *IslandGc (IslandGc.new(false))
+    island: *IslandGc (@undefined)
+    mail: *WorkerMail (worker_mail_new())
+    alloc_epoch: uint (1)
+    root_dirty_mask: u64 (0)
     // Lists
     globals: *Bump (Bump.new())
     conditional_globals: *Bump (Bump.new())
     global_ranges: *Bump (Bump.new())
     conditional_global_ranges: *Bump (Bump.new())
     stack_items: *Bump (Bump.new())
-    prev_stack_items: *Bump (Bump.new())
-    updated_list: *Bump (Bump.new())
-    // Sequence slots that received a reference: (item, slot) pairs
-    updated_slots: *Bump (Bump.new())
-    blanks: *Bump (Bump.new())
     dis_owned_list: *Bump (Bump.new())
     // Lost their owner while others still refer to them: checked after the written slots (loop_trials)
     trial_list: *Bump (Bump.new())
@@ -93,15 +92,10 @@ struct Gc {
     re_owning: bool (false)
     // Marking from the slots written since the last collection: see leave_to_re_own
     updating: bool (false)
-    adopted: *Bump (Bump.new()) // New storage that received ownership through transfer_refs()
-    orphans: *Bump (Bump.new()) // Such storage whose container was dis-owned (queue_orphan)
     transfer_from: uint (0)     // Blocks of the running transfer_refs()
     transfer_to: uint (0)
     shared_items: *Bump (Bump.new())
-    shared_roots: *Bump (Bump.new())
-    weak_cells: *Bump (Bump.new(64))
     shared_weak_cells: *Bump (Bump.new(64))
-    shared_roots_limit: uint (65536)
     shared_pending: uint (0)    // Bytes published but not added to mem_shared yet
     // Items of `shared_items` before this byte offset wait for the sweep of the last shared
     // collection, which this thread runs itself (see sweep_shared)
@@ -115,16 +109,25 @@ struct Gc {
     pcollect_ready: u8 (0)
     // Deferred gc_free + block settling when CollectKind.shared had dead objects with onfree
     blanks_pending: bool (false)
-    // Unmarked items in other threads' blocks: freed by the next shared collection, while
+    // Unmarked shared items in other threads' blocks: freed by the next shared collection, while
     // those threads are stopped
     foreign_dead: *Bump (Bump.new())
+    // Dis-owned local items in foreign workers' blocks: pushed to block.remote_free after re_own/blanks
+    foreign_dis_owned: *Bump (Bump.new(64))
+    // Blocks deferred from settling while their allocation epoch is pinned
+    pending_epoch_blocks: *Bump (Bump.new(64))
+    // Lock-free MPSC head of blocks with pending remote frees or remote marks
+    remote_reclaim_head: ?ptr (null)
+    // Explicit stack range override for `collect_island` / `promote_island_on_steal` / `destroy_island`
+    scan_override: bool (false)
+    scan_override_sp: ?ptr (null)
+    scan_override_top: ?ptr (null)
     // Slots freed outside a collection inside an open allocation window (see note_window_free)
     window_freed: *Bump (Bump.new())
     // Shared items found on the stack only matter to a shared collection's marking
     scanning_shared: bool (false)
     stress_count: uint (0)      // Allocations since the last forced collection (GC_STRESS)
     mark_list: *Lifo (Lifo.new())
-    props_removed: *Lifo (Lifo.new())
     log_entries: uint (0)
     log_limit: uint (131072)
     // Blocks allocated into or freed from since the last collection
@@ -176,8 +179,6 @@ struct Gc {
     step_max: uint (mark_step_max)
     // Marked bytes a running collection released
     unmarked_run: uint (0)
-    trigger_list: [uint x 5] ({ 0... })
-    dis_own_list: [uint x 5] ({ 0... })
     // Info
     marked_max_reset_at: uint (0)
     marked_max: uint (0)
@@ -202,7 +203,165 @@ struct Gc {
     /// Allocates a new collector with empty lists; it stays disabled until the thread enables it.
     + static fn init() *Gc {
         let value = mem.new[Gc]()
+        value.island = value.root_island
         return value
+    }
+
+    fn epoch_is_pinned(ep: uint) bool $inline {
+        if ep == 0 : return false
+        let bit = 1.to(u64) << (ep & EPOCH_RING_MASK)
+        if (this.root_dirty_mask & bit) != 0 : return true
+        return atomic_load(this.mail.epoch_pins[ep & EPOCH_RING_MASK]) > 0
+    }
+
+    fn sync_island_out(isl: *IslandGc) $inline {
+        isl.mem_marked = this.mem_marked
+        isl.mem_new = this.mem_new
+        isl.mem_trigger = this.mem_trigger
+        isl.step_max = this.step_max
+        isl.collect_count = this.collect_count
+        isl.log_entries = this.log_entries
+        isl.log_limit = this.log_limit
+        isl.marked_max_reset_at = this.marked_max_reset_at
+        isl.marked_max = this.marked_max
+        isl.marked_max_next = this.marked_max_next
+    }
+
+    fn sync_island_in(isl: *IslandGc) $inline {
+        this.mem_marked = isl.mem_marked
+        this.mem_new = isl.mem_new
+        this.mem_trigger = isl.mem_trigger
+        this.step_max = isl.step_max
+        this.collect_count = isl.collect_count
+        this.log_entries = isl.log_entries
+        this.log_limit = isl.log_limit
+        this.marked_max_reset_at = isl.marked_max_reset_at
+        this.marked_max = isl.marked_max
+        this.marked_max_next = isl.marked_max_next
+    }
+
+    fn enter_island(isl: *IslandGc) *IslandGc {
+        let prev = this.island
+        if prev == isl : return prev
+        if !prev.is_detached {
+            this.root_dirty_mask = this.root_dirty_mask | (1.to(u64) << (this.alloc_epoch & EPOCH_RING_MASK))
+        }
+        this.sync_island_out(prev)
+        this.island = isl
+        this.sync_island_in(isl)
+        set_current_island(isl.id)
+        if isl.is_detached : isl.pin_worker_epoch(this.@cast(*Gc))
+        return prev
+    }
+
+    fn leave_island(prev: *IslandGc) {
+        let cur = this.island
+        if cur == prev : return
+        if !cur.is_detached {
+            this.root_dirty_mask = this.root_dirty_mask | (1.to(u64) << (this.alloc_epoch & EPOCH_RING_MASK))
+        }
+        this.sync_island_out(cur)
+        this.island = prev
+        this.sync_island_in(prev)
+        set_current_island(prev.id)
+        if prev.is_detached : prev.pin_worker_epoch(this.@cast(*Gc))
+    }
+
+    fn drain_remote_blocks() {
+        let head = atomic_load(this.remote_reclaim_head)
+        if !isset(head) : return
+        while true {
+            head = atomic_load(this.remote_reclaim_head)
+            if !isset(head) : return
+            if atomic_cas(this.remote_reclaim_head, head, null) : break
+        }
+        let cur = head
+        while isset(cur) {
+            let next = @ptrv(cur, ?ptr, b_remote_next)
+            @ptrv(cur, ?ptr, b_remote_next) = null
+            // Clear queued flag with full barrier BEFORE draining so concurrent pushes re-queue
+            atomic(@ptrv(cur, uint, b_remote_queued) & 0)
+            if block_drain_remote(cur) : touch_block(cur)
+            cur = next
+        }
+    }
+
+    fn flush_foreign_dis_owned() {
+        let list = this.foreign_dis_owned
+        if list.index == 0 : return
+        let adr = list.data
+        let end = adr + list.index
+        list.reset()
+
+        let cur_block: ?ptr = null
+        let chain_head: ?ptr = null
+        let chain_tail: ?ptr = null
+
+        while adr < end {
+            let item = @ptrv(adr, ptr)
+            adr = adr.$offset(size_of(ptr))
+            let data = gcdata(item)
+            if !data.is_foreign_dead() || data.island_id() == ISLAND_FREE : continue
+            data.set_island_id(ISLAND_FREE)
+            let block = data.block_base()
+            if cur_block != block {
+                if isset(cur_block) && isset(chain_head) && isset(chain_tail) {
+                    block_remote_free_push(cur_block, chain_head, chain_tail)
+                }
+                cur_block = block
+                chain_head = item
+                chain_tail = item
+            } else {
+                let tail = chain_tail
+                if isset(tail) : @ptrv(tail, ?ptr) = item
+                chain_tail = item
+            }
+        }
+        if isset(cur_block) && isset(chain_head) && isset(chain_tail) {
+            block_remote_free_push(cur_block, chain_head, chain_tail)
+        }
+    }
+
+    fn collect_island(isl: *IslandGc, sp: ?ptr, stack_top: ?ptr) {
+        if this.state != GcState.idle : return
+        let prev = this.island
+        let switched = prev != isl
+        if switched {
+            if !prev.is_detached {
+                this.root_dirty_mask = this.root_dirty_mask | (1.to(u64) << (this.alloc_epoch & EPOCH_RING_MASK))
+            }
+            this.sync_island_out(prev)
+            this.island = isl
+            this.sync_island_in(isl)
+            set_current_island(isl.id)
+        }
+        this.scan_override = true
+        this.scan_override_sp = sp
+        this.scan_override_top = stack_top
+        this.collect_run(CollectKind.local)
+        this.scan_override = false
+        this.scan_override_sp = null
+        this.scan_override_top = null
+        if switched {
+            this.sync_island_out(isl)
+            this.island = prev
+            this.sync_island_in(prev)
+            set_current_island(prev.id)
+        }
+    }
+
+    fn promote_island_on_steal(isl: *IslandGc, sp: ptr, stack_top: ptr) {
+        if !isset(isl.pinned_mail) : return
+        if isl.pinned_worker == this.@cast(?*Gc) && isl.pinned_epoch == this.alloc_epoch : return
+        this.collect_island(isl, sp, stack_top)
+    }
+
+    fn destroy_island(isl: *IslandGc) {
+        this.collect_island(isl, null, null)
+        #if GC_DEBUG
+        if isl.mem_marked != 0 : panic("GC error: detached island still has marked memory after destroy")
+        #end
+        isl.free()
     }
 
     fn lock() {
@@ -282,7 +441,9 @@ struct Gc {
     fn collect_run(kind: CollectKind) {
         this.state = GcState.collecting
         this.scanning_shared = kind == CollectKind.shared
+        let isl = this.island
         if this.sweep_pending : this.sweep_shared()
+        this.drain_remote_blocks()
 
         let pause_start = time.mono_us()
         this.mem_new += prepare_pools_for_collect(this.alc_list_ptr[0])
@@ -290,15 +451,16 @@ struct Gc {
         let allocated = this.mem_new > marked_before ? this.mem_new - marked_before : 0
         this.unmarked_run = 0
 
-        // 
-        if !this.did_shutdown : this.collect_stack_items()
+        //
+        let skip_roots = this.did_shutdown || (this.scan_override && !isset(this.scan_override_sp))
+        if !skip_roots : this.collect_stack_items()
 
         // Check if items have dissapeared from the stack
         this.loop_previous_stack_items()
         this.loop_props_removed()
 
         // Mark stack items directly (avoid indirect fnptr per root)
-        if !this.did_shutdown {
+        if !skip_roots {
             let slist = this.stack_items
             let sadr = slist.data
             let send = sadr + slist.index
@@ -309,7 +471,7 @@ struct Gc {
                 if sdata.is_shared() : continue
                 if sdata.is_not_owned() {
                     mark_used(sitem)
-                    this.prev_stack_items.add_ptr(sitem)
+                    isl.ensure_prev_stack_items().add_ptr(sitem)
                 }
             }
         }
@@ -325,33 +487,44 @@ struct Gc {
         // Both forms of the loops get exercised
         this.mark_window_on = this.collect_count % 2 == 0
         #end
-        if !this.did_shutdown : this.loop_updates()
+        if !skip_roots : this.loop_updates()
         else : this.clean_updates()
         this.loop_adopted()
         this.loop_trials()
         this.loop_orphans()
-        if !this.did_shutdown : this.loop_re_own()
+        if !skip_roots : this.loop_re_own()
         this.sweep_local_weak_cells()
 
         this.filter_blanks()
-        let defer_blanks = kind == CollectKind.shared && this.blanks.index > 0
+        let blanks = isl.blanks
+        let defer_blanks = kind == CollectKind.shared && isset(blanks) && blanks.index > 0
         if !defer_blanks {
             this.blanks_pending = false
             this.check_blanks()
+            this.flush_foreign_dis_owned()
+
+            if !isl.is_detached {
+                this.root_dirty_mask = 0
+            } else {
+                isl.unpin_worker_epoch()
+            }
 
             // A shared collection freed items of ours: every block gets settled
             if this.free_epoch != shared_free_epoch {
                 this.free_epoch = shared_free_epoch
                 touch_all_blocks(this.alc_list_ptr[0])
             }
-            // The scan is done and settle_blocks closes every touched block's window (including current blocks)
+            // The scan is done and settle_blocks closes every unsettled non-pinned block's window
             this.clear_window_freed()
             settle_blocks(this.touched_blocks, this.alc_list_ptr[0])
+            if isl.is_detached && !this.scan_override && !this.did_shutdown {
+                isl.pin_worker_epoch(this.@cast(*Gc))
+            }
             flush_deferred_frees(this.deferred_frees)
             this.flush_mem_usage()
 
             // Leak check
-            if verify && !this.did_shutdown : this.leak_check()
+            if verify && !this.did_shutdown && !isl.is_detached : this.leak_check()
         } else {
             this.blanks_pending = true
         }
@@ -365,17 +538,17 @@ struct Gc {
         this.log_limit = this.mem_marked / 128 > 131072 ? this.mem_marked / 128 : 131072
         if this.mem_marked > this.marked_max_next : this.marked_max_next = this.mem_marked
         if this.mem_marked > this.marked_max : this.marked_max = this.mem_marked
-        let time = time.mono_us()
-        if time > this.marked_max_reset_at {
-            this.marked_max_reset_at = time + 200 * 1000 // 200ms
+        let now = time.mono_us()
+        if now > this.marked_max_reset_at {
+            this.marked_max_reset_at = now + 200 * 1000 // 200ms
             // The highest live size of the last window up to now stays the floor of the trigger
             this.marked_max = this.marked_max_next
             this.marked_max_next = 0
         }
 
         // Learn from the past
-        this.trigger_list[this.collect_count % 5] = this.mem_trigger
-        this.dis_own_list[this.collect_count % 5] = this.dis_own_count
+        isl.trigger_list[this.collect_count % 5] = this.mem_trigger
+        isl.dis_own_list[this.collect_count % 5] = this.dis_own_count
         this.collect_count++
 
         // Update trigger point
@@ -390,9 +563,9 @@ struct Gc {
         let bar: uint = 2_999_999
         let i = 5
         while i-- > 0 {
-            let t = this.trigger_list[i]
+            let t = isl.trigger_list[i]
             if t == 0 : continue
-            let d = this.dis_own_list[i]
+            let d = isl.dis_own_list[i]
             if d < bar && t >= high && t <= high2 {
                 this.mem_trigger = t
                 bar = d
@@ -417,18 +590,20 @@ struct Gc {
 
         // Stay closed until the last allocating call is done
         if kind == CollectKind.local {
-            if this.shared_roots.index >= this.shared_roots_limit {
-                compact_shared_roots_local(this.shared_roots)
-                let next = this.shared_roots.index * 2
-                this.shared_roots_limit = next > 65536 ? next : 65536
-                this.shared_roots.shrink(1024 * 1024)
+            let sr = isl.shared_roots
+            if isset(sr) && sr.index >= isl.shared_roots_limit {
+                compact_shared_roots_local(sr)
+                let next = sr.index * 2
+                isl.shared_roots_limit = next > 65536 ? next : 65536
+                sr.shrink(1024 * 1024)
             }
             this.shrink_scratch_lists(1024 * 1024)
-            region_spares_age()
+            if !isl.is_detached : region_spares_age()
             pause_last_us = time.mono_us() - pause_start
             if pause_last_us > pause_max_us : pause_max_us = pause_last_us
         }
 
+        this.sync_island_out(isl)
         this.scanning_shared = false
         this.state = kind == CollectKind.shutdown ? GcState.stopping : GcState.idle
     }
@@ -440,29 +615,49 @@ struct Gc {
         this.blanks_pending = false
         let prev_state = this.state
         this.state = GcState.collecting
+        let isl = this.island
         this.check_blanks()
+        this.flush_foreign_dis_owned()
+        if !isl.is_detached {
+            this.root_dirty_mask = 0
+        } else {
+            isl.unpin_worker_epoch()
+        }
         if this.free_epoch != shared_free_epoch {
             this.free_epoch = shared_free_epoch
             touch_all_blocks(this.alc_list_ptr[0])
         }
+        mark_alloc_limits(this.alc_list_ptr[0])
         this.clear_window_freed()
         settle_blocks(this.touched_blocks, this.alc_list_ptr[0])
+        if isl.is_detached && !this.scan_override && !this.did_shutdown {
+            isl.pin_worker_epoch(this.@cast(*Gc))
+        }
         flush_deferred_frees(this.deferred_frees)
         this.flush_mem_usage()
-        if run_leak_check && verify && !this.did_shutdown : this.leak_check()
+        if run_leak_check && verify && !this.did_shutdown && !isl.is_detached : this.leak_check()
         this.state = prev_state
     }
 
     fn clear_window_freed() {
         let list = this.window_freed
-        let adr = list.data
-        let end = adr + list.index
+        if list.index == 0 : return
+        let base = list.data
+        let adr = base
+        let end = base + list.index
+        let write = base
         while adr < end {
             let data = @ptrv(adr, *GcData)
             adr = adr.$offset(size_of(ptr))
+            let b = data.block_base()
+            if @ptrv(b, ?*Gc, b_owner) == this.@cast(?*Gc) && this.epoch_is_pinned(@ptrv(b, uint, b_epoch)) {
+                @ptrv(write, *GcData) = data
+                write = write.$offset(size_of(ptr))
+                continue
+            }
             data.co_count = 0
         }
-        list.reset()
+        list.index = write - base
     }
 
     fn leak_check() {
@@ -472,7 +667,7 @@ struct Gc {
     }
 
     fn loop_props_removed() {
-        let list = this.props_removed
+        let list = this.island.props_removed ?! return
         while true {
             let v = list.pop() ! break
             if v & prop_owned == prop_owned {
@@ -504,7 +699,7 @@ struct Gc {
 
     fn loop_previous_stack_items() {
         let discs = this.dis_owned_list
-        let list = this.prev_stack_items
+        let list = this.island.prev_stack_items ?! return
         let data = list.data
         let adr = data
         let end = adr + list.index
@@ -618,12 +813,12 @@ struct Gc {
 
             // if data.is_shared() : panic("Shared re-own item")
 
-            if data.is_new() && data.co_count > 0 {
+            if data.is_dead_local() && data.co_count > 0 {
                 this.re_owning = true
                 mark_used(item)
                 this.re_owning = false
                 // Co ownership can be from stack or an object
-                if data.is_on_stack() : this.prev_stack_items.add_ptr(item)
+                if data.is_on_stack() : this.island.ensure_prev_stack_items().add_ptr(item)
                 else : data.set_still_co_owned()
             }
         }
@@ -633,7 +828,8 @@ struct Gc {
     // reachable is owned by now, so storage still new holds references on
     // behalf of nobody and gives them up
     fn loop_adopted() {
-        let list = this.adopted
+        let list = this.island.adopted ?! return
+        if list.index == 0 : return
         let adr = list.data
         let end = adr + list.index
         list.reset()
@@ -661,7 +857,8 @@ struct Gc {
     // What storage owns on behalf of a container that was dis-owned: see queue_orphan. The list
     // can grow while running, as dis-owning finds more such storage
     fn loop_orphans() {
-        let list = this.orphans
+        let list = this.island.orphans ?! return
+        if list.index == 0 : return
         let i: uint = 0
         let disowned: uint = 0
         let unmarked_bytes: uint = 0
@@ -684,49 +881,52 @@ struct Gc {
 
     fn loop_updates() {
         this.updating = true
-        let list = this.updated_list
-        let data = list.data
-        let adr = data
-        let end = adr + list.index
-        list.reset()
-
         let ml = this.mark_list
+        let list = this.island.updated_list
+        if isset(list) && list.index > 0 {
+            let data = list.data
+            let adr = data
+            let end = adr + list.index
+            list.reset()
 
-        while adr < end {
-            let item = @ptrv(adr, GcItem)
-            adr = adr.$offset(size_of(ptr))
+            while adr < end {
+                let item = @ptrv(adr, GcItem)
+                adr = adr.$offset(size_of(ptr))
 
-            let data = gcdata(item)
-            if data.is_shared() {
-                atomic(data.flags & (255 - flag_in_updates))
+                let data = gcdata(item)
+                if data.is_shared() {
+                    atomic(data.flags & (255 - flag_in_updates))
+                    item_clear_slot_logs(item)
+                    continue
+                }
+                data.remove_in_updates()
                 item_clear_slot_logs(item)
-                continue
-            }
-            data.remove_in_updates()
-            item_clear_slot_logs(item)
-            if !data.is_managed() : continue
+                if !data.is_managed() : continue
 
-            if data.is_owned_not_shared() {
-                let layout = data.block().layout
-                if isset(layout) {
-                    each_ref(item, layout, ml, update_props)
+                if data.is_owned_not_shared() {
+                    let layout = data.block().layout
+                    if isset(layout) {
+                        each_ref(item, layout, ml, update_props)
+                    }
                 }
             }
         }
 
         // Slots of sequences: only the ones that received a reference
-        let slots = this.updated_slots
-        adr = slots.data
-        end = adr + slots.index
-        slots.reset()
-        while adr < end {
-            let item = @ptrv(adr, GcItem, 0)
-            let ref = @ptrv(adr, ptr, 1)
-            adr = adr.$offset(size_of(ptr) * 2)
-            let data = gcdata(item)
-            if data.is_shared() : continue
-            item_clear_slot_logs(item)
-            if data.is_owned_not_shared() : update_props(ref, ml)
+        let slots = this.island.updated_slots
+        if isset(slots) && slots.index > 0 {
+            let adr = slots.data
+            let end = adr + slots.index
+            slots.reset()
+            while adr < end {
+                let item = @ptrv(adr, GcItem, 0)
+                let ref = @ptrv(adr, ptr, 1)
+                adr = adr.$offset(size_of(ptr) * 2)
+                let data = gcdata(item)
+                if data.is_shared() : continue
+                item_clear_slot_logs(item)
+                if data.is_owned_not_shared() : update_props(ref, ml)
+            }
         }
 
         mark_used(null)
@@ -734,31 +934,35 @@ struct Gc {
     }
 
     fn clean_updates() {
-        let list = this.updated_list
-        let adr = list.data
-        let end = adr + list.index
-        list.reset()
+        let list = this.island.updated_list
+        if isset(list) && list.index > 0 {
+            let adr = list.data
+            let end = adr + list.index
+            list.reset()
 
-        while adr < end {
-            let item = @ptrv(adr, GcItem)
-            adr = adr.$offset(size_of(ptr))
-            let data = gcdata(item)
-            data.remove_in_updates()
-            item_clear_slot_logs(item)
+            while adr < end {
+                let item = @ptrv(adr, GcItem)
+                adr = adr.$offset(size_of(ptr))
+                let data = gcdata(item)
+                data.remove_in_updates()
+                item_clear_slot_logs(item)
+            }
         }
-        let slots = this.updated_slots
-        adr = slots.data
-        end = adr + slots.index
-        slots.reset()
-        while adr < end {
-            item_clear_slot_logs(@ptrv(adr, ptr, 0))
-            adr = adr.$offset(size_of(ptr) * 2)
+        let slots = this.island.updated_slots
+        if isset(slots) && slots.index > 0 {
+            let adr = slots.data
+            let end = adr + slots.index
+            slots.reset()
+            while adr < end {
+                item_clear_slot_logs(@ptrv(adr, ptr, 0))
+                adr = adr.$offset(size_of(ptr) * 2)
+            }
         }
     }
 
     // Drops live and shared entries from `blanks` and deduplicates dead local ones in place
     fn filter_blanks() {
-        let list = this.blanks
+        let list = this.island.blanks ?! return
         if list.index == 0 : return
         let data = list.data
         let adr = data
@@ -769,7 +973,7 @@ struct Gc {
             adr = adr.$offset(size_of(ptr))
 
             let d = gcdata(item)
-            if d.is_not_new() || d.is_in_updates() : continue
+            if !d.is_dead_local() || d.is_in_updates() : continue
             d.set_in_updates()
             @ptrv(unique, GcItem) = item
             unique = unique.$offset(size_of(ptr))
@@ -784,7 +988,7 @@ struct Gc {
 
     fn check_blanks() {
         this.filter_blanks()
-        let list = this.blanks
+        let list = this.island.blanks ?! return
         let adr = list.data
         let end = adr + list.index
         list.reset()
@@ -796,8 +1000,8 @@ struct Gc {
     }
 
     fn sweep_local_weak_cells() {
-        let list = this.weak_cells
-        if list.index > 0 {
+        let list = this.island.weak_cells
+        if isset(list) && list.index > 0 {
             let base = list.data
             let end = base + list.index
             let read = base
@@ -816,7 +1020,7 @@ struct Gc {
                     this.shared_weak_cells.add_ptr(cell.@cast(ptr))
                     continue
                 }
-                if data.is_new() {
+                if data.is_dead_local() {
                     atomic_store(cell.target, 0)
                     weak_cell_unlist(cell)
                     continue
@@ -904,7 +1108,41 @@ struct Gc {
         data.co_count = data.co_count + 1
         this.stack_items.add_ptr(item)
     }
+    fn collect_stack_item_shared(item: ptr) {
+        if gcdata(item).is_shared() : this.collect_stack_item(item)
+    }
+
     fn collect_stack_items() {
+        if this.scan_override {
+            let sp = this.scan_override_sp
+            let top = this.scan_override_top
+            if isset(sp) && isset(top) && sp < top {
+                this.scan_detached_range(sp, top)
+            }
+            return
+        }
+
+        if this.island.is_detached {
+            // Detached island running on this worker: scan only its own stack
+            let isl = this.island
+            if this.@cast(ptr) == thread_gc.@cast(ptr) {
+                let current = @ptrv(this.current_coro, ?coro.Coro)
+                let top = isl.stack_top ?? (isset(current) ? current.stack_top : this.stack_top)
+                this.scan_detached_range(this.live_sp, top)
+            } else {
+                let sp = this.blocked_sp
+                if isset(sp) {
+                    let current = @ptrv(this.current_coro, ?coro.Coro)
+                    let top = isl.stack_top ?? (isset(current) ? current.stack_top : this.stack_top)
+                    this.scan_detached_range(sp, top)
+                    this.scan_detached_range(this.blocked_regs, this.blocked_regs + blocked_regs_size)
+                }
+            }
+            // During STW shared collection, also collect shared roots from this thread's globals/main stack
+            if this.scanning_shared : this.collect_root_shared_roots()
+            return
+        }
+
         // Globals
         let g_adr = this.globals.data
         let g_end_adr: ptr = g_adr + this.globals.index
@@ -1117,9 +1355,143 @@ struct Gc {
         }
     }
 
+    fn scan_detached_range(low: ptr, high: ptr) {
+        if low >= high : return
+        atomic(active_scans + 1)
+        let min = atomic_load(pagemap_min)
+        let max = atomic_load(pagemap_max)
+        this.scan_last_page = 0
+        this.scan_last_block = null
+        if min < max {
+            this.scan_min = min.@cast(ptr)
+            this.scan_max = max.@cast(ptr)
+            this.scan_words(low, high)
+        }
+        atomic(active_scans - 1)
+    }
+
+    fn scan_shared_range(low: ptr, high: ptr) {
+        if low >= high : return
+        atomic(active_scans + 1)
+        let min = atomic_load(pagemap_min)
+        let max = atomic_load(pagemap_max)
+        this.scan_last_page = 0
+        this.scan_last_block = null
+        if min < max {
+            let minp = min.@cast(ptr)
+            let maxp = max.@cast(ptr)
+            let adr: ptr = low & (~7).to(uint)
+            while adr < high {
+                let word = @ptrv(adr, ptr)
+                adr += size_of(ptr)
+                if word < minp || word >= maxp : continue
+                let item = this.find_root_shared_only(word)
+                if isset(item) : this.collect_stack_item(item)
+            }
+        }
+        atomic(active_scans - 1)
+    }
+
+    // Collects only `is_shared()` roots from this worker's globals, main stack, non-detached
+    // coroutines, and regions when STW `collect_shared` pauses a worker inside a detached island.
+    fn collect_root_shared_roots() {
+        let g_adr = this.globals.data
+        let g_end_adr: ptr = g_adr + this.globals.index
+        while g_adr < g_end_adr {
+            let ref = @ptrv(g_adr, ptr)
+            let item = @ptrv(ref, ?ptr)
+            if isset(item) : this.collect_stack_item_shared(item)
+            g_adr = g_adr.$offset(size_of(ptr))
+        }
+        let c_adr = this.conditional_globals.data
+        let c_end_adr: ptr = c_adr + this.conditional_globals.index
+        while c_adr < c_end_adr {
+            let root = @ptrv(c_adr, ConditionalGlobalRoot)
+            if @ptrv(root.tag_ref, u8).to(uint) == root.tag {
+                let item = @ptrv(root.ref, ?ptr)
+                if isset(item) : this.collect_stack_item_shared(item)
+            }
+            c_adr = c_adr.$offset(size_of(ConditionalGlobalRoot))
+        }
+        let r_adr = this.global_ranges.data
+        let r_end_adr: ptr = r_adr + this.global_ranges.index
+        while r_adr < r_end_adr {
+            let range = @ptrv(r_adr, GlobalRootRange)
+            let p = range.ref
+            let i: uint = 0
+            while i < range.count {
+                let item = @ptrv(p, ?ptr)
+                if isset(item) : this.collect_stack_item_shared(item)
+                p = p.$offset(range.stride)
+                i++
+            }
+            r_adr = r_adr.$offset(size_of(GlobalRootRange))
+        }
+        let cr_adr = this.conditional_global_ranges.data
+        let cr_end_adr: ptr = cr_adr + this.conditional_global_ranges.index
+        while cr_adr < cr_end_adr {
+            let range = @ptrv(cr_adr, ConditionalGlobalRange)
+            let p = range.ref
+            let tp = range.tag_ref
+            let i: uint = 0
+            while i < range.count {
+                if @ptrv(tp, u8).to(uint) == range.tag {
+                    let item = @ptrv(p, ?ptr)
+                    if isset(item) : this.collect_stack_item_shared(item)
+                }
+                p = p.$offset(range.stride)
+                tp = tp.$offset(range.stride)
+                i++
+            }
+            cr_adr = cr_adr.$offset(size_of(ConditionalGlobalRange))
+        }
+        #if OS != "wasm"
+        let main_sp = @ptrv(this.main_sp, ?ptr)
+        if isset(main_sp) : this.scan_shared_range(main_sp, this.stack_top)
+        if @ptrv(this.coro_count_ptr, uint) > 0 {
+            let coros = this.coros_ptr[0]
+            each coros as coro_item {
+                if !isset(coro_item) : continue
+                if coro_item.started && !coro_item.active && !coro_item.done {
+                    this.scan_shared_range(coro_item.saved_sp(), coro_item.stack_top)
+                }
+            }
+        }
+        #end
+    }
+
+    fn find_root_shared_only(word: ptr) ?ptr {
+        let page = word.@cast(uint) >> BLOCK_SHIFT
+        let block: ?ptr = null
+        if page == this.scan_last_page {
+            block = this.scan_last_block
+        } else {
+            block = pagemap_get(word)
+            this.scan_last_page = page
+            this.scan_last_block = block
+        }
+        let b = block ?! return null
+        let data = b + POOL_DATA_OFFSET
+        if word < data || word >= b + @ptrv(b, uint, b_alloc_size) : return null
+        let isize = @ptrv(b, uint, b_isize)
+        let rel: uint = word - data
+        let inv = @ptrv(b, uint, b_inv_isize)
+        let slot_idx = (rel * (inv & BLOCK_RANGE_INV_MASK)) >> 48
+        if slot_idx >= @ptrv(b, uint, b_slots_total) : return null
+        let slot: ptr = data + slot_idx * isize
+        let gcd: *GcData = slot
+        let item: ptr = slot + 8
+        let tag = word - item
+        if tag > 0 && tag < 8 && tag & prop_mask == tag {
+            if (inv & BLOCK_RANGE_SEQ_BIT) != 0 : return null
+        }
+        return gcd.is_shared() ? item : null
+    }
+
     // The item a native stack word may point into. Accepts any allocated
-    // slot of our own blocks and shared items of any block; a stale word
-    // pointing at a free slot is rejected so garbage is never resurrected
+    // slot of our own blocks (or any worker's block for a detached island) and
+    // shared items of any block; a stale word pointing at a free slot is rejected
+    // so garbage is never resurrected
     fn find_root(word: ptr) ?ptr {
         let page = word.@cast(uint) >> BLOCK_SHIFT
         let block: ?ptr = null
@@ -1131,7 +1503,8 @@ struct Gc {
             this.scan_last_block = block
         }
         let b = block ?! return null
-        if !this.scanning_shared && @ptrv(b, ?*Gc, b_owner) != this.@cast(?*Gc) : return null
+        let isl = this.island
+        if !this.scanning_shared && !isl.is_detached && @ptrv(b, ?*Gc, b_owner) != this.@cast(?*Gc) : return null
         let data = b + POOL_DATA_OFFSET
         if word < data || word >= b + @ptrv(b, uint, b_alloc_size) : return null
         let isize = @ptrv(b, uint, b_isize)
@@ -1151,9 +1524,9 @@ struct Gc {
             if (inv & BLOCK_RANGE_SEQ_BIT) != 0 : return null
         }
         if gcd.is_shared() : return this.scanning_shared ? item : null
-        if gcd.island_id() != this.island_id : return null
+        if gcd.island_id() != isl.id : return null
         if gcd.is_not_new() : return item
-        if slot >= @ptrv(b, ptr, b_alloc_start) && slot < @ptrv(b, ptr, b_alloc_limit) && gcd.co_count != WINDOW_FREED : return item
+        if slot >= @ptrv(b, ptr, b_alloc_start) && slot < atomic_load(@ptrv(b, ptr, b_alloc_limit)) && gcd.co_count != WINDOW_FREED : return item
         return null
     }
 
@@ -1238,6 +1611,7 @@ struct Gc {
         mem.move_bytes(end, write, tail)
         list.index = (write - data) + tail
         this.sweep_end = 0
+        restore_alloc_limits(this.alc_list_ptr[0])
     }
 
     //////////////////////////
@@ -1253,6 +1627,7 @@ struct Gc {
     + fn shutdown() {
         this.did_shutdown = true
         this.collect(CollectKind.shutdown)
+        this.drain_remote_blocks()
 
         // Hand our remaining shared items over to the dump. This happens under
         // the shared lock, in the same critical section as our removal from
@@ -1260,24 +1635,44 @@ struct Gc {
         // belong to no one.
         dump_shared(this.shared_items)
         dump_foreign_dead(this.foreign_dead)
-        dump_shared_roots(this.shared_roots)
+        let sr = this.root_island.shared_roots
+        if isset(sr) : dump_shared_roots(sr)
         dump_shared_weak_cells(this.shared_weak_cells)
         this.flush_shared_pending()
         this.flush_mem_usage()
 
-        // Free blocks or store them in unused-block-list if they still contain items
+        // Detach `b_owner` on all blocks before waiting for in-flight `block_queue_remote`
+        // calls to finish, then do a final drain so no remote thread touches `this` after free.
         loop_all_blocks(fn(block: *Block) {
+            atomic_store(@ptrv(block.@cast(ptr), ?ptr, b_owner), null)
+        })
+        while atomic_load(active_remote_ops) > 0 {
+            $pause()
+        }
+        this.drain_remote_blocks()
+
+        // Free blocks or store them in unused-block-list if they still contain items or are epoch-pinned
+        loop_all_blocks(fn(block: *Block) {
+            let bptr = block.@cast(ptr)
+            block_drain_remote(bptr)
             let alloc_size = block.alloc_size
             if alloc_size > gc.mem_usage_thread : panic("GC pool accounting underflow during thread shutdown")
             gc.mem_usage_thread -= alloc_size
-            if block.slots_used == 0 {
+            let mail = gc.mail
+            let ep = block.epoch
+            let ep_pinned = ep != 0 && atomic_load(mail.epoch_pins[ep & EPOCH_RING_MASK]) > 0
+            if block.slots_used == 0 && !ep_pinned {
                 atomic(mem_usage_shared - alloc_size)
-                unregister_and_queue_free(block.@cast(ptr))
+                unregister_and_queue_free(bptr)
             } else {
-                block.owner = null
+                if ep_pinned {
+                    atomic(mail.refs + 1)
+                    @ptrv(bptr, ?*WorkerMail, b_epoch_mail) = mail
+                }
                 add_unused_block(block)
             }
         })
+        worker_mail_release(this.mail)
         flush_deferred_frees(this.deferred_frees)
         dump_deferred_frees(this.deferred_frees)
         slab_thread_shutdown()
@@ -1304,17 +1699,14 @@ struct Gc {
     fn shrink_scratch_lists(max_bytes: uint) {
         let max_items = max_bytes / size_of(ptr)
         this.mark_list.shrink(max_items)
-        this.props_removed.shrink(max_items)
         this.dis_owned_list.shrink(max_bytes)
-        this.updated_list.shrink(max_bytes)
-        this.updated_slots.shrink(max_bytes)
-        this.blanks.shrink(max_bytes)
         this.trial_list.shrink(max_bytes)
         this.re_own_list.shrink(max_bytes)
+        this.foreign_dis_owned.shrink(max_bytes)
         this.touched_blocks.shrink(max_bytes)
         this.stack_items.shrink(max_bytes)
-        this.weak_cells.shrink(65536)
         this.shared_weak_cells.shrink(65536)
+        this.island.shrink_lists(max_bytes)
     }
 
     fn flush_shared_pending() {
@@ -1331,25 +1723,19 @@ struct Gc {
         this.global_ranges.free()
         this.conditional_global_ranges.free()
         this.stack_items.free()
-        this.prev_stack_items.free()
-        this.orphans.free()
-        this.updated_list.free()
-        this.updated_slots.free()
-        this.blanks.free()
         this.touched_blocks.free()
+        this.pending_epoch_blocks.free()
         this.deferred_frees.free()
         this.foreign_dead.free()
+        this.foreign_dis_owned.free()
         this.window_freed.free()
         this.dis_owned_list.free()
         this.re_own_list.free()
         this.trial_list.free()
-        this.adopted.free()
         this.shared_items.free()
-        this.shared_roots.free()
-        this.weak_cells.free()
         this.shared_weak_cells.free()
         this.mark_list.free()
-        this.props_removed.free()
+        this.root_island.free()
         mem.free(this.blocked_regs)
         mem.free(this)
     }
@@ -1367,7 +1753,8 @@ global kept_root_stacks: uint (0)
 }
 /// Test hook, only in `TEST` builds: bytes currently stored in the calling thread's `shared_roots`.
 + fn shared_roots_bytes_for_test() uint {
-    return gc.shared_roots.index
+    let sr = gc.island.shared_roots
+    return isset(sr) ? sr.index : 0
 }
 /// Test hook, only in `TEST` builds: bytes currently stored in the calling thread's `shared_weak_cells`.
 + fn shared_weak_cells_bytes_for_test() uint {

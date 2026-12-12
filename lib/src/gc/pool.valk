@@ -11,7 +11,7 @@ global typed_pool_cache: [?*Pool x 128]
 // Makes the compare and store of `mem_usage_peak` one step (there is no compare-and-swap)
 shared mem_usage_peak_lock: uint (0)
 
-value POOL_DATA_OFFSET ((size_of(ptr) * 16.to(uint)))
+value POOL_DATA_OFFSET ((size_of(ptr) * 24.to(uint)))
 value BLOCK_MINI_OFFSET ((size_of(ptr) * 3.to(uint)))
 // Distance from a slot's BlockMini to the block start
 value POOL_PUBLIC_OFFSET ((POOL_DATA_OFFSET - BLOCK_MINI_OFFSET))
@@ -141,7 +141,7 @@ fn prepare_pools_for_collect(list: *Bump) uint {
         adr += size_of(ptr)
         delta += alc.account()
         let block = alc.block
-        if isset(block) : @ptrv(block, ptr, b_alloc_limit) = alc.item
+        if isset(block) : atomic_store(@ptrv(block, ptr, b_alloc_limit), alc.item)
     }
     return delta
 }
@@ -154,7 +154,20 @@ fn mark_alloc_limits(list: *Bump) {
         let alc = @ptrv(adr, *Pool)
         adr += size_of(ptr)
         let block = alc.block
-        if isset(block) : @ptrv(block, ptr, b_alloc_limit) = alc.item
+        if isset(block) : atomic_store(@ptrv(block, ptr, b_alloc_limit), alc.item)
+    }
+}
+
+// Outside a collection: expose each pool's current pre-cleared fresh run [item, fresh_limit)
+// so a thief promoting an island's fast-path allocations never sees a stale b_alloc_limit.
+fn restore_alloc_limits(list: *Bump) {
+    let adr = list.data
+    let end = adr + list.index
+    while adr < end {
+        let alc = @ptrv(adr, *Pool)
+        adr += size_of(ptr)
+        let block = alc.block
+        if isset(block) : atomic_store(@ptrv(block, ptr, b_alloc_limit), alc.fresh_limit)
     }
 }
 
@@ -163,6 +176,7 @@ fn mark_alloc_limits(list: *Bump) {
 // reuse queue, unless it is empty and the pool keeps enough empty blocks
 fn settle_blocks(list: *Bump, pools: *Bump) {
     @unsafe
+    gc.drain_remote_blocks()
     // Between collections a reuse queue only shrinks: what is left in it was
     // not needed for a whole cycle, and the empty blocks among it are freed
     let adr = pools.data
@@ -182,6 +196,54 @@ fn settle_blocks(list: *Bump, pools: *Bump) {
         settle_block(block)
     }
 
+    // Re-check blocks deferred from earlier collections once their allocation epoch unpins
+    let pending = gc.pending_epoch_blocks
+    if pending.index > 0 {
+        let pbase = pending.data
+        let pend = pbase + pending.index
+        let pwrite = pbase
+        while pbase < pend {
+            let block = @ptrv(pbase, ptr)
+            pbase += size_of(ptr)
+            let ep = @ptrv(block, uint, b_epoch)
+            if gc.epoch_is_pinned(ep) {
+                @ptrv(pwrite, ptr) = block
+                pwrite += size_of(ptr)
+                continue
+            }
+            @ptrv(block, uint, b_state) = @ptrv(block, uint, b_state) & (~bs_epoch_deferred).to(uint)
+            settle_block_unlocked(block)
+        }
+        pending.index = pwrite - pending.data
+    }
+
+    // If the current allocation epoch is still pinned (by a suspended detached island or
+    // uncollected root island), detach active blocks of this epoch and advance alloc_epoch
+    // so new allocations enter a fresh, independently reclaimable epoch.
+    let cur_ep = gc.alloc_epoch
+    if gc.epoch_is_pinned(cur_ep) {
+        let next_ep = cur_ep + 1
+        if !gc.epoch_is_pinned(next_ep) {
+            adr = pools.data
+            end = adr + pools.index
+            while adr < end {
+                let alc = @ptrv(adr, *Pool)
+                adr += size_of(ptr)
+                let current = alc.block
+                if isset(current) && @ptrv(current, uint, b_epoch) == cur_ep {
+                    @ptrv(current, ptr, b_alloc_limit) = alc.item
+                    alc.set_block(null, false)
+                    let st = @ptrv(current, uint, b_state)
+                    if (st & bs_epoch_deferred) == 0 {
+                        @ptrv(current, uint, b_state) = st | bs_epoch_deferred
+                        gc.pending_epoch_blocks.add_ptr(current)
+                    }
+                }
+            }
+            gc.alloc_epoch = next_ep
+        }
+    }
+
     adr = pools.data
     end = adr + pools.index
     while adr < end {
@@ -189,9 +251,13 @@ fn settle_blocks(list: *Bump, pools: *Bump) {
         adr += size_of(ptr)
         if alc.prune && !shared_ranges_live : alc.prune_blocks()
         alc.entered = 0
-        // The current block is allocated into from here on
+        // The current block is allocated into from here on: re-open b_alloc_limit to fresh_limit
+        // so fast-path Pool.get() allocations are immediately visible to remote island promotion.
         let current = alc.block
-        if isset(current) : touch_block(current)
+        if isset(current) {
+            atomic_store(@ptrv(current, ptr, b_alloc_limit), alc.fresh_limit)
+            touch_block(current)
+        }
     }
 }
 
@@ -208,6 +274,25 @@ fn prune_marked_pools(pools: *Bump) {
 fn settle_block(block: ptr) {
     @unsafe
     let state = @ptrv(block, uint, b_state) - bs_touched
+    @ptrv(block, uint, b_state) = state
+    block_drain_remote(block)
+    let ep = @ptrv(block, uint, b_epoch)
+    if gc.epoch_is_pinned(ep) {
+        // A detached island (or uncollected root island) still holds `is_new()` slots from
+        // this epoch: keep the block out of reuse/free until that epoch unpins.
+        if (state & bs_epoch_deferred) == 0 {
+            @ptrv(block, uint, b_state) = state | bs_epoch_deferred
+            gc.pending_epoch_blocks.add_ptr(block)
+        }
+        return
+    }
+    settle_block_unlocked(block)
+}
+
+fn settle_block_unlocked(block: ptr) {
+    @unsafe
+    block_drain_remote(block)
+    let state = @ptrv(block, uint, b_state)
     @ptrv(block, ptr, b_alloc_start) = @ptrv(block, ptr, b_alloc_limit)
 
     #if GC_DEBUG
@@ -227,6 +312,7 @@ fn settle_block(block: ptr) {
 
     // Marked for freeing already: stays that way until a prune frees it
     if (state & bs_free) != 0 {
+        @ptrv(block, uint, b_epoch) = 0
         @ptrv(block, uint, b_state) = state
         return
     }
@@ -235,7 +321,14 @@ fn settle_block(block: ptr) {
     let total = @ptrv(block, uint, b_slots_total)
     if pool.block == block && pool.item == pool.last {
         @ptrv(block, ptr, b_alloc_limit) = pool.item
-        pool.set_block(null)
+        pool.set_block(null, false)
+    }
+    // Keep `b_epoch` stamped on the active pool block so later detached-island allocations
+    // into the current block inherit the active epoch; clear it once the block is left.
+    if pool.block == block {
+        @ptrv(block, uint, b_epoch) = gc.alloc_epoch
+    } else {
+        @ptrv(block, uint, b_epoch) = 0
     }
     // The current block is settled once the allocator left it
     if (state & bs_queued) != 0 || pool.block == block || used * 100 / total > 95 {
@@ -384,7 +477,12 @@ struct Pool {
         @ptrv(b, ptr, b_pool) = pool
         @ptrv(b, ?ptr, b_owner) = gc
         @ptrv(b, ptr, b_raw_alloc) = raw_alloc
-        @ptrv(b, uint, b_epoch) = 0
+        @ptrv(b, uint, b_epoch) = gc.alloc_epoch
+        @ptrv(b, ?ptr, b_remote_free) = null
+        @ptrv(b, ?ptr, b_remote_next) = null
+        @ptrv(b, uint, b_remote_queued) = 0
+        @ptrv(b, uint, b_remote_added) = 0
+        @ptrv(b, ?ptr, b_epoch_mail) = null
         register_block(b, alloc_size, size, isize)
 
         // Fresh mmap slabs on Linux/macOS and calloc blocks arrive zeroed from the OS.
@@ -428,7 +526,7 @@ struct Pool {
     fn get_vtable(known_isize: uint (0)) ptr $hot {
         @unsafe
         let item = this.get(known_isize)
-        gc.blanks.add_ptr(item)
+        gc.island.ensure_blanks().add_ptr(item)
         return item
     }
 
@@ -494,9 +592,20 @@ struct Pool {
 
             let run_start = item
             let run_end = item + isize
-            while run_end < last && run_end.@cast(*GcData).is_new() {
-                run_end += isize
+            @unsafe
+            if atomic_load(detached_island_count) > 0 {
+                run_start.@cast(*GcData).island_hi = 0
+                while run_end < last && run_end.@cast(*GcData).is_new() {
+                    run_end.@cast(*GcData).island_hi = 0
+                    run_end += isize
+                }
+            } else {
+                while run_end < last && run_end.@cast(*GcData).is_new() {
+                    run_end += isize
+                }
             }
+            let cur_blk = this.block
+            if isset(cur_blk) : atomic_store(@ptrv(cur_blk, ptr, b_alloc_limit), run_end)
             this.accounted = run_start
             this.item = run_start + isize
             this.fresh_limit = run_end
@@ -545,6 +654,7 @@ struct Pool {
             next = b
             break
         }
+        let is_fresh = false
         if !isset(next) {
             let blockc = ++this.blockc
             let count = this.first == null ? (this.isize >= 4096 ? 1 : blockc * 2) : blockc * blockc
@@ -552,10 +662,11 @@ struct Pool {
             @ptrv(new, ?ptr, b_next) = this.first
             this.first = new
             next = new
+            is_fresh = true
         } else {
             this.fresh_block = null
         }
-        this.enter_block(next ?! panic("Pool has no next block"))
+        this.enter_block(next ?! panic("Pool has no next block"), is_fresh)
 
         if atomic_load(shared_stop_line.stop) != 0 : shared_safepoint()
         // GC check
@@ -564,17 +675,19 @@ struct Pool {
 
     // A block the allocator starts on: nothing in it was allocated this cycle,
     // so its window opens at its first slot
-    fn enter_block(block: ptr) {
+    fn enter_block(block: ptr, is_fresh: bool) {
         @unsafe
+        block_drain_remote(block)
         let data = block + POOL_DATA_OFFSET
+        @ptrv(block, uint, b_epoch) = gc.alloc_epoch
         @ptrv(block, ptr, b_alloc_start) = data
         @ptrv(block, ptr, b_alloc_limit) = data
         touch_block(block)
         this.entered++
-        this.set_block(block)
+        this.set_block(block, is_fresh)
     }
 
-    fn set_block(block: ?ptr) {
+    fn set_block(block: ?ptr, is_fresh: bool) {
         gc.mem_new += this.account()
         this.block = block
         if isset(block) {
@@ -583,7 +696,13 @@ struct Pool {
             this.item = data
             this.accounted = data
             this.last = last
-            this.fresh_limit = @ptrv(block, uint, b_slots_used) == 0 ? last : data
+            if is_fresh || (@ptrv(block, uint, b_slots_used) == 0 && atomic_load(detached_island_count) == 0) {
+                atomic_store(@ptrv(block, ptr, b_alloc_limit), last)
+                this.fresh_limit = last
+            } else {
+                // Reused block while detached islands exist: get_slow clears stale island_hi on each free run
+                this.fresh_limit = data
+            }
         } else {
             // The cursor must not point into a block that was just released
             this.item = null_ptr()
@@ -599,7 +718,7 @@ struct Pool {
         let block = this.block ?! return
         if @ptrv(block, uint, b_slots_used) != 0 : return
         @ptrv(block, ptr, b_alloc_limit) = this.item
-        this.set_block(null)
+        this.set_block(null, false)
     }
 
     // Marks the empty blocks in the reuse queue for freeing
@@ -663,6 +782,9 @@ struct Pool {
         while block != null {
             let b = block ?! break
             let next = @ptrv(b, ?ptr, b_next)
+            block_drain_remote(b)
+            let ep = @ptrv(b, uint, b_epoch)
+            let ep_pinned = ep != 0 && atomic_load(gc.mail.epoch_pins[ep & EPOCH_RING_MASK]) > 0
             let total = @ptrv(b, uint, b_slots_total)
 
             let base = b + POOL_DATA_OFFSET
@@ -670,11 +792,12 @@ struct Pool {
             // Every slot that is not new is counted as used, and the free walk applies its
             // per-block count before this check
             let live: uint = 0
+            let check_id = gc.island.id
             while base < end {
                 let data: *GcData = base
                 if data.is_new() {
-                    if data.co_count != 0 : panic("GC error: item with state 'new' has a co_count > 0 (leak-check)")
-                    if data.flags != 0 {
+                    if data.co_count != 0 && !ep_pinned : panic("GC error: item with state 'new' has a co_count > 0 (leak-check)")
+                    if data.flags != 0 && !ep_pinned {
                         print("Flags: ")
                         data.flags.print(10)
                         print("\n")
@@ -682,14 +805,14 @@ struct Pool {
                     }
                 } else {
                     live++
-                    if !data.has_leak_mark() && !data.is_shared() {
+                    if !data.has_leak_mark() && !data.is_shared() && data.island_id() == check_id {
                         print_item_info(data.item())
                         panic("Memory leak")
                     }
                 }
                 base += isize
             }
-            if live != @ptrv(b, uint, b_slots_used) {
+            if !ep_pinned && live != @ptrv(b, uint, b_slots_used) {
                 print("slots_used=")
                 @ptrv(b, uint, b_slots_used).print(10)
                 print(" live=")
