@@ -5,7 +5,7 @@
 
 # The Valk Programming Language
 
-[Website](https://valk-lang.dev) | [Documentation](https://valk-lang.dev/docs) | [Discord](https://discord.gg/RwEGqdSERA) | [Packages](https://vpkg.dev) | [vman](https://github.com/valk-lang/vman)
+[Website](https://valk-lang.dev) | [Documentation](https://valk-lang.dev/docs) | [Discord](https://discord.gg/Dc75MPKUv9) | [Packages](https://vpkg.dev) | [vman](https://github.com/valk-lang/vman)
 
 Valk is a programming language aimed to be fast & simple at the same time. The simplicity of Go with the performance of Rust. We aim to be a feature rich language with a large standard library.
 
@@ -174,7 +174,7 @@ The most helpful thing you can do is to create 3rd party packages.
 
 If you want to work on the language itself, just hop on our discord and discuss with us what you want to change.
 
-Either way, you should join our [discord](https://discord.gg/RwEGqdSERA) 😊 Everyone is welcome. The more people, the better.
+Either way, you should join our [discord](https://discord.gg/Dc75MPKUv9) 😊 Everyone is welcome. The more people, the better.
 
 ---
 
