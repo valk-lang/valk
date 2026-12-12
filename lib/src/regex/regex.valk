@@ -34,6 +34,7 @@ class RegexCacheRing {
                 return entry
             }
         }
+        gc.note_root_island_alloc()
         let created = RegexCache { id: id }
         if this.entries.length < REGEX_CACHE_SLOTS {
             this.entries.append(created)
@@ -47,16 +48,9 @@ class RegexCacheRing {
 }
 
 fn regex_get_cache(id: u64) RegexCache {
-    if gc.is_detached_island() {
-        @unsafe
-        let raw = gc.island_get_cache_root()
-        if isset(raw) : return raw.@cast(RegexCacheRing).get(id)
-        let ring = RegexCacheRing {}
-        gc.island_set_cache_root(ring.@cast(ptr))
-        return ring.get(id)
-    }
     let ring = thread_regex_cache
     if !isset(ring) {
+        gc.note_root_island_alloc()
         ring = RegexCacheRing {}
         thread_regex_cache = ring
     }
@@ -210,6 +204,7 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
 
     /// Returns whether the pattern matches anywhere in `text`.
     + fn is_match(text: String) bool {
+        let prev = gc.enter_root_island()
         let cache = regex_get_cache(this.id)
         let end = DFA_NONE
         if isset(this.filter.inner) && !this.anchored {
@@ -220,10 +215,16 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
             let forward = cache.forward ?! panic("missing forward dfa")
             end = this.find_end(forward, text, 0, this.anchored, true)
         }
-        if end != DFA_FAIL : return end != DFA_NONE
-        this.ensure_vm(cache)
-        let vm = cache.vm ?! panic("missing vm")
-        return this.program.exec_vm(vm, text, 0, this.anchored, this.filter.prefix)
+        let ok = false
+        if end != DFA_FAIL {
+            ok = end != DFA_NONE
+        } else {
+            this.ensure_vm(cache)
+            let vm = cache.vm ?! panic("missing vm")
+            ok = this.program.exec_vm(vm, text, 0, this.anchored, this.filter.prefix)
+        }
+        gc.leave_root_island(prev)
+        return ok
     }
 
     /// Returns the leftmost match that starts at or after byte offset `start`, or `null`.
@@ -232,12 +233,12 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
     /// with `^` (without `m`) or `\A` finds nothing when `start` is above 0. Returns `null`
     /// when `start` is past the end of `text`.
     + fn find(text: String, start: uint (0)) ?Match {
-        return this.match_cached(text, start, false, regex_get_cache(this.id))
+        return this.match_one(text, start, false)
     }
 
     /// Returns the match that begins exactly at byte offset `start`, or `null`.
     + fn match_at(text: String, start: uint (0)) ?Match {
-        return this.match_cached(text, start, true, regex_get_cache(this.id))
+        return this.match_one(text, start, true)
     }
 
     /// Returns every non-overlapping match from left to right, at most `limit` (0 means all).
@@ -245,10 +246,9 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
     /// After an empty match the search continues one character further.
     + fn find_all(text: String, limit: uint (0)) Array[Match] {
         let out = Array[Match]{}
-        let cache = regex_get_cache(this.id)
         let pos: uint = 0
         while pos <= text.bytes {
-            let m = this.match_cached(text, pos, false, cache)
+            let m = this.match_one(text, pos, false)
             if !isset(m) : break
             out.append(m)
             if limit > 0 && out.length >= limit : break
@@ -273,9 +273,8 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
         let pos: uint = 0
         let last: uint = 0
         let count: uint = 0
-        let cache = regex_get_cache(this.id)
         while pos <= text.bytes {
-            let m = this.match_cached(text, pos, false, cache)
+            let m = this.match_one(text, pos, false)
             if !isset(m) : break
             let prefix = text.view(last, m.start - last)
             if prefix.length > 0 {
@@ -339,12 +338,11 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
     /// characters, never at either end of the text or right after the previous split.
     + fn split(text: String, limit: uint (0)) Array[String] {
         let out = Array[String]{}
-        let cache = regex_get_cache(this.id)
         let pos: uint = 0
         let last: uint = 0
         while pos <= text.bytes {
             if limit > 0 && out.length + 1 >= limit : break
-            let m = this.match_cached(text, pos, false, cache)
+            let m = this.match_one(text, pos, false)
             if !isset(m) : break
             if m.end == m.start {
                 // An empty match splits between characters, never at the
@@ -367,39 +365,60 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
     }
 
     fn run(text: String, start: uint, anchored: bool) ?&[uint] {
-        let m = this.match_cached(text, start, anchored, regex_get_cache(this.id)) ?! return null
+        let m = this.match_one(text, start, anchored) ?! return null
         return m.slots
     }
 
-    - fn match_cached(text: String, start: uint, anchored: bool, cache: RegexCache) ?Match {
+    - fn match_one(text: String, start: uint, anchored: bool) ?Match {
         if start > text.bytes : return null
         if this.anchored && start > 0 && !anchored : return null
         anchored = anchored || this.anchored
+
+        let prev = gc.enter_root_island()
+        let cache = regex_get_cache(this.id)
         let begin, end = this.span(text, start, anchored, cache)
-        if end == DFA_NONE : return null
-        if end == DFA_FAIL {
-            this.ensure_vm(cache)
-            let vm = cache.vm ?! panic("missing vm")
-            if !this.program.exec_vm(vm, text, start, anchored, this.filter.prefix) : return null
-            return Match { text: text, slots: vm.result.copy().view(), groups: this.groups, group_names: this.group_names_packed }
+        if end == DFA_NONE {
+            gc.leave_root_island(prev)
+            return null
         }
-        if this.groups == 0 {
-            return Match { text: text, slots: [uint]{ begin, end }, groups: 0, group_names: this.group_names_packed }
-        }
-        let fixed = this.fixed_slots
-        if isset(fixed) {
+        if end != DFA_FAIL && (this.groups == 0 || isset(this.fixed_slots)) {
+            gc.leave_root_island(prev)
+            if this.groups == 0 {
+                return Match { text: text, slots: [uint]{ begin, end }, groups: 0, group_names: this.group_names_packed }
+            }
+            let fixed = this.fixed_slots ?! panic("missing fixed slots")
             let slots = [uint]{ 0 x fixed.length }
             fill_fixed_slots(fixed, begin, end, slots)
             return Match { text: text, slots: slots, groups: this.groups, group_names: this.group_names_packed }
         }
-        // The match is known: only the groups are left to find
+
+        // VM / bounded backtracker populates plain uint slots in `vm.scratch` or `vm.result`
         this.ensure_vm(cache)
         let vm = cache.vm ?! panic("missing vm")
-        if this.program.exec_span_vm(vm, text, begin, end) {
-            return Match { text: text, slots: vm.scratch.copy().view(), groups: this.groups, group_names: this.group_names_packed }
+        let use_scratch = false
+        let matched = false
+        if end == DFA_FAIL {
+            matched = this.program.exec_vm(vm, text, start, anchored, this.filter.prefix)
+        } else if this.program.exec_span_vm(vm, text, begin, end) {
+            matched = true
+            use_scratch = true
+        } else {
+            matched = this.program.exec_vm(vm, text, begin, true, this.filter.prefix)
         }
-        if !this.program.exec_vm(vm, text, begin, true, this.filter.prefix) : return null
-        return Match { text: text, slots: vm.result.copy().view(), groups: this.groups, group_names: this.group_names_packed }
+        if !matched {
+            gc.leave_root_island(prev)
+            return null
+        }
+        let src = use_scratch ? vm.scratch : vm.result
+        let count = src.length
+        gc.leave_root_island(prev)
+        let slots = [uint]{ 0 x count }
+        let i: uint = 0
+        while i < count {
+            slots[i] = src[i]
+            i++
+        }
+        return Match { text: text, slots: slots, groups: this.groups, group_names: this.group_names_packed }
     }
 
     // The end of the leftmost-first match at or after `start` (with `earliest`, the first
@@ -553,15 +572,32 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
     }
 
     fn run_vm(text: String, start: uint, anchored: bool) ?&[uint] {
+        let prev = gc.enter_root_island()
         let cache = regex_get_cache(this.id)
         this.ensure_vm(cache)
-        let vm = cache.vm ?! return null
-        if !this.program.exec_vm(vm, text, start, anchored, this.filter.prefix) : return null
-        return vm.result.copy().view()
+        let vm = cache.vm ?! {
+            gc.leave_root_island(prev)
+            return null
+        }
+        if !this.program.exec_vm(vm, text, start, anchored, this.filter.prefix) {
+            gc.leave_root_island(prev)
+            return null
+        }
+        let src = vm.result
+        let count = src.length
+        gc.leave_root_island(prev)
+        let slots = [uint]{ 0 x count }
+        let i: uint = 0
+        while i < count {
+            slots[i] = src[i]
+            i++
+        }
+        return slots
     }
 
     fn ensure_vm(cache: RegexCache) {
         if isset(cache.vm) : return
+        gc.note_root_island_alloc()
         let slots = (this.groups + 1) * 2
         let vm = Vm {
             slots: slots
@@ -579,6 +615,7 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
 
     fn ensure_forward(cache: RegexCache) {
         if isset(cache.forward) : return
+        gc.note_root_island_alloc()
         let dfa = Dfa { longest: false, mark: Array[uint]{}, stack: Array[uint]{} }
         this.program.init_dfa(dfa)
         cache.forward = dfa
@@ -586,6 +623,7 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
 
     fn ensure_backward(cache: RegexCache) {
         if isset(cache.backward) : return
+        gc.note_root_island_alloc()
         let dfa = Dfa { longest: true, mark: Array[uint]{}, stack: Array[uint]{} }
         this.reverse_program.init_dfa(dfa)
         cache.backward = dfa
@@ -593,6 +631,7 @@ fn group_name_index(packed: String, name: String) uint !LookupError {
 
     fn ensure_inner(cache: RegexCache) {
         if isset(cache.inner_dfa) : return
+        gc.note_root_island_alloc()
         let inner = this.filter.inner ?! panic("missing inner literal")
         let dfa = Dfa { longest: true, mark: Array[uint]{}, stack: Array[uint]{} }
         inner.program.init_dfa(dfa)
