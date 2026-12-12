@@ -7938,12 +7938,22 @@ The stack size in bytes of the program's main coroutine: 8 MiB, like a native ma
 + fn await_coro(coro: Coro) void
 // Moves the current coroutine to the back of the run queue and suspends it.
 + fn await_last() void
+// Returns how many times the currently executing stealable coroutine migrated between workers.
++ fn current_task_migrations() uint
+// Returns the 1-based scheduler worker ID running the current coroutine, or 0 outside a worker.
++ fn current_worker_id() uint
+// Sets the number of work-stealing scheduler worker threads (effective before the first stealable coroutine launches). Pass 0 to restore automatic core-count sizing.
++ fn set_workers(count: uint) void
 // Unmaps the coroutine stacks this thread keeps for reuse; called when the thread stops.
 + fn stack_cache_release() void
 // Takes the calling thread's alternate signal stack down; the runtime calls it at thread end.
 + fn stack_guard_free() void
 // Sets up stack-overflow reporting for the calling thread; the runtime calls it at thread start.
 + fn stack_guard_init(is_main: bool, stack_low: uint) void
+// Returns the total number of work-stealing steals performed across all scheduler workers.
++ fn total_steals() uint
+// Returns the number of running work-stealing worker threads (0 if not started yet).
++ fn worker_count() uint
 ```
 
 ### await_coro
@@ -7958,6 +7968,19 @@ Inside a coroutine it suspends the caller; outside one it runs the scheduler unt
 Moves the current coroutine to the back of the run queue and suspends it.
 
 Every coroutine scheduled before it runs first. Does nothing outside a coroutine.
+
+### current_task_migrations
+
+Returns how many times the currently executing stealable coroutine migrated between workers.
+
+### current_worker_id
+
+Returns the 1-based scheduler worker ID running the current coroutine, or 0 outside a worker.
+
+### set_workers
+
+Sets the number of work-stealing scheduler worker threads (effective before the first
+stealable coroutine launches). Pass 0 to restore automatic core-count sizing.
 
 ### stack_cache_release
 
@@ -7975,6 +7998,14 @@ With `is_main` it also installs the process-wide handler that prints "Stack over
 and exits with status 1. On Linux and macOS it installs an alternate signal stack, and
 `stack_low` is the lowest address of the thread's native stack (0 when unknown);
 Windows ignores `stack_low` and reserves stack room for the handler instead.
+
+### total_steals
+
+Returns the total number of work-stealing steals performed across all scheduler workers.
+
+### worker_count
+
+Returns the number of running work-stealing worker threads (0 if not started yet).
 
 ## Globals for 'coro'
 
@@ -11432,20 +11463,39 @@ one waited for the shared lock.
 + fn collect_if_threshold_reached() void
 // Collects shared memory when its usage reached the shared trigger and the GC is idle.
 + fn collect_shared_if_threshold_reached() void
++ fn enter_root_island() uint
 // Returns the largest count of `item_size`-byte elements, at least `count`, whose storage of `prefix_bytes` bytes plus the elements still fits the GC size class that `count` of them need.
 + fn fit_count(prefix_bytes: uint, item_size: uint, count: uint) uint
 // Flushes buffered allocation counts on the calling thread.
 + fn flush_allocations() void
++ fn is_detached_island() bool
++ fn island_collect(isl: *IslandGc, sp: ?ptr, stack_top: ?ptr) void
++ fn island_current() *IslandGc
++ fn island_destroy(isl: *IslandGc) void
++ fn island_enter(isl: *IslandGc) *IslandGc
++ fn island_get_aux_root() ?ptr
++ fn island_id(isl: *IslandGc) u32
++ fn island_is_pinned(isl: *IslandGc) bool
++ fn island_leave(prev: *IslandGc) void
++ fn island_mem_marked(isl: *IslandGc) uint
++ fn island_new() *IslandGc
++ fn island_promote_on_steal(isl: *IslandGc, sp: ptr, stack_top: ptr) void
++ fn island_set_aux_root(p: ?ptr) void
++ fn island_set_stack(isl: *IslandGc, sp: ?ptr, stack_top: ?ptr) void
++ fn leave_root_island(prev_raw: uint) void
 // Takes the calling thread's GC lock again after `unlock`.
 + fn lock() void
 // Returns the bytes held by the GC pool blocks of all threads, including free slots.
 + fn mem_usage() uint
++ fn note_root_island_alloc() void
 // Collects the calling thread's garbage and returns the memory it frees to the system.
 + fn release_memory() void
 // Resets `pause_last_us` and `pause_max_us` of the calling thread to zero.
 + fn reset_pause_durations() void
 // Resets `shared_pause_last_us` and `shared_pause_max_us` to zero under the shared lock.
 + fn reset_shared_pause_durations() void
++ fn shared_root_release(item: ?ptr) void
++ fn shared_root_retain(item: ?ptr) void
 // Moves the references held by `from` into the identically laid out GC allocation `to`.
 + fn transfer_refs(from: ptr, to: ptr) void
 // Releases the calling thread's GC lock so other threads can collect for it while it blocks.
@@ -11556,6 +11606,11 @@ Call it before a blocking operation and `lock` right after. The current stack po
 registers are saved for those collections; do not touch GC memory in between.
 
 ## Classes for 'gc'
+
+```js
++ struct IslandGc {
+}
+```
 
 ```js
 // A non-owning weak reference to a garbage-collected object `T`.
@@ -11787,6 +11842,7 @@ Replaces `'` with `&#39;`.
 type DirectHandler (atomic fn(&RequestView, ResponseWriter)())
 // Length in bytes of an HTTP date string (`Sun, 06 Nov 1994 08:49:37 GMT`, 29 bytes).
 + value HTTP_DATE_SIZE (29)
+type OffloadHandler (atomic fn(OffloadRequest)(OffloadResponse))
 type RequestHandler (atomic fn(Request)(Response))
 ```
 
@@ -11933,6 +11989,19 @@ Creates a `Server` with default settings for `handler` and runs it; see `Server.
 and `Server.handle`.
 
 ## Classes for 'http'
+
+```js
+// An immutable HTTP header or trailer pair safe to pass across threads.
++ class AtomicHeader {
+    + name: String
+    + next: ?AtomicHeader
+    + value: String
+}
+```
+
+### AtomicHeader
+
+An immutable HTTP header or trailer pair safe to pass across threads.
 
 ```js
 // Sends HTTP requests like `http.request`, keeping connections open and cookies between them.
@@ -12566,6 +12635,44 @@ only. Its `secure` flag applies too, and `Cookie.new` sets it.
 Stores the cookies of `response`, which answered a request to `url`.
 
 ```js
+// Thread-safe handle for completing a deferred HTTP/1.1, HTTP/2, or HTTP/3 response from any thread or work-stealing coroutine.
++ class DeferredResponse {
+    // Cancels the deferred response from any thread if it has not been sent yet.
+    + fn cancel() void
+    // Sends the deferred response from any thread.
+    + fn send(body: String, code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+    // Copies `body` and sends the deferred response from any thread.
+    + fn send_bytes(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+    // Sends an empty response with status `code` from any thread.
+    + fn send_status(code: u16) void
+}
+```
+
+### DeferredResponse
+
+Thread-safe handle for completing a deferred HTTP/1.1, HTTP/2, or HTTP/3 response
+from any thread or work-stealing coroutine.
+
+Obtained via `ResponseWriter.defer_async()` or `PendingResponse.to_async()`.
+Only the first `send`, `send_bytes`, `send_status`, or `cancel` call takes effect.
+
+#### cancel
+
+Cancels the deferred response from any thread if it has not been sent yet.
+
+#### send
+
+Sends the deferred response from any thread.
+
+#### send_bytes
+
+Copies `body` and sends the deferred response from any thread.
+
+#### send_status
+
+Sends an empty response with status `code` from any thread.
+
+```js
 // An HTTP/2 framing, HPACK or flow-control violation, found by the HTTP/2 server or client.
 + union H2Error {
     incomplete
@@ -12943,6 +13050,155 @@ The `Content-Type` header for this form: `multipart/form-data` with its boundary
 Returns an empty form with a random boundary.
 
 ```js
+// Immutable, thread-safe request snapshot passed to an `OffloadHandler` executing on the work-stealing scheduler.
++ class OffloadRequest {
+    // The request body; empty when absent.
+    + body: String
+    // The SHA-256 fingerprint of the client certificate, or `null`.
+    + client_certificate_sha256: ?String
+    // The subject of the client certificate sent over TLS, or `null`.
+    + client_subject: ?String
+    // Request headers as an immutable linked list.
+    + headers: ?AtomicHeader
+    // The HTTP method, such as `GET` or `POST`.
+    + method: String
+    // The request path without the query string, not percent-decoded.
+    + path: String
+    // The client's address.
+    + peer_address: SocketAddress
+    // The raw query string without the leading `?`, empty when absent.
+    + query_string: String
+
+    // Returns the value of the first header named `name` (case-insensitive), or throws `missing`.
+    + fn header(name: local &[u8]) String !LookupError
+    // Copies all request headers into a new mutable `Headers`.
+    + fn header_map() Headers
+    // Parses all query string parameters into a new `Map[String]`.
+    + fn query() Map[String]
+    // Returns the value of the first query parameter named `name`, or throws `missing`.
+    + fn query_param(name: local &[u8]) String !LookupError
+}
+```
+
+### OffloadRequest
+
+Immutable, thread-safe request snapshot passed to an `OffloadHandler` executing
+on the work-stealing scheduler.
+
+#### body
+
+The request body; empty when absent.
+
+#### client_certificate_sha256
+
+The SHA-256 fingerprint of the client certificate, or `null`.
+
+#### client_subject
+
+The subject of the client certificate sent over TLS, or `null`.
+
+#### headers
+
+Request headers as an immutable linked list.
+
+#### method
+
+The HTTP method, such as `GET` or `POST`.
+
+#### path
+
+The request path without the query string, not percent-decoded.
+
+#### peer_address
+
+The client's address.
+
+#### query_string
+
+The raw query string without the leading `?`, empty when absent.
+
+#### header
+
+Returns the value of the first header named `name` (case-insensitive), or throws `missing`.
+
+#### header_map
+
+Copies all request headers into a new mutable `Headers`.
+
+#### query
+
+Parses all query string parameters into a new `Map[String]`.
+
+#### query_param
+
+Returns the value of the first query parameter named `name`, or throws `missing`.
+
+```js
+// Immutable, thread-safe response returned by an `OffloadHandler`.
++ class OffloadResponse {
+    // The response body.
+    + body: String
+    // The `Content-Type` header value.
+    + content_type: String
+    // Extra response headers as an immutable linked list.
+    + headers: ?AtomicHeader
+    // The HTTP status code.
+    + status: u16
+    // Trailing headers for HTTP/2 and HTTP/3 responses as an immutable linked list.
+    + trailers: ?AtomicHeader
+
+    // Creates an empty response with status `code`.
+    + static fn empty(code: u16 (204), headers: ?Headers (null)) OffloadResponse
+    // Creates a `text/html; charset=utf-8` response.
+    + static fn html(body: String, code: u16 (200), headers: ?Headers (null)) OffloadResponse
+    // Creates an `application/json` response.
+    + static fn json(body: String, code: u16 (200), headers: ?Headers (null)) OffloadResponse
+    // Creates a response with `body`, `code`, `content_type`, optional `headers`, and optional `trailers`.
+    + static fn new(body: String, code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) OffloadResponse
+}
+```
+
+### OffloadResponse
+
+Immutable, thread-safe response returned by an `OffloadHandler`.
+
+#### body
+
+The response body.
+
+#### content_type
+
+The `Content-Type` header value.
+
+#### headers
+
+Extra response headers as an immutable linked list.
+
+#### status
+
+The HTTP status code.
+
+#### trailers
+
+Trailing headers for HTTP/2 and HTTP/3 responses as an immutable linked list.
+
+#### empty
+
+Creates an empty response with status `code`.
+
+#### html
+
+Creates a `text/html; charset=utf-8` response.
+
+#### json
+
+Creates an `application/json` response.
+
+#### new
+
+Creates a response with `body`, `code`, `content_type`, optional `headers`, and optional `trailers`.
+
+```js
 // Settings for a client request made with `http.request`, `http.download` or `ClientRequest.new`.
 + class Options {
     // The ALPN protocols offered in the TLS handshake; defaults to `http/1.1`.
@@ -13237,6 +13493,8 @@ in `headers` are all kept. Names not in `headers` stay untouched.
     + fn cancel() void
     // Sends the deferred response. Subsequent calls after the first are ignored.
     + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+    // Converts this worker-local `PendingResponse` into a thread-safe `atomic DeferredResponse` that can be sent to another thread or a work-stealing coroutine. After conversion, calls on this `PendingResponse` are ignored.
+    + fn to_async() DeferredResponse
 }
 ```
 
@@ -13252,6 +13510,12 @@ Cancels the deferred response if it has not been sent yet.
 #### send
 
 Sends the deferred response. Subsequent calls after the first are ignored.
+
+#### to_async
+
+Converts this worker-local `PendingResponse` into a thread-safe `atomic DeferredResponse`
+that can be sent to another thread or a work-stealing coroutine.
+After conversion, calls on this `PendingResponse` are ignored.
 
 ```js
 // A request passed to a server handler.
@@ -13777,6 +14041,8 @@ Trailing headers sent after the response body over HTTP/2 and HTTP/3, created em
     + static fn code_name(code: u16) String
     // Defers sending this response until the returned `PendingResponse` is completed, releasing the serving coroutine immediately (e.g. for `sync.delay` or async callbacks).
     + fn defer() PendingResponse
+    // Defers sending this response and returns a thread-safe `atomic DeferredResponse` that can be completed from any thread or work-stealing coroutine (`co`). Works across HTTP/1.1, HTTPS, HTTP/2, and HTTP/3.
+    + fn defer_async() DeferredResponse
     // Responds with status `code`, `content_type` and `body`.
     + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
     // Responds with status `code` and the file at `path`; responds 404 when it cannot be opened.
@@ -13819,6 +14085,12 @@ empty string, which the status line allows.
 
 Defers sending this response until the returned `PendingResponse` is completed,
 releasing the serving coroutine immediately (e.g. for `sync.delay` or async callbacks).
+
+#### defer_async
+
+Defers sending this response and returns a thread-safe `atomic DeferredResponse`
+that can be completed from any thread or work-stealing coroutine (`co`).
+Works across HTTP/1.1, HTTPS, HTTP/2, and HTTP/3.
 
 #### send
 
@@ -14041,6 +14313,8 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     + max_server_wide_body_size: uint
     // The lowest speed of a request body or a response in bytes per second, measured over `body_timeout_ms` and `write_timeout_ms`; 0 means no minimum. A connection below it is closed, so a client cannot hold a large buffer by sending or reading a little at a time.
     + min_transfer_rate: uint
+    // When `handle_offload` is set and this is greater than 0, the server runs the offload handler inline on the I/O worker while the worker's queued stream/request backlog is strictly below this threshold, and sheds to the work-stealing scheduler once backlog reaches it. Defaults to 0 (always offload to the work-stealing scheduler).
+    + offload_inline_threshold: uint
     // The port the server listens on.
     ~ port: u16
     // Lets several processes listen on the same port at once (`SO_REUSEPORT`; not on Windows). Start the new process, then stop the old one, for a restart without refused connections.
@@ -14070,6 +14344,8 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     + fn add_static_dir(route_prefix: String, dir: String, index: ?String (null)) void !io:IoError
     // Sets the handler that answers each request: a regular handler that gets a `Request` and returns a `Response`, or a direct handler that gets a `&RequestView` and answers through a `ResponseWriter`.
     + fn handle(handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
+    // Sets an `OffloadHandler` whose invocations can be stolen across CPU cores by the work-stealing scheduler while keeping TCP/TLS/HTTP2/QUIC I/O pinned to the server's worker threads. Works across HTTP/1.1, HTTPS, HTTP/2, and HTTP/3.
+    + fn handle_offload(handler: atomic fn(OffloadRequest)(OffloadResponse)) void
     // Creates a server for `host` and `port`; nothing is opened until `start`.
     + static fn new(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response) (handler_default)) Server
     // Reloads the primary listener's TLS certificate and private key from disk without dropping active connections.
@@ -14214,6 +14490,13 @@ The lowest speed of a request body or a response in bytes per second, measured o
 `body_timeout_ms` and `write_timeout_ms`; 0 means no minimum. A connection below it is
 closed, so a client cannot hold a large buffer by sending or reading a little at a time.
 
+#### offload_inline_threshold
+
+When `handle_offload` is set and this is greater than 0, the server runs the offload
+handler inline on the I/O worker while the worker's queued stream/request backlog is
+strictly below this threshold, and sheds to the work-stealing scheduler once backlog
+reaches it. Defaults to 0 (always offload to the work-stealing scheduler).
+
 #### port
 
 The port the server listens on.
@@ -14318,6 +14601,12 @@ A direct handler reads the request from the connection buffer without copying it
 over HTTP/1.1, HTTPS, HTTP/2 and HTTP/3. The view cannot leave the handler: copy
 what has to stay with `to_string()` or `req.to_request()`. A direct handler that
 does not respond makes the server answer 400.
+
+#### handle_offload
+
+Sets an `OffloadHandler` whose invocations can be stolen across CPU cores by the
+work-stealing scheduler while keeping TCP/TLS/HTTP2/QUIC I/O pinned to the server's
+worker threads. Works across HTTP/1.1, HTTPS, HTTP/2, and HTTP/3.
 
 #### new
 
@@ -17136,6 +17425,8 @@ A TLS protocol version, for the minimum and maximum version settings.
 + fn lookup_srv(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
 // Looks up `TXT` records for `name` and returns each record's text value.
 + fn lookup_txt(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[String] !NetError
+// Attaches a Linux classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter to steer QUIC Short Header (1-RTT) and Long Header Handshake packets to the owning worker socket encoded in the top 16 bits of our 8-byte server SCID, while hashing Initial/0-RTT packets consistently via `SKF_AD_RXHASH`.
++ fn quic_attach_reuseport_cbpf(fd: i32, count: u16) bool
 // Receives once from the socket `fd` into `buf` and returns the number of bytes read.
 + fn recv(fd: i32, buf: local mut &[u8], timeout_ms: uint (5000)) uint !io:IoError
 // Connects to a TCP server; the same as `TcpConnection.new`.
@@ -17179,6 +17470,13 @@ Looks up `SRV` records for `name`, sorted by ascending `priority`.
 ### lookup_txt
 
 Looks up `TXT` records for `name` and returns each record's text value.
+
+### quic_attach_reuseport_cbpf
+
+Attaches a Linux classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter to steer QUIC
+Short Header (1-RTT) and Long Header Handshake packets to the owning worker
+socket encoded in the top 16 bits of our 8-byte server SCID, while hashing
+Initial/0-RTT packets consistently via `SKF_AD_RXHASH`.
 
 ### recv
 
@@ -18990,7 +19288,7 @@ Throws `RegexError` when the pattern does not compile; see `Regex.new`.
     // The text that was searched, not only the matched part.
     + text: String
 
-    // Returns an independent copy of the match and its pattern.
+    // Returns an independent copy of the match.
     + fn clone() Match
     // Returns the number of groups including the whole match.
     + fn count() uint
@@ -19023,7 +19321,7 @@ The text that was searched, not only the matched part.
 
 #### clone
 
-Returns an independent copy of the match and its pattern.
+Returns an independent copy of the match.
 
 #### count
 
@@ -19117,9 +19415,9 @@ A compiled regular expression, matched without backtracking.
 The engine builds a DFA as it searches and runs a Pike VM only to fill in capture groups:
 matching takes time proportional to the text length times the pattern size, and
 backreferences and lookaround are not supported. Offsets are byte offsets into the text. `$` without the `m` flag matches only
-at the very end of the text, and `\b`, `\w` and `\d` are ASCII-only. A `Regex` keeps a
-matcher cache that every match call reuses, so do not use one object from several
-threads at once.
+at the very end of the text, and `\b`, `\w` and `\d` are ASCII-only. A `Regex` is
+immutable once compiled, and its matcher caches live per thread / detached task, so an
+`atomic Regex` can be shared freely across threads and `co atomic` tasks.
 
 ```valk
 let re = regex.Regex.new("(?P<user>\\w+)@(?P<host>[\\w.]+)") ! panic("bad pattern")
