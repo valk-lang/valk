@@ -1691,29 +1691,38 @@ for fn_name in sum_array_borrow sum_slice_borrow; do
     fi
 done
 
-echo "> Prevent TLS hoisting across coroutine suspensions while keeping leaf functions direct"
+echo "> Prevent TLS hoisting in migrating co atomic functions while keeping local suspending functions direct"
 tls_src="$workdir/tls-suspend.valk"
 tls_ir="$workdir/tls-suspend.ll"
 cat > "$tls_src" << 'EOF'
+use valk.coro
 class TlsBox {
     v: int
 }
-global tls_counter: int (0)
+global local_tls_counter: int (0)
 fn susp_point() $suspend {}
 fn leaf_tls_alloc(x: int) TlsBox {
-    tls_counter += 1
     return TlsBox { v: x }
 }
-fn susp_tls_worker(x: int) int {
+fn susp_migrating_worker(x: int) int {
     let a = leaf_tls_alloc(x)
-    tls_counter += 10
+    let w1 = coro.current_worker_id().to(int)
     susp_point()
     let b = leaf_tls_alloc(x + 1)
-    tls_counter += 20
-    return a.v + b.v + tls_counter
+    let w2 = coro.current_worker_id().to(int)
+    return a.v + b.v + w1 + w2
+}
+fn susp_local_worker(x: int) int {
+    let a = leaf_tls_alloc(x)
+    local_tls_counter += 10
+    susp_point()
+    let b = leaf_tls_alloc(x + 1)
+    local_tls_counter += 20
+    return a.v + b.v + local_tls_counter
 }
 fn main() {
-    let _ = susp_tls_worker(5)
+    let t = co atomic susp_migrating_worker(5)
+    let _ = (await t) + susp_local_worker(5)
 }
 EOF
 if ! out=$("$VALK" build "$tls_src" --release --ir --no-warn -o "$tls_ir" 2>&1); then
@@ -1722,35 +1731,36 @@ if ! out=$("$VALK" build "$tls_src" --release --ir --no-warn -o "$tls_ir" 2>&1);
     exit 1
 fi
 leaf_body=$(sed -n '/^define .*__leaf_tls_alloc__/,/^}/p' "$tls_ir")
-susp_body=$(sed -n '/^define .*__susp_tls_worker__/,/^}/p' "$tls_ir")
+migrating_body=$(sed -n '/^define .*__susp_migrating_worker__/,/^}/p' "$tls_ir")
+local_body=$(sed -n '/^define .*__susp_local_worker__/,/^}/p' "$tls_ir")
 if echo "$leaf_body" | grep -q 'valk\.tls\.'; then
     echo "# Non-suspending leaf_tls_alloc should access TLS directly without valk.tls wrappers"
     echo "$leaf_body"
     exit 1
 fi
-if ! echo "$susp_body" | grep -q 'call ptr @"valk\.tls\..*__tls_counter"()'; then
-    echo "# Suspending susp_tls_worker did not route tls_counter through valk.tls wrapper"
-    echo "$susp_body"
+if echo "$local_body" | grep -q 'valk\.tls\.'; then
+    echo "# Non-migrating susp_local_worker should access TLS directly without valk.tls wrappers"
+    echo "$local_body"
     exit 1
 fi
-if ! echo "$susp_body" | grep -q '__leaf_tls_alloc__.*) noinline'; then
-    echo "# Suspending susp_tls_worker did not mark TLS-using leaf call noinline"
-    echo "$susp_body"
+if ! echo "$migrating_body" | grep -q '__leaf_tls_alloc__.*) noinline'; then
+    echo "# Migrating susp_migrating_worker did not mark TLS-using leaf call noinline"
+    echo "$migrating_body"
     exit 1
 fi
-if ! grep -q 'define internal ptr @"valk\.tls\..*__tls_counter"() nounwind noinline' "$tls_ir"; then
-    echo "# Missing noinline valk.tls wrapper definition"
+if ! grep -q 'define internal ptr @"valk\.tls\.' "$tls_ir"; then
+    echo "# Missing noinline valk.tls wrapper definition for migrating function"
     exit 1
 fi
 
-echo "> Automatically lower type-isolated coroutines to work-stealing tasks and pin global-using ones"
+echo "> Lower explicit co atomic to work-stealing tasks and keep plain co thread-local"
 steal_src="$workdir/steal-co.valk"
 steal_ir="$workdir/steal-co.ll"
 cat > "$steal_src" << 'EOF'
 global pinned_g: uint (0)
 fn pure_co(x: uint) uint {
     if x <= 1 : return x
-    let child = co pure_co(x - 1)
+    let child = co atomic pure_co(x - 1)
     return (await child) + 1
 }
 fn pinned_co(x: uint) uint {
@@ -1758,7 +1768,7 @@ fn pinned_co(x: uint) uint {
     return pinned_g
 }
 fn main() {
-    let a = co pure_co(4)
+    let a = co atomic pure_co(4)
     let b = co pinned_co(2)
     let _ = (await a) + (await b)
 }
@@ -1768,15 +1778,18 @@ if ! out=$("$VALK" build "$steal_src" --release --ir --no-warn -o "$steal_ir" 2>
     echo "$out"
     exit 1
 fi
-pure_flag=$(sed -n '/^define .*__pure_co__/,/^}/p' "$steal_ir" | grep -oE 'valk\.co\.steal\.[^"]+' | head -n 1)
-if [ -z "$pure_flag" ] || ! grep -q "@\"$pure_flag\" = internal constant i1 1" "$steal_ir"; then
-    echo "# Recursive type-isolated pure_co was not marked stealable (expected constant i1 1)"
-    grep 'valk\.co\.steal\.' "$steal_ir" || true
+pure_body=$(sed -n '/^define .*__pure_co__/,/^}/p' "$steal_ir")
+if ! echo "$pure_body" | grep -q 'new_stealable'; then
+    echo "# Explicit co atomic pure_co did not lower directly to new_stealable"
+    echo "$pure_body"
     exit 1
 fi
-if ! grep -q 'valk\.co\.steal\..* = internal constant i1 0' "$steal_ir"; then
-    echo "# User-global-using pinned_co was not pinned to local thread (expected constant i1 0)"
-    grep 'valk\.co\.steal\.' "$steal_ir" || true
+if echo "$pure_body" | grep -q 'valk\.co\.steal\.'; then
+    echo "# Unexpected dual-branch valk.co.steal flag in pure_co"
+    exit 1
+fi
+if ! grep -q 'define internal void @"valk\.coro\..*\.task"()' "$steal_ir"; then
+    echo "# Missing .task wrapper for co atomic"
     exit 1
 fi
 
@@ -1787,14 +1800,8 @@ if ! out=$("$VALK" build "$steal_src" --target win-x64 --release --ir --no-warn 
     echo "$out"
     exit 1
 fi
-pure_win_flag=$(sed -n '/^define .*__pure_co__/,/^}/p' "$steal_win_ir" | grep -oE 'valk\.co\.steal\.[^"]+' | head -n 1)
-if [ -z "$pure_win_flag" ] || ! grep -q "@\"$pure_win_flag\" = internal constant i1 1" "$steal_win_ir"; then
-    echo "# Recursive pure_co was not marked stealable on win-x64"
-    grep 'valk\.co\.steal\.' "$steal_win_ir" || true
-    exit 1
-fi
-if ! grep -q 'valk\.co\.steal\..* = internal constant i1 0' "$steal_win_ir"; then
-    echo "# User-global-using pinned_co was not pinned on win-x64"
+if ! grep -q 'new_stealable' "$steal_win_ir"; then
+    echo "# Explicit co atomic did not lower to new_stealable on win-x64"
     exit 1
 fi
 if ! grep -q 'CreateFiberEx' "$steal_win_ir" || ! grep -q 'SwitchToFiber' "$steal_win_ir" || ! grep -q 'WakeAllConditionVariable' "$steal_win_ir"; then

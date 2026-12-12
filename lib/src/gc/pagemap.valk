@@ -16,7 +16,7 @@ value SLAB_BLOCKS (32)
 value SLAB_SIZE (SLAB_BLOCKS * BLOCK_ALIGN)
 // Per-thread warm slab cache: absorbs steady-state block churn without syscalls;
 // freed blocks past this cap are immediately released with MADV_DONTNEED.
-value HOT_SLAB_MAX (4)
+value HOT_SLAB_MAX (32)
 
 // 3-level lock-free radix page map over 48-bit virtual addresses at 64 KiB granularity:
 //   L0: bits 38..47 (1024 entries = 8 KiB)
@@ -51,11 +51,13 @@ struct Slab {
     base: ptr
     next_idx: uint
     live_blocks: uint
+    alloc_bytes: uint (0)
+    thp_promoted: bool (false)
 }
 
 global current_slab: ?*Slab (@undefined)
-global hot_slab_blocks: [ptr x 4] (@undefined)
-global hot_slab_owners: [ptr x 4] (@undefined)
+global hot_slab_blocks: [ptr x 32] (@undefined)
+global hot_slab_owners: [ptr x 32] (@undefined)
 global hot_slab_count: uint (@undefined)
 
 fn pagemap_init() {
@@ -75,14 +77,32 @@ fn slab_map_anon_flag() i32 {
 }
 
 fn slab_new() *Slab {
-    let raw_size: uint = SLAB_SIZE + BLOCK_ALIGN
-    #if OS == "linux" || OS == "macos"
+    #if OS == "linux"
+    let raw_size: uint = SLAB_SIZE * 2
     let raw = ext.mmap(null, raw_size, 0x1 | 0x2, 0x2 | slab_map_anon_flag(), -1, 0)
     if raw.@cast(uint) + 1 == 0 : panic("Memory allocation failed")
-    #else
-    let raw = ext.malloc(raw_size)
-    if raw.@cast(uint) == 0 : panic("Memory allocation failed")
-    #end
+    let mask = SLAB_SIZE - 1
+    let aligned_addr = (raw.@cast(uint) + mask) & (~mask).to(uint)
+    let prefix = aligned_addr - raw.@cast(uint)
+    if prefix > 0 : ext.munmap(raw, prefix)
+    let suffix = raw_size - prefix - SLAB_SIZE
+    if suffix > 0 : ext.munmap((aligned_addr + SLAB_SIZE).@cast(ptr), suffix)
+    let base = aligned_addr.@cast(ptr)
+    // Start each slab with MADV_NOHUGEPAGE so idle threads and small pools fault only
+    // the exact 4 KiB pages they touch; promote to a 2 MiB THP once >= 1 MiB is live.
+    ext.madvise(base, SLAB_SIZE, ext.MADV_NOHUGEPAGE)
+    pagemap_update_bounds(aligned_addr, aligned_addr + SLAB_SIZE)
+    return mem.new[Slab](.{
+        raw: base
+        raw_size: SLAB_SIZE
+        base: base
+        next_idx: 0
+        live_blocks: SLAB_BLOCKS
+    })
+    #elif OS == "macos"
+    let raw_size: uint = SLAB_SIZE + BLOCK_ALIGN
+    let raw = ext.mmap(null, raw_size, 0x1 | 0x2, 0x2 | slab_map_anon_flag(), -1, 0)
+    if raw.@cast(uint) + 1 == 0 : panic("Memory allocation failed")
     let base = ((raw.@cast(uint) + BLOCK_MASK) & (~BLOCK_MASK).to(uint)).@cast(ptr)
     pagemap_update_bounds(base.@cast(uint), base.@cast(uint) + SLAB_SIZE)
     return mem.new[Slab](.{
@@ -92,6 +112,20 @@ fn slab_new() *Slab {
         next_idx: 0
         live_blocks: SLAB_BLOCKS
     })
+    #else
+    let raw_size: uint = SLAB_SIZE + BLOCK_ALIGN
+    let raw = ext.malloc(raw_size)
+    if raw.@cast(uint) == 0 : panic("Memory allocation failed")
+    let base = ((raw.@cast(uint) + BLOCK_MASK) & (~BLOCK_MASK).to(uint)).@cast(ptr)
+    pagemap_update_bounds(base.@cast(uint), base.@cast(uint) + SLAB_SIZE)
+    return mem.new[Slab](.{
+        raw: raw
+        raw_size: raw_size
+        base: base
+        next_idx: 0
+        live_blocks: SLAB_BLOCKS
+    })
+    #end
 }
 
 fn slab_destroy(s: *Slab) {
@@ -144,7 +178,7 @@ fn slab_thread_shutdown() {
     if rem > 0 && atomic(s.live_blocks - rem) == rem : slab_destroy(s)
 }
 
-fn slab_alloc_block() (ptr, ptr, bool) {
+fn slab_alloc_block(alloc_size: uint) (ptr, ptr, bool) {
     let n = hot_slab_count
     if n > 0 {
         n--
@@ -158,6 +192,14 @@ fn slab_alloc_block() (ptr, ptr, bool) {
     }
     let idx = s.next_idx
     s.next_idx = idx + 1
+    s.alloc_bytes += alloc_size
+    #if OS == "linux"
+    if !s.thp_promoted && s.alloc_bytes >= 1024 * 1024 {
+        s.thp_promoted = true
+        ext.madvise(s.base, SLAB_SIZE, ext.MADV_HUGEPAGE)
+        ext.madvise(s.base, SLAB_SIZE, ext.MADV_COLLAPSE)
+    }
+    #end
     if s.next_idx == SLAB_BLOCKS : current_slab = null
     #if OS == "linux" || OS == "macos"
     return (s.base + idx * BLOCK_ALIGN, s.@cast(ptr), true)
@@ -225,7 +267,7 @@ fn pagemap_get(word: ptr) ?ptr $inline {
 // Returns (aligned_block, raw_alloc, free_kind, os_zeroed).
 fn alloc_aligned_block(alloc_size: uint, zeroed: bool, use_slab: bool) (ptr, ptr, uint, bool) {
     if use_slab && alloc_size <= BLOCK_ALIGN {
-        let b, s, is_zeroed = slab_alloc_block()
+        let b, s, is_zeroed = slab_alloc_block(alloc_size)
         return (b, s, FREE_KIND_SLAB, is_zeroed)
     }
     if zeroed && alloc_size > BLOCK_ALIGN {

@@ -163,7 +163,7 @@ fn generate_unit_module(build: Build, unit: Unit, non_susp_tls_funcs: Map[bool])
         if func.is_extern || func.is_generic_base || !func.info_used : continue
         let code = func.get_ir_code()
         if code.length == 0 : continue
-        if rewrite_tls && (func.region_suspends || code.contains("define internal void @\"valk.coro.")) {
+        if rewrite_tls && ((func.may_migrate && func.region_suspends) || code.contains(".task\"()")) {
             let tmp = ByteBuffer.new(code.bytes + 256)
             region_write_ir(func, code, unit, tmp) !>
             tls_rewrite_ir(func, tmp.to_string(), unit_tls_globals, non_susp_tls_funcs, unit_tls_wrappers, unit_tls_wrapper_seen, out)
@@ -1297,12 +1297,126 @@ fn ir_tls_global_address(ir: IRFunc, global: Global) String {
     return tmp
 }
 
+// Marks every function transitively reachable from a `co atomic` site so only
+// functions that can actually migrate across OS threads pay for `valk.tls.*`
+// wrappers and `noinline` calls to TLS-using helpers.
+fn compute_may_migrate(build: Build) bool {
+    each build.lists.units as unit {
+        each unit.functions as func {
+            func.may_migrate = false
+        }
+    }
+    let queue = Array[Func]{}
+    each build.lists.units as unit {
+        each unit.steal_sites as site {
+            if !site.caller.info_used : continue
+            let callee = site.callee
+            if !callee.may_migrate && !callee.is_extern && !callee.is_generic_base && callee.info_used {
+                callee.may_migrate = true
+                queue.append(callee)
+            }
+        }
+    }
+    if queue.length == 0 : return false
+
+    let taken_by_sig = Map[Array[Func]]{}
+    each build.lists.units as unit {
+        each unit.functions as func {
+            if func.is_extern || func.is_generic_base || !func.info_used : continue
+            let taken = func.taken_sigs
+            if isset(taken) && taken.length > 0 {
+                each taken as sig {
+                    let list = taken_by_sig.get(sig) !? <{
+                        let created = Array[Func]{}
+                        taken_by_sig.set(sig, created)
+                        return created
+                    }
+                    list.append(func)
+                }
+            }
+        }
+    }
+    let sig_from_by_to = Map[Array[String]]{}
+    each build.region_sig_from as from_sig, i {
+        let to_sig = build.region_sig_to[i]
+        let list = sig_from_by_to.get(to_sig) !? <{
+            let created = Array[String]{}
+            sig_from_by_to.set(to_sig, created)
+            return created
+        }
+        list.append(from_sig)
+    }
+
+    let seen_sigs = Map[bool]{}
+    let seen_ifaces = Map[bool]{}
+    let sig_queue = Array[String]{}
+
+    while true {
+        let func = queue.pop_last() ! break
+        each func.effect_callees as callee {
+            if callee.ns.pkg.name == "valk" && callee.ns.name == "gc" : continue
+            if !callee.may_migrate && !callee.pins_to_thread && !callee.is_extern && !callee.is_generic_base && callee.info_used {
+                callee.may_migrate = true
+                queue.append(callee)
+            }
+        }
+        let isigs = func.indirect_call_sigs
+        if isset(isigs) {
+            each isigs as sig {
+                if !seen_sigs.has(sig) {
+                    seen_sigs.set(sig, true)
+                    sig_queue.append(sig)
+                }
+            }
+            while true {
+                let sig = sig_queue.pop_last() ! break
+                taken_by_sig.get(sig) -> targets {
+                    each targets as tf {
+                        if tf.ns.pkg.name == "valk" && tf.ns.name == "gc" : continue
+                        if !tf.may_migrate && !tf.pins_to_thread {
+                            tf.may_migrate = true
+                            queue.append(tf)
+                        }
+                    }
+                }
+                sig_from_by_to.get(sig) -> prevs {
+                    each prevs as prev_sig {
+                        if !seen_sigs.has(prev_sig) {
+                            seen_sigs.set(prev_sig, true)
+                            sig_queue.append(prev_sig)
+                        }
+                    }
+                }
+            }
+        }
+        let ifaces = func.indirect_iface_calls
+        if isset(ifaces) {
+            each ifaces as ifunc {
+                let key = region_iface_key(ifunc)
+                if seen_ifaces.has(key) : continue
+                seen_ifaces.set(key, true)
+                let iface = ifunc.class ?! continue
+                each iface.interface_adapters as adapter {
+                    let concrete = adapter.interface_concrete ?! continue
+                    let impl = concrete.get_func(ifunc.name) ?? ifunc
+                    if !impl.may_migrate && !impl.pins_to_thread && !impl.is_extern && !impl.is_generic_base && impl.info_used {
+                        impl.may_migrate = true
+                        queue.append(impl)
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
 // Propagates `uses_tls` bottom-up through the call graph and returns the IR names of all
-// non-suspending functions that touch TLS (so suspending callers mark those calls `noinline`).
+// non-suspending functions that touch TLS (so migrating suspending callers mark those calls `noinline`).
 fn compute_tls_effects(build: Build) Map[bool] {
     let result = Map[bool]{}
     if build.options.target.os == "wasm" : return result
     if !build.region_solved : region_find_suspending(build)
+    if !compute_may_migrate(build) : return result
 
     let queue = Array[Func]{}
     each build.lists.units as unit {
@@ -1709,14 +1823,15 @@ fn tls_rewrite_ir(
         if is_last && line.length == 0 : continue
 
         if line.starts_with("define ") {
+            let func_needs_tls = func.may_migrate && func.region_suspends
             let at_q = line.index_of("@\"") !? 0
             if at_q > 0 {
                 let name_start = at_q + 2
                 let end_q = line.index_of("\"", name_start) !? name_start
                 let def_name = line.range(name_start, end_q - name_start)
-                in_susp = def_name.starts_with("valk.coro.") ? true : func.region_suspends
+                in_susp = (def_name.starts_with("valk.coro.") && def_name.ends_with(".task")) ? true : func_needs_tls
             } else {
-                in_susp = func.region_suspends
+                in_susp = func_needs_tls
             }
             tls_seq = 0
             out.append_text(line)

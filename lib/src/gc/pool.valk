@@ -8,6 +8,8 @@ global alc_list: *Bump (@undefined)
 global typed_pools: *Bump (@undefined)
 // Recently used typed pools, keyed by layout and size class
 global typed_pool_cache: [?*Pool x 128]
+// Per-thread L1 cache-set coloring sequence so 64 KiB aligned blocks do not alias on set 3
+global block_color_seq: uint (@undefined)
 // Makes the compare and store of `mem_usage_peak` one step (there is no compare-and-swap)
 shared mem_usage_peak_lock: uint (0)
 
@@ -131,8 +133,18 @@ fn flush_pool_accounting(list: *Bump) uint {
     return delta
 }
 
+fn store_alloc_limit(block: ptr, limit: ptr) $inline {
+    @unsafe
+    if atomic_load(detached_island_count) > 0 {
+        atomic_store(@ptrv(block, ptr, b_alloc_limit), limit)
+    } else {
+        @ptrv(block, ptr, b_alloc_limit) = limit
+    }
+}
+
 // Flush fresh-run accounting and record each pool's current allocation limit in one pass
 fn prepare_pools_for_collect(list: *Bump) uint {
+    @unsafe
     let adr = list.data
     let end = adr + list.index
     let delta: uint = 0
@@ -141,33 +153,35 @@ fn prepare_pools_for_collect(list: *Bump) uint {
         adr += size_of(ptr)
         delta += alc.account()
         let block = alc.block
-        if isset(block) : atomic_store(@ptrv(block, ptr, b_alloc_limit), alc.item)
+        if isset(block) : store_alloc_limit(block, alc.item)
     }
     return delta
 }
 
 // Before a scan: the current block's window ends at the pool cursor
 fn mark_alloc_limits(list: *Bump) {
+    @unsafe
     let adr = list.data
     let end = adr + list.index
     while adr < end {
         let alc = @ptrv(adr, *Pool)
         adr += size_of(ptr)
         let block = alc.block
-        if isset(block) : atomic_store(@ptrv(block, ptr, b_alloc_limit), alc.item)
+        if isset(block) : store_alloc_limit(block, alc.item)
     }
 }
 
 // Outside a collection: expose each pool's current pre-cleared fresh run [item, fresh_limit)
 // so a thief promoting an island's fast-path allocations never sees a stale b_alloc_limit.
 fn restore_alloc_limits(list: *Bump) {
+    @unsafe
     let adr = list.data
     let end = adr + list.index
     while adr < end {
         let alc = @ptrv(adr, *Pool)
         adr += size_of(ptr)
         let block = alc.block
-        if isset(block) : atomic_store(@ptrv(block, ptr, b_alloc_limit), alc.fresh_limit)
+        if isset(block) : store_alloc_limit(block, alc.fresh_limit)
     }
 }
 
@@ -259,7 +273,7 @@ fn settle_blocks(list: *Bump, pools: *Bump, pinned_mask: u64) {
         // so fast-path Pool.get() allocations are immediately visible to remote island promotion.
         let current = alc.block
         if isset(current) {
-            atomic_store(@ptrv(current, ptr, b_alloc_limit), alc.fresh_limit)
+            store_alloc_limit(current, alc.fresh_limit)
             touch_block(current)
         }
     }
@@ -301,7 +315,7 @@ fn settle_block_unlocked(block: ptr) {
 
     #if GC_DEBUG
     let isize = @ptrv(block, uint, b_isize)
-    let base = block + POOL_DATA_OFFSET
+    let base = block + @ptrv(block, uint, b_data_offset)
     let last = base + @ptrv(block, uint, b_slots_total) * isize
     while base < last {
         let data: *GcData = base
@@ -452,20 +466,36 @@ struct Pool {
             }
         }
         let slot_unit = is_seq ? isize + 1 : isize
-        let max: uint = (BLOCK_ALIGN - POOL_DATA_OFFSET) / slot_unit
+        let max_color: uint = isize <= 16384 ? 58 * 64 : 0
+        let max: uint = (BLOCK_ALIGN - POOL_DATA_OFFSET - max_color) / slot_unit
         if max == 0 : max = 1
         if max > 512 : max = 512
         if size > max : size = max
         if size == 0 : size = 1
         let tail_bytes: uint = is_seq ? ((size + 7) & (~7).to(uint)) : 0
-        let alloc_size: uint = size * isize + POOL_DATA_OFFSET + tail_bytes
+        let base_bytes: uint = size * isize + POOL_DATA_OFFSET + tail_bytes
+        let color: uint = 0
+        if max_color > 0 {
+            let seq = block_color_seq
+            block_color_seq = seq + 1
+            if base_bytes <= 3840 {
+                let avail = (4096 - base_bytes) >> 6
+                if avail > 59 : avail = 59
+                if avail > 1 : color = ((seq * 3) % avail) * 64
+            } else {
+                color = ((seq * 3) % 59) * 64
+            }
+        }
+        let data_offset: uint = POOL_DATA_OFFSET + color
+        let alloc_size: uint = size * isize + data_offset + tail_bytes
         // A one-slot block larger than BLOCK_ALIGN uses calloc so the OS supplies
         // zero pages lazily and `alloc_typed_zeroed` can skip clearing it (see `fresh_slot`)
         let want_zeroed = size == 1 && alloc_size > BLOCK_ALIGN
-        let use_slab = alloc_size <= BLOCK_ALIGN && (size >= 32 || alloc_size >= 4096)
+        let use_slab = alloc_size <= BLOCK_ALIGN
         let b, raw_alloc, free_kind, os_zeroed = alloc_aligned_block(alloc_size, want_zeroed, use_slab)
         if want_zeroed : pool.@cast(*Pool).fresh_block = b
         // Settings
+        let data = b + data_offset
         @ptrv(b, ?ptr, b_next) = null
         @ptrv(b, uint, b_slots_total) = size
         @ptrv(b, uint, b_isize) = isize
@@ -475,8 +505,8 @@ struct Pool {
         @ptrv(b, ?ptr, b_layout) = block_layout
         @ptrv(b, ?ptr, b_onfree) = onfree.@cast(?ptr)
         @ptrv(b, ?ptr, b_env_clone) = env_clone.@cast(?ptr)
-        @ptrv(b, ptr, b_alloc_start) = b + POOL_DATA_OFFSET
-        @ptrv(b, ptr, b_alloc_limit) = b + POOL_DATA_OFFSET
+        @ptrv(b, ptr, b_alloc_start) = data
+        @ptrv(b, ptr, b_alloc_limit) = data
         @ptrv(b, uint, b_state) = seq_flag
         @ptrv(b, ptr, b_pool) = pool
         @ptrv(b, ?ptr, b_owner) = gc
@@ -487,9 +517,9 @@ struct Pool {
         @ptrv(b, uint, b_remote_queued) = 0
         @ptrv(b, uint, b_remote_added) = 0
         @ptrv(b, ?ptr, b_epoch_mail) = null
+        @ptrv(b, uint, b_data_offset) = data_offset
         register_block(b, alloc_size, size, isize)
 
-        let data = b + POOL_DATA_OFFSET
         if !os_zeroed {
             let i: uint = 0
             while i < size {
@@ -517,8 +547,9 @@ struct Pool {
     // Whether `item` is the slot of a block `create_block` got from calloc since `fresh_block`
     // was reset. A block taken from the reuse queue holds old data, even as the pool's first block
     fn fresh_slot(item: ptr) bool {
+        @unsafe
         let block = this.fresh_block ?! return false
-        return item == block + POOL_DATA_OFFSET + 8
+        return item == block + @ptrv(block, uint, b_data_offset) + 8
     }
 
     fn get_vtable(known_isize: uint (0)) ptr $hot {
@@ -529,6 +560,7 @@ struct Pool {
     }
 
     fn get(known_isize: uint (0)) ptr $inline {
+        @unsafe
         #if GC_STRESS
         stress_collect()
         #end
@@ -536,11 +568,10 @@ struct Pool {
         if item < this.fresh_limit {
             let isize = known_isize > 0 ? known_isize : this.isize
             #if GC_DEBUG
-            @unsafe
             poison_verify(item, isize, 1)
             #end
             this.item = item + isize
-            @ptrv(item, u64) = current_island_header
+            stamp_island(item)
             return item + 8
         }
         return this.get_slow()
@@ -558,6 +589,7 @@ struct Pool {
     }
 
     fn get_slow() ptr $noinline {
+        @unsafe
         let isize = this.isize
         gc.mem_new += this.account()
         let item = this.item
@@ -576,7 +608,7 @@ struct Pool {
                     poison_verify(item, isize, 2)
                     #end
                     this.item = item + isize
-                    @ptrv(item, u64) = current_island_header
+                    stamp_island(item)
                     return item + 8
                 }
                 gc.mem_new += this.account()
@@ -603,7 +635,7 @@ struct Pool {
                 }
             }
             let cur_blk = this.block
-            if isset(cur_blk) : atomic_store(@ptrv(cur_blk, ptr, b_alloc_limit), run_end)
+            if isset(cur_blk) : store_alloc_limit(cur_blk, run_end)
             this.accounted = run_start
             this.item = run_start + isize
             this.fresh_limit = run_end
@@ -621,7 +653,7 @@ struct Pool {
             }
             #end
 
-            @ptrv(run_start, u64) = current_island_header
+            stamp_island(run_start)
             return run_start + 8
         }
 
@@ -676,7 +708,7 @@ struct Pool {
     fn enter_block(block: ptr, is_fresh: bool) {
         @unsafe
         block_drain_remote(block)
-        let data = block + POOL_DATA_OFFSET
+        let data = block + @ptrv(block, uint, b_data_offset)
         @ptrv(block, uint, b_epoch) = gc.alloc_epoch
         @ptrv(block, ptr, b_alloc_start) = data
         @ptrv(block, ptr, b_alloc_limit) = data
@@ -686,16 +718,17 @@ struct Pool {
     }
 
     fn set_block(block: ?ptr, is_fresh: bool) {
+        @unsafe
         gc.mem_new += this.account()
         this.block = block
         if isset(block) {
-            let data = block + POOL_DATA_OFFSET
+            let data = block + @ptrv(block, uint, b_data_offset)
             let last = data + @ptrv(block, uint, b_slots_total) * this.isize
             this.item = data
             this.accounted = data
             this.last = last
             if is_fresh || (@ptrv(block, uint, b_slots_used) == 0 && atomic_load(detached_island_count) == 0) {
-                atomic_store(@ptrv(block, ptr, b_alloc_limit), last)
+                store_alloc_limit(block, last)
                 this.fresh_limit = last
             } else {
                 // Reused block while detached islands exist: get_slow clears stale island_hi on each free run
@@ -785,7 +818,7 @@ struct Pool {
             let ep_pinned = ep != 0 && atomic_load(gc.mail.epoch_pins[ep & EPOCH_RING_MASK]) > 0
             let total = @ptrv(b, uint, b_slots_total)
 
-            let base = b + POOL_DATA_OFFSET
+            let base = b + @ptrv(b, uint, b_data_offset)
             let end = base + total * isize
             // Every slot that is not new is counted as used, and the free walk applies its
             // per-block count before this check
