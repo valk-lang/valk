@@ -7,7 +7,7 @@ use mem
 use gc
 use time
 
-#if OS != "win" && OS != "wasm"
+#if OS != "wasm"
 
 // Task.park_state values for the 3-state park/wake handshake
 value TASK_RUNNING     (0)
@@ -33,8 +33,13 @@ struct Task {
     // Error code written by the task helper before completion
     error_code: u32 (0)
     // Execution state & stack (allocated lazily on first run on a worker thread)
+    #if OS == "win"
+    fiber: ?ptr (null)
+    fiber_sp: ptr (null.@cast(ptr))
+    #else
     coro_state: CoroState (@undefined)
     stack_allocation: ?ptr (null)
+    #end
     stack_alloc_size: uint (0)
     stack_top: ptr (@undefined)
     // Detached per-island GC state (created lazily on first run, destroyed on completion)
@@ -65,6 +70,15 @@ struct Task {
     // Intrusive link for GlobalTaskQueue and worker pinned_inbox
     queue_next: ?*Task (null)
 
+    fn saved_sp() ptr $inline {
+        #if OS == "win"
+        return this.fiber_sp
+        #else
+        return this.coro_state.rsp
+        #end
+    }
+
+    #if OS != "win"
     fn init_stack(base: ptr) {
         #if ARCH == "x64"
         let return_addr_space = 2 * size_of(ptr)
@@ -84,15 +98,24 @@ struct Task {
         @ptrv(stack_start, ptr, regs) = this.start_func.@cast(ptr)
         this.coro_state.rsp = stack_start
     }
+    #end
 
     fn free_stack() {
         if this.stack_freed : return
         this.stack_freed = true
+        #if OS == "win"
+        let f = this.fiber
+        if isset(f) {
+            this.fiber = null
+            ext.DeleteFiber(f)
+        }
+        #else
         let alloc = this.stack_allocation
         if isset(alloc) {
             this.stack_allocation = null
             stack_free(alloc, this.stack_alloc_size)
         }
+        #end
     }
 }
 
@@ -162,8 +185,13 @@ struct SchedPool {
     sleep_tail: ?*Task (null)
     sleep_count: uint (0)
     // Idle worker parking
+    #if OS == "win"
+    wake_cs: ext.CRITICAL_SECTION (@undefined)
+    wake_cond: ext.CONDITION_VARIABLE (@undefined)
+    #else
     wake_mutex: ext.pthread_mutex_t ({})
     wake_cond: ext.pthread_cond_t ({})
+    #end
     idle_workers: uint (0)
     wake_seq: uint (0)
 
@@ -214,7 +242,11 @@ fn task_new(handler: fn()(), start_func: ptr, args_size: uint) *Task {
     if stack_size > 64 * 1024 * 1024 : stack_size = 64 * 1024 * 1024
     let page: uint = 16384
     stack_size = ((stack_size + page - 1) / page) * page
+    #if OS == "win"
+    let alloc_size = stack_size
+    #else
     let alloc_size = stack_size + STACK_GUARD_SIZE
+    #end
 
     let h_fn = @ptrv(&handler, ptr, 0)
     let h_env = @ptrv(&handler, ?ptr, 1)
@@ -298,6 +330,10 @@ fn sched_ensure_started() *SchedPool {
         worker_count: n
     })
 
+    #if OS == "win"
+    ext.InitializeCriticalSection(@ref(pool.wake_cs))
+    ext.InitializeConditionVariable(@ref(pool.wake_cond))
+    #else
     if ext.pthread_mutex_init(@ref(pool.wake_mutex), null) != 0 : panic("Failed to initialize scheduler mutex")
     #if OS == "linux"
     let attr: ext.pthread_condattr_t = {}
@@ -308,6 +344,7 @@ fn sched_ensure_started() *SchedPool {
     if cerr != 0 : panic("Failed to initialize scheduler condvar")
     #else
     if ext.pthread_cond_init(@ref(pool.wake_cond), null) != 0 : panic("Failed to initialize scheduler condvar")
+    #end
     #end
 
     let workers_bytes = n * size_of(SchedWorker)
@@ -331,11 +368,19 @@ fn sched_ensure_started() *SchedPool {
     i = 0
     while i < n {
         let w = pool.worker_at(i)
+        #if OS == "win"
+        let h = ext.CreateThread(null, 0, entry, w.@cast(ptr), 0, null)
+        if h == 0 {
+            panic("Failed to spawn work-stealing scheduler worker thread")
+        }
+        ext.CloseHandle(h)
+        #else
         let thr: ext.pthread_t = .{}
         if ext.pthread_create(@ref(thr), null, entry, w.@cast(ptr)) != 0 {
             panic("Failed to spawn work-stealing scheduler worker thread")
         }
         ext.pthread_detach(thr.data)
+        #end
         i++
     }
 
@@ -346,17 +391,74 @@ fn sched_ensure_started() *SchedPool {
 fn sched_wake_one(pool: *SchedPool) $inline {
     atomic(pool.wake_seq + 1)
     if atomic_load(pool.idle_workers) == 0 : return
+    #if OS == "win"
+    ext.EnterCriticalSection(@ref(pool.wake_cs))
+    ext.WakeConditionVariable(@ref(pool.wake_cond))
+    ext.LeaveCriticalSection(@ref(pool.wake_cs))
+    #else
     ext.pthread_mutex_lock(@ref(pool.wake_mutex))
     ext.pthread_cond_signal(@ref(pool.wake_cond))
     ext.pthread_mutex_unlock(@ref(pool.wake_mutex))
+    #end
 }
 
 fn sched_wake_all(pool: *SchedPool) {
     atomic(pool.wake_seq + 1)
     if atomic_load(pool.idle_workers) == 0 : return
+    #if OS == "win"
+    ext.EnterCriticalSection(@ref(pool.wake_cs))
+    ext.WakeAllConditionVariable(@ref(pool.wake_cond))
+    ext.LeaveCriticalSection(@ref(pool.wake_cs))
+    #else
     ext.pthread_mutex_lock(@ref(pool.wake_mutex))
     ext.pthread_cond_broadcast(@ref(pool.wake_cond))
     ext.pthread_mutex_unlock(@ref(pool.wake_mutex))
+    #end
+}
+
+#if OS == "win"
+struct TaskFiberSwitch {
+    to: ptr
+    from: ?*Task
+}
+
+fn win_task_fiber_switch(sp: ptr, ctx: ptr) {
+    let sw = @ptrv(ctx, TaskFiberSwitch)
+    let from = sw.from
+    if isset(from) : from.fiber_sp = sp
+    else : main_saved_sp = sp
+    ext.SwitchToFiber(sw.to)
+}
+
+fn task_switch_fiber(to: ptr, from: ?*Task) $suspend $undefined {
+    #if STACK_TRACES
+    let frames = core.debug_frames
+    #end
+    let sw = TaskFiberSwitch { to: to, from: from }
+    ext.valk_gc_scan_stack(win_task_fiber_switch.@cast(ptr), @ref(sw))
+    #if STACK_TRACES
+    core.debug_frames = frames
+    #end
+}
+
+fn win_task_entry(value: ptr) {
+    let task = value.@cast(*Task)
+    let top = ext.valk_gc_stack_base()
+    task.stack_top = top
+    let isl = task.island
+    if isset(isl) : gc.island_set_stack(isl, null, top)
+    task.start_func()
+    panic("Stealable task entry returned without completing")
+}
+#end
+
+fn task_swap_to_worker(task: *Task) {
+    #if OS == "win"
+    let mf = main_fiber ?! panic("Work-stealing worker thread is not a fiber")
+    task_switch_fiber(mf, task)
+    #else
+    Coro.swap(&task.coro_state, &main_state)
+    #end
 }
 
 //////////////////////////
@@ -391,12 +493,12 @@ fn task_yield_requeue(task: *Task) {
     let w = current_worker
     task.pinned_worker_id = core.held_locks > 0 && isset(w) ? w.id : 0
     task.post_yield = YIELD_REQUEUE
-    Coro.swap(&task.coro_state, &main_state)
+    task_swap_to_worker(task)
 }
 
 fn task_complete(task: *Task) {
     task.post_yield = YIELD_NONE
-    Coro.swap(&task.coro_state, &main_state)
+    task_swap_to_worker(task)
 }
 
 fn task_sleep_insert(pool: *SchedPool, task: *Task) {
@@ -533,7 +635,7 @@ fn task_park_yield(task: *Task, p: *Park, timeout_ms: uint) bool {
         let w = current_worker
         task.pinned_worker_id = core.held_locks > 0 && isset(w) ? w.id : 0
         task.post_yield = YIELD_PARK
-        Coro.swap(&task.coro_state, &main_state)
+        task_swap_to_worker(task)
         if deadline_ns > 0 : task_sleep_cancel(task)
     }
     task.sleep_deadline_ns = 0
@@ -554,7 +656,7 @@ fn task_sleep_ns(task: *Task, ns: uint) {
         let w = current_worker
         task.pinned_worker_id = core.held_locks > 0 && isset(w) ? w.id : 0
         task.post_yield = YIELD_PARK
-        Coro.swap(&task.coro_state, &main_state)
+        task_swap_to_worker(task)
         task_sleep_cancel(task)
     }
     task.sleep_deadline_ns = 0
@@ -589,11 +691,23 @@ fn sched_run_task(worker: *SchedWorker, task: *Task) {
 
     let isl: *gc.IslandGc = @undefined
     if !task.started {
+        #if OS == "win"
+        let f = ext.CreateFiberEx(
+            STACK_INITIAL_SIZE,
+            task.stack_alloc_size,
+            ext.FIBER_FLAG_FLOAT_SWITCH,
+            win_task_entry.@cast(ptr),
+            task.@cast(ptr)
+        )
+        if !isset(f) : panic("Failed to allocate stealable task fiber")
+        task.fiber = f
+        #else
         let alloc = stack_alloc(task.stack_alloc_size)
         task.stack_allocation = alloc
         task.stack_top = alloc + task.stack_alloc_size
         let sp = task.stack_top - size_of(ptr)
         task.init_stack(sp)
+        #end
         isl = gc.island_new()
         task.island = isl
         task.started = true
@@ -605,7 +719,7 @@ fn sched_run_task(worker: *SchedWorker, task: *Task) {
             task.last_worker_id = worker.id
         }
         // Promote any uncollected `is_new()` slots from the previous worker's epoch before resuming
-        gc.island_promote_on_steal(isl, task.coro_state.rsp, task.stack_top)
+        gc.island_promote_on_steal(isl, task.saved_sp(), task.stack_top)
     }
 
     // While running, `isl.stack_sp` is null (so STW collect_shared does not double-scan it)
@@ -615,9 +729,15 @@ fn sched_run_task(worker: *SchedWorker, task: *Task) {
     let prev_isl = gc.island_enter(isl)
     current_task = task
 
+    #if OS == "win"
+    let f = task.fiber ?! panic("Stealable task fiber was released before completion")
+    task_switch_fiber(f, null)
+    main_saved_sp = null
+    #else
     Coro.swap(&main_state, &task.coro_state)
-
     main_state.rsp = null.@cast(ptr)
+    #end
+
     current_task = null
     gc.island_leave(prev_isl)
 
@@ -651,7 +771,7 @@ fn sched_run_task(worker: *SchedWorker, task: *Task) {
     }
 
     // Suspended: record saved stack range for STW collect_shared BEFORE exposing the task to thieves/wakers
-    gc.island_set_stack(isl, task.coro_state.rsp, task.stack_top)
+    gc.island_set_stack(isl, task.saved_sp(), task.stack_top)
 
     if action == YIELD_REQUEUE {
         task_enqueue(task)
@@ -742,6 +862,27 @@ fn sched_worker_idle_wait(worker: *SchedWorker, pool: *SchedPool) {
     gc.clear_stack()
     gc.unlock()
 
+    #if OS == "win"
+    ext.EnterCriticalSection(@ref(pool.wake_cs))
+    atomic(pool.idle_workers + 1)
+    if atomic_load(pool.wake_seq) == seq && atomic_load(pool.global_q.count) == 0 && atomic_load(worker.pinned_count) == 0 {
+        let wait_ms: u32 = ext.INFINITE
+        if nearest_ns > 0 {
+            let now = time.mono_ns()
+            if nearest_ns <= now {
+                wait_ms = 0
+            } else {
+                let rem_ns = nearest_ns - now
+                let ms = rem_ns / 1_000_000
+                if rem_ns % 1_000_000 > 0 : ms++
+                wait_ms = ms >= ext.INFINITE.to(uint) ? ext.INFINITE - 1 : ms.to(u32)
+            }
+        }
+        if wait_ms > 0 : ext.SleepConditionVariableCS(@ref(pool.wake_cond), @ref(pool.wake_cs), wait_ms)
+    }
+    atomic(pool.idle_workers - 1)
+    ext.LeaveCriticalSection(@ref(pool.wake_cs))
+    #else
     ext.pthread_mutex_lock(@ref(pool.wake_mutex))
     atomic(pool.idle_workers + 1)
     if atomic_load(pool.wake_seq) == seq && atomic_load(pool.global_q.count) == 0 && atomic_load(worker.pinned_count) == 0 {
@@ -769,6 +910,7 @@ fn sched_worker_idle_wait(worker: *SchedWorker, pool: *SchedPool) {
     }
     atomic(pool.idle_workers - 1)
     ext.pthread_mutex_unlock(@ref(pool.wake_mutex))
+    #end
 
     gc.lock()
 }
@@ -830,6 +972,9 @@ fn sched_worker_entry(arg: ptr) ?ptr $entrance {
     ir_comment("END GLOBALS")
 
     gc.gc.state = gc.GcState.idle
+    #if OS == "win"
+    ensure_main_fiber()
+    #end
     let worker = arg.@cast(*SchedWorker)
     current_worker = worker
     sched_worker_loop(worker)

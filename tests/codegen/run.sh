@@ -1780,6 +1780,28 @@ if ! grep -q 'valk\.co\.steal\..* = internal constant i1 0' "$steal_ir"; then
     exit 1
 fi
 
+echo "> Emit Windows fiber work-stealing backend for win-x64 target"
+steal_win_ir="$workdir/steal-co-win-x64.ll"
+if ! out=$("$VALK" build "$steal_src" --target win-x64 --release --ir --no-warn -o "$steal_win_ir" 2>&1); then
+    echo "# Failed to emit win-x64 IR for steal-co fixture"
+    echo "$out"
+    exit 1
+fi
+pure_win_flag=$(sed -n '/^define .*__pure_co__/,/^}/p' "$steal_win_ir" | grep -oE 'valk\.co\.steal\.[^"]+' | head -n 1)
+if [ -z "$pure_win_flag" ] || ! grep -q "@\"$pure_win_flag\" = internal constant i1 1" "$steal_win_ir"; then
+    echo "# Recursive pure_co was not marked stealable on win-x64"
+    grep 'valk\.co\.steal\.' "$steal_win_ir" || true
+    exit 1
+fi
+if ! grep -q 'valk\.co\.steal\..* = internal constant i1 0' "$steal_win_ir"; then
+    echo "# User-global-using pinned_co was not pinned on win-x64"
+    exit 1
+fi
+if ! grep -q 'CreateFiberEx' "$steal_win_ir" || ! grep -q 'SwitchToFiber' "$steal_win_ir" || ! grep -q 'WakeAllConditionVariable' "$steal_win_ir"; then
+    echo "# Missing Win32 fiber/condvar work-stealing backend calls in win-x64 IR"
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 60"
+echo "# Test count: 61"
 echo ""
