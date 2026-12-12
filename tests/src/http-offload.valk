@@ -1,0 +1,280 @@
+@ignore_access
+use valk.http
+use valk.coro
+use valk.net
+use valk.sync
+use valk.time
+
+fn offload_defer_worker(path: String, body: String, tx: atomic http.DeferredResponse) {
+    let wid = coro.current_worker_id()
+    // Exercise detached-island local GC allocations inside the stolen worker
+    let parts = Array[String].new(4)
+    parts.append("offload")
+    parts.append(path)
+    parts.append(body)
+    parts.append("w=" + wid)
+    let hdrs = http.Headers{ "X-Offload-Worker" => wid.to_string() }
+    let trls = http.Headers{ "X-Offload-Trailer" => "ok" }
+    tx.send(parts.join("|"), 200, "text/plain; charset=utf-8", hdrs, trls)
+}
+
+fn offload_cancel_worker(tx: atomic http.DeferredResponse) {
+    time.sleep_ms(10)
+    tx.cancel()
+}
+
+fn offload_run_srv(srv: http.Server, workers: uint) {
+    srv.start(workers) ! {}
+}
+
+test "HTTP offload: DeferredResponse completes HTTP/1.1, HTTP/2, and HTTP/3 from work-stealing coroutines" {
+    let port: u16 = 29501
+    let srv = http.Server.new("127.0.0.1", port)
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.http2 = true
+    srv.http3 = true
+    srv.handle(fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if req.path.equals("/h3-local-defer") {
+            let p = res.defer()
+            sync.delay(15, fn() { p.send("local-defer-ok", 200, "text/plain") })
+            return
+        }
+        if req.path.equals("/cancel") {
+            let tx = res.defer_async()
+            co offload_cancel_worker(tx)
+            return
+        }
+        let path = req.path.to_string()
+        let body = req.body.to_string()
+        let tx = res.defer_async()
+        co offload_defer_worker(path, body, tx)
+    })
+    co offload_run_srv(srv, 1)
+    time.sleep_ms(120)
+    defer srv.shutdown(2000)
+
+    let base = "https://127.0.0.1:" + port
+
+    // HTTP/1.1 TLS
+    let c1 = http.Client.new()
+    defer c1.close()
+    let r1 = c1.post(base + "/h1", "hello1", http.Options { verify_tls_cert: false }) !!
+    assert(r1.status == 200)
+    let w1 = (r1.headers.get("x-offload-worker") !? "0").to_uint() !? 0
+    assert(w1 > 0)
+    assert(r1.body == "offload|/h1|hello1|w=" + w1)
+
+    // HTTP/2 TLS
+    let c2 = http.Client.new()
+    c2.http2 = true
+    defer c2.close()
+    let r2 = c2.post(base + "/h2", "hello2", http.Options { verify_tls_cert: false }) !!
+    assert(r2.status == 200)
+    let w2 = (r2.headers.get("x-offload-worker") !? "0").to_uint() !? 0
+    assert(w2 > 0)
+    assert(r2.body == "offload|/h2|hello2|w=" + w2)
+
+    // HTTP/3 QUIC (cross-thread defer_async + same-thread res.defer + cancel resilience)
+    let c3 = http.Client.new()
+    c3.http3 = true
+    defer c3.close()
+    let r3 = c3.post(base + "/h3", "hello3", http.Options { verify_tls_cert: false }) !!
+    assert(r3.status == 200)
+    let w3 = (r3.headers.get("x-offload-worker") !? "0").to_uint() !? 0
+    assert(w3 > 0)
+    assert(r3.body == "offload|/h3|hello3|w=" + w3)
+
+    let r3_local = c3.get(base + "/h3-local-defer", http.Options { verify_tls_cert: false }) !!
+    assert(r3_local.status == 200 && r3_local.body == "local-defer-ok")
+
+    // Cancelled stream over H3 must not break subsequent streams on the same QUIC connection
+    let cancel_res = c3.get(base + "/cancel", http.Options { verify_tls_cert: false }) !? null
+    assert(!isset(cancel_res))
+    let r3_after = c3.post(base + "/h3-after", "still-alive", http.Options { verify_tls_cert: false }) !!
+    assert(r3_after.status == 200)
+    let w3_after = (r3_after.headers.get("x-offload-worker") !? "0").to_uint() !? 0
+    assert(w3_after > 0)
+    assert(r3_after.body == "offload|/h3-after|still-alive|w=" + w3_after)
+}
+
+fn offload_test_handler(req: atomic http.OffloadRequest) atomic http.OffloadResponse {
+    // Burn brief CPU + sleep so concurrent multiplexed streams spread across scheduler workers
+    let n = (req.query_param("n") !? "0").to_int() !? 0
+    let acc: int = 0
+    each 0 .. 2000 as i : acc += (i.to(int) ^ n)
+    if req.path == "/work" : time.sleep_ms(15)
+    let wid = coro.current_worker_id()
+    let hdr = req.header("x-req-id") !? "none"
+    let out_hdrs = http.Headers{
+        "X-Sched-Worker" => wid.to_string(),
+        "X-Echo-Hdr" => hdr
+    }
+    let out_trls = http.Headers{ "X-Offload-Done" => "1" }
+    let body = req.method + ":" + req.path + ":" + n + ":" + req.body + ":" + acc
+    return http.OffloadResponse.new(body, 200, "text/plain; charset=utf-8", out_hdrs, out_trls)
+}
+
+test "HTTP offload: handle_offload scales multiplexed H2 and H3 streams across scheduler cores" {
+    let port: u16 = 29502
+    let srv = http.Server.new("127.0.0.1", port)
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.http2 = true
+    srv.http3 = true
+    srv.handle_offload(offload_test_handler)
+    // Single HTTP I/O worker thread; handlers still execute across the work-stealing pool
+    co offload_run_srv(srv, 1)
+    time.sleep_ms(120)
+    defer srv.shutdown(3000)
+
+    let base = "https://127.0.0.1:" + port
+
+    // Warm up a single pooled HTTP/2 connection, then send 16 concurrent streams
+    let c2 = http.Client.new()
+    c2.http2 = true
+    defer c2.close()
+    let warm2 = c2.get(base + "/warm?n=0", http.Options { verify_tls_cert: false }) !!
+    assert(warm2.status == 200)
+
+    let h2_tasks = Array[co((u16, String, uint, String))].new(16)
+    each 0 .. 16 as idx {
+        let i = idx
+        h2_tasks.append(co fn() (u16, String, uint, String) {
+            let opts = http.Options { verify_tls_cert: false }
+            opts.set_header("X-Req-Id", "h2-" + i)
+            let r = c2.post(base + "/work?n=" + i, "p" + i, opts) ! return (0, "", 0, "")
+            let w = (r.headers.get("x-sched-worker") !? "0").to_uint() !? 0
+            let eh = r.headers.get("x-echo-hdr") !? ""
+            return (r.status, r.body, w, eh)
+        }())
+    }
+    let h2_workers = HashMap[uint, bool].new(8)
+    each h2_tasks as t, idx {
+        let st, body, w, eh = await t
+        assert(st == 200)
+        assert(w > 0)
+        assert(eh == "h2-" + idx)
+        assert(body.starts_with("POST:/work:" + idx + ":p" + idx + ":"))
+        h2_workers.set(w, true)
+    }
+    assert(h2_workers.length >= 2)
+
+    // HEAD over offloaded H2 returns no body
+    let head2 = c2.request("HEAD", base + "/warm?n=7", http.Options { verify_tls_cert: false }) !!
+    assert(head2.status == 200 && head2.body.bytes == 0)
+
+    // Warm up a single pooled HTTP/3 connection, then send 12 concurrent streams
+    let c3 = http.Client.new()
+    c3.http3 = true
+    defer c3.close()
+    let warm3 = c3.get(base + "/warm?n=0", http.Options { verify_tls_cert: false }) !!
+    assert(warm3.status == 200)
+
+    let h3_tasks = Array[co((u16, String, uint, String))].new(12)
+    each 0 .. 12 as idx {
+        let i = idx
+        h3_tasks.append(co fn() (u16, String, uint, String) {
+            let opts = http.Options { verify_tls_cert: false }
+            opts.set_header("X-Req-Id", "h3-" + i)
+            let r = c3.post(base + "/work?n=" + i, "q" + i, opts) ! return (0, "", 0, "")
+            let w = (r.headers.get("x-sched-worker") !? "0").to_uint() !? 0
+            let eh = r.headers.get("x-echo-hdr") !? ""
+            return (r.status, r.body, w, eh)
+        }())
+    }
+    let h3_workers = HashMap[uint, bool].new(8)
+    each h3_tasks as t, idx {
+        let st, body, w, eh = await t
+        assert(st == 200)
+        assert(w > 0)
+        assert(eh == "h3-" + idx)
+        assert(body.starts_with("POST:/work:" + idx + ":q" + idx + ":"))
+        h3_workers.set(w, true)
+    }
+    assert(h3_workers.length >= 2)
+}
+
+test "HTTP offload: adaptive offload_inline_threshold runs uncontended inline and sheds queued streams" {
+    let port: u16 = 29503
+    let srv = http.Server.new("127.0.0.1", port)
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.http2 = true
+    srv.handle_offload(offload_test_handler)
+    srv.offload_inline_threshold = 2
+    co offload_run_srv(srv, 1)
+    time.sleep_ms(120)
+    defer srv.shutdown(3000)
+
+    let base = "https://127.0.0.1:" + port
+    let c2 = http.Client.new()
+    c2.http2 = true
+    defer c2.close()
+
+    // Single uncontended request runs inline on the HTTP I/O worker (worker_id == 0)
+    let single = c2.get(base + "/fast?n=1", http.Options { verify_tls_cert: false }) !!
+    assert(single.status == 200)
+    let single_wid = (single.headers.get("x-sched-worker") !? "99").to_uint() !? 99
+    assert(single_wid == 0)
+
+    // Burst of 16 concurrent streams exceeds inline threshold and sheds onto scheduler workers
+    let tasks = Array[co((u16, uint))].new(16)
+    each 0 .. 16 as idx {
+        let i = idx
+        tasks.append(co fn() (u16, uint) {
+            let r = c2.get(base + "/work?n=" + i, http.Options { verify_tls_cert: false }) ! return (0, 0)
+            let w = (r.headers.get("x-sched-worker") !? "0").to_uint() !? 0
+            return (r.status, w)
+        }())
+    }
+    let shed_count: uint = 0
+    each tasks as t {
+        let st, w = await t
+        assert(st == 200)
+        if w > 0 : shed_count++
+    }
+    assert(shed_count > 0)
+}
+
+#if OS == "linux"
+test "HTTP/3: multi-worker reuse_port attaches QUIC DCID cBPF steering and serves concurrent clients" {
+    let port: u16 = 29504
+    let srv = http.Server.new("127.0.0.1", port)
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.http3 = true
+    srv.reuse_port = true
+    srv.handle_offload(offload_test_handler)
+    co offload_run_srv(srv, 4)
+    time.sleep_ms(150)
+    defer srv.shutdown(3000)
+
+    // Directly verify SO_ATTACH_REUSEPORT_CBPF succeeds on a fresh reuse_port UDP group
+    let qctx = net.QuicServerContext.new(tls_cert_path(), tls_key_path()) !!
+    let ql0 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 0, 2) !!
+    defer ql0.close()
+    let ql1 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 1, 2) !!
+    defer ql1.close()
+    assert(net.quic_attach_reuseport_cbpf(ql0.fd, 2))
+    let ep0 = net.QuicEndpoint.new(ql0)
+    let ep1 = net.QuicEndpoint.new(ql1)
+    assert((ep0.next_scid() >> 48) == 0)
+    assert((ep1.next_scid() >> 48) == 1)
+
+    // 8 independent H3 clients hitting the 4-worker reuse_port+cBPF server concurrently
+    let base = "https://127.0.0.1:" + port
+    let tasks = Array[co(u16)].new(8)
+    each 0 .. 8 as idx {
+        let i = idx
+        tasks.append(co fn() u16 {
+            let c = http.Client.new()
+            c.http3 = true
+            defer c.close()
+            let r1 = c.get(base + "/fast?n=" + i, http.Options { verify_tls_cert: false }) ! return 0
+            if r1.status != 200 : return r1.status
+            let r2 = c.post(base + "/fast?n=" + (i + 100), "ok", http.Options { verify_tls_cert: false }) ! return 0
+            return r2.status
+        }())
+    }
+    each tasks as t {
+        assert((await t) == 200)
+    }
+}
+#end
