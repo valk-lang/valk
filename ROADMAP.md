@@ -4,7 +4,11 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.15
++ Release 0.10.15
++ Standard library (`json`, `crypto`): added reusable `json.Document`, in-place `json.View` array mutations (`swap`, `reverse_range`), and direct `View` encoding; added reusable keyed `crypto.Aead`, zero-allocation `crypto.{encrypt_in, decrypt_in, seal_in, unseal_in}`, and `crypto.Blake2b.reset`
++ Performance (stdlib): broad allocation and hot-path optimizations across `core`, `mem`, `json`, `http`, `net`, `sync`, `io`, `fs`, `compress`, `crypto`, `url`, `html`, `template`, `regex`, `time`, `log`, `markdown`, and `validate` — switched read-only `String` parameters to `local &[u8]`, eliminated `decode_to` intermediate `Value` fallbacks and shrunk recursive `parse_typed` stack frames, cached shared default client `SSL_CTX` and `/etc/resolv.conf`, added `Deque`-backed HPACK tables and `sync` waiter queues, direct-to-`ByteBuffer` reads/decompression and `ByteBuffer` fast paths in `_into` writers, stack-buffered formatting and one-shot crypto `_in` helpers, and zero-copy string/URL/HTML/regex scanning
++ Fix (`crypto`): fixed a `coro.temp_buffer()` buffer aliasing bug in `crypto.base64url_decode_into`
++ Docs: updated `docs/guidelines.md` with performance and allocation guidelines and updated the Discord invite link in `README.md`
 
 + Release 0.10.14
 + Performance (`http`, `net`): added adaptive inline HTTP/2 request execution with yielding reader handoff (`on_yield_fn`), lazy `session.streams` tracking on single-frame requests, 16 KiB HTTP/2 read sizing with L2-pooled 64 KiB output buffers, HPACK static fast-paths and dynamic indexing for `vary`/`content-encoding`/`accept-ranges`, and zero-copy scatter-gather TLS 1.3 record encryption (`Tls13.write_parts` via `TcpConnection.write_many` and `ResponseWriter.send_bytes`)
