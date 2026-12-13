@@ -4711,7 +4711,7 @@ alias Fd for i32
 + fn new_object(values: ?Map[Value] (null)) Map[Value]
 // Returns `value` as a JSON string.
 + fn new_string(value: String) Value
-// Parses JSON text into a read-only `View` of its top-level value.
+// Parses JSON text into a `View` of its top-level value.
 + fn read(json: String, max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) View !ParseError
 ```
 
@@ -4728,6 +4728,22 @@ alias Fd for i32
     + get character: u8
     + get message: String
     + fn to_string() String
+}
+```
+
+```js
+// A reusable parsed JSON document.
++ class Document {
+    // Returns the last parsed document encoded as JSON text.
+    + fn encode(pretty: bool (false)) String
+    // Writes the last parsed document encoded as JSON text to `out` and returns the bytes written.
+    + fn encode_into(out: Writer, pretty: bool (false)) uint !io:IoError
+    // Creates an empty reusable JSON document.
+    + static fn new() Document
+    // Parses JSON text into this document and returns its root `View`.
+    + fn parse(json: local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) View !ParseError
+    // Returns the root value of the last parsed document, or `null` before the first parse.
+    + get root: View
 }
 ```
 
@@ -4940,11 +4956,15 @@ alias Fd for i32
     + get object: View
     // Returns this view.
     + fn object_value() View !LookupError
+    // Reverses the array items in `[from, to)` in place (`to` is exclusive and clamped to `length`); does nothing when this view is not an array or fewer than two items are in range.
+    + fn reverse_range(from: uint, to: uint) void
     // Returns the value as text; any kind converts, as `Value.string` does.
     + get string: String
     // Returns the string held.
     + fn string_value() String !LookupError
-    // Converts to a `Value`, so `json.from` and `json.encode` take a view.
+    // Exchanges the array items at `index_a` and `index_b`; does nothing when this view is not an array or either index is out of range.
+    + fn swap(index_a: uint, index_b: uint) void
+    // Converts to a `Value`, so `json.from` takes a view.
     + fn to_json_value() Value
     // Returns a `Value` holding a copy of this part of the document, which can be changed.
     + fn to_value() Value

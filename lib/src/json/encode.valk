@@ -319,6 +319,8 @@ fn json_is_scalar_or_leaf_array[T]() bool $inline {
 fn json_is_acyclic_field[T]() bool $inline {
     #if T.$nonnull.$is_type_of(Value) || T.$nonnull.$is_type_of(Array[Value]) || T.$nonnull.$is_type_of(Map[Value])
     return false
+    #elif T.$nonnull.$is_type_of(View)
+    return true
     #elif T.$has_method(to_json_string) || T.$has_method(to_json_value_with_stack) || T.$has_method(to_json_value)
     return false
     #elif T.$has_method(write_json_auto)
@@ -396,6 +398,8 @@ fn write_typed[const PRETTY: bool](data: $T, jb: *JsonBuf, output: ByteBuffer, d
 
     #if T.$nonnull.$is_type_of(Value) || T.$nonnull.$is_type_of(Array[Value]) || T.$nonnull.$is_type_of(Map[Value])
     write_value[PRETTY](data, jb, output, depth, stack)
+    #elif T.$nonnull.$is_type_of(View)
+    write_view[PRETTY](data, jb, output, depth)
     #elif T.$nonnull.$is_type_of(String)
     write_json_string_buf(data, jb, output)
     #elif T.$has_method(to_json_string)
@@ -915,6 +919,168 @@ fn write_json_string_slow(value: String, clean_prefix: uint, jb: *JsonBuf, outpu
             }
             i += sequence_bytes > 0 ? sequence_bytes : 1
             continue
+        } else {
+            @ptrv(dst, u8, offset++) = '\\'
+            @ptrv(dst, u8, offset++) = cls
+        }
+        i++
+    }
+    @ptrv(dst, u8, offset++) = '"'
+    jb.pos += offset
+}
+
+fn json_swar_has_escape(word: u64) bool $inline {
+    let high: u64 = 0x8080808080808080
+    let ones: u64 = 0x0101010101010101
+    let q = word ^ 0x2222222222222222
+    let s = word ^ 0x5c5c5c5c5c5c5c5c
+    return ((((word - 0x2020202020202020) & ~word) | ((q - ones) & ~q) | ((s - ones) & ~s)) & high) != 0
+}
+
+fn json_byte_needs_escape(ch: u8) bool $inline {
+    return ch < 32 || ch == '"' || ch == '\\'
+}
+
+// Encodes valid UTF-8 bytes as a JSON string: escapes control chars, '"' and '\\',
+// and copies valid non-ASCII UTF-8 bytes directly through the SIMD/SWAR fast paths.
+fn write_json_valid_utf8_buf(value: local &[u8], jb: *JsonBuf, output: ByteBuffer) {
+    @unsafe
+    let bytes = value.length
+    jb.ensure(output, bytes + 2)
+    let dst = jb.data.@offset(jb.pos)
+    @ptrv(dst, u8, 0) = '"'
+    let out_p = dst.@offset(1)
+    let p = value.data
+
+    if bytes < 16 {
+        if bytes >= 8 {
+            let w0 = @ptrv(p, u64)
+            let w1 = @ptrv(p.@offset(bytes - 8), u64)
+            if !json_swar_has_escape(w0) && !json_swar_has_escape(w1) {
+                @ptrv(out_p, u64) = w0
+                @ptrv(out_p.@offset(bytes - 8), u64) = w1
+                @ptrv(out_p, u8, bytes) = '"'
+                jb.pos += bytes + 2
+                return
+            }
+        } else if bytes >= 4 {
+            let w0 = @ptrv(p, u32)
+            let w1 = @ptrv(p.@offset(bytes - 4), u32)
+            if !json_swar_has_escape(w0.to(u64) | (w1.to(u64) << 32)) {
+                @ptrv(out_p, u32) = w0
+                @ptrv(out_p.@offset(bytes - 4), u32) = w1
+                @ptrv(out_p, u8, bytes) = '"'
+                jb.pos += bytes + 2
+                return
+            }
+        } else if bytes == 0 {
+            @ptrv(dst, u8, 1) = '"'
+            jb.pos += 2
+            return
+        } else {
+            let c0 = @ptrv(p, u8, 0)
+            let bad = json_byte_needs_escape(c0)
+            @ptrv(out_p, u8, 0) = c0
+            if bytes >= 2 {
+                let c1 = @ptrv(p, u8, 1)
+                bad = bad || json_byte_needs_escape(c1)
+                @ptrv(out_p, u8, 1) = c1
+                if bytes == 3 {
+                    let c2 = @ptrv(p, u8, 2)
+                    bad = bad || json_byte_needs_escape(c2)
+                    @ptrv(out_p, u8, 2) = c2
+                }
+            }
+            if !bad {
+                @ptrv(out_p, u8, bytes) = '"'
+                jb.pos += bytes + 2
+                return
+            }
+        }
+        let i: uint = 0
+        while i < bytes {
+            let ch = @ptrv(p, u8, i)
+            if json_byte_needs_escape(ch) : break
+            @ptrv(out_p, u8, i) = ch
+            i++
+        }
+        write_json_valid_utf8_slow(p, bytes, i, jb, output)
+        return
+    }
+
+    let c32 = $splat[u8x16](32)
+    let quote = $splat[u8x16]('"')
+    let slash = $splat[u8x16]('\\')
+    let i: uint = 0
+    while bytes - i >= 16 {
+        let block = $load[u8x16](value, i)
+        let special = $lt(block, c32) | $eq(block, quote) | $eq(block, slash)
+        let hits = $mask_bits(special)
+        if hits != 0 {
+            let clean = hits.trailing_zeros()
+            if clean > 0 {
+                json_copy_short(p.@offset(i), out_p.@offset(i), clean)
+                i += clean
+            }
+            write_json_valid_utf8_slow(p, bytes, i, jb, output)
+            return
+        }
+        mem.copy_bytes(p.@offset(i), out_p.@offset(i), 16)
+        i += 16
+    }
+    if i < bytes {
+        let tail_off = bytes - 16
+        let block = $load[u8x16](value, tail_off)
+        let special = $lt(block, c32) | $eq(block, quote) | $eq(block, slash)
+        let hits = $mask_bits(special)
+        if hits != 0 {
+            while i < bytes {
+                let ch = @ptrv(p, u8, i)
+                if json_byte_needs_escape(ch) : break
+                @ptrv(out_p, u8, i) = ch
+                i++
+            }
+            write_json_valid_utf8_slow(p, bytes, i, jb, output)
+            return
+        }
+        mem.copy_bytes(p.@offset(tail_off), out_p.@offset(tail_off), 16)
+    }
+    @ptrv(out_p, u8, bytes) = '"'
+    jb.pos += bytes + 2
+}
+
+fn write_json_valid_utf8_slow(p: *[u8], bytes: uint, clean_prefix: uint, jb: *JsonBuf, output: ByteBuffer) {
+    let tbl = get_json_escape_class()
+    jb.pos += 1 + clean_prefix
+
+    let tail_size: uint = 1
+    let i = clean_prefix
+    while i < bytes {
+        let ch = @ptrv(p, u8, i)
+        let cls = tbl[ch]
+        if cls == 0 || cls == 255 : tail_size++
+        else if cls == 254 : tail_size += 6
+        else : tail_size += 2
+        i++
+    }
+
+    jb.ensure(output, tail_size)
+    let hex = "0123456789abcdef".data
+    let dst = jb.data.@offset(jb.pos)
+    let offset: uint = 0
+    i = clean_prefix
+    while i < bytes {
+        let ch = @ptrv(p, u8, i)
+        let cls = tbl[ch]
+        if cls == 0 || cls == 255 {
+            @ptrv(dst, u8, offset++) = ch
+        } else if cls == 254 {
+            @ptrv(dst, u8, offset++) = '\\'
+            @ptrv(dst, u8, offset++) = 'u'
+            @ptrv(dst, u8, offset++) = '0'
+            @ptrv(dst, u8, offset++) = '0'
+            @ptrv(dst, u8, offset++) = @ptrv(hex, u8, (ch >> 4).to(uint))
+            @ptrv(dst, u8, offset++) = @ptrv(hex, u8, (ch & 15).to(uint))
         } else {
             @ptrv(dst, u8, offset++) = '\\'
             @ptrv(dst, u8, offset++) = cls

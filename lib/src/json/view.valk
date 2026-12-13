@@ -10,25 +10,27 @@ value DOC_FALSE (2)
 value DOC_INT (3)            // a, b: low and high bits
 value DOC_FLOAT (4)          // a, b: low and high bits
 value DOC_STRING (5)         // a, b: start and length in the source
-value DOC_DECODED_STRING (6) // a: index in decoded, b: length
+value DOC_DECODED_STRING (6) // a, b: offset and length in decoded_buf
 value DOC_ARRAY (7)          // a: first link, b: count; a link is an item
 value DOC_OBJECT (8)         // a: first link, b: count; a link is a key, its value the next node
 
-// An object above this many members also gets a map, which the link before its first holds
+// An object above this many members gets a lazy map, stored in the link before its first
 value DOC_MAP_MEMBERS (16)
+value DOC_MAP_UNBUILT (u32.$max)
+value DOC_KEEP_CAP (262_144)
 
 struct DocNode {
     tag: u8
     a: u32 (0)
     b: u32 (0)
 
-    fn bits() u64 {
+    fn bits() u64 $inline {
         return this.a.to(u64) | (this.b.to(u64) << 32)
     }
-    fn int_number() int {
+    fn int_number() int $inline {
         return this.bits().to(int)
     }
-    fn float_number() float {
+    fn float_number() float $inline {
         return core.f64_from_bits(this.bits()).to(float)
     }
 }
@@ -37,34 +39,63 @@ struct DocNode {
 global doc_stack: Array[u32] (Array[u32]{})
 value DOC_STACK_KEEP (65536)
 
+fn doc_stack_push(item: u32) $inline {
+    let stack = doc_stack
+    let len = stack.length
+    if len < stack.size {
+        @unsafe
+        @ptrv(stack.items(), u32, len) = item
+        stack.length = len + 1
+        return
+    }
+    stack.append(item)
+}
+
 // The storage of a parsed document: its nodes live in one block the collector does not walk
 class Doc {
-    - source: String
+    - source: String ("")
+    - src_buf: ?ByteBuffer (null)
+    - use_buf: bool (false)
     - nodes: Array[DocNode] (Array[DocNode]{})
     - links: Array[u32] (Array[u32]{})
-    - decoded: ?Array[String] (null)
+    - decoded_buf: ?ByteBuffer (null)
     - maps: ?Array[Map[uint]] (null)
 
     - get root: View {
         return View { doc: this, index: 1 }
     }
 
+    - fn source_view() local &[u8] $inline {
+        if this.use_buf {
+            let buf = this.src_buf ?! panic("JSON document has no source buffer")
+            return buf.view()
+        }
+        return this.source.view()
+    }
+
+    - fn decoded_buffer() ByteBuffer $inline {
+        let existing = this.decoded_buf
+        if isset(existing) : return existing
+        let buf = ByteBuffer.new(256)
+        this.decoded_buf = buf
+        return buf
+    }
+
     - fn add(tag: u8, a: u32, b: u32) u32 $inline {
-        let index = this.nodes.length.to(u32)
-        this.nodes.append(DocNode { tag: tag, a: a, b: b })
-        return index
+        let nodes = this.nodes
+        let len = nodes.length
+        if len < nodes.size {
+            @unsafe
+            @ptrv(nodes.items(), DocNode, len) = DocNode { tag: tag, a: a, b: b }
+            nodes.length = len + 1
+            return len.to(u32)
+        }
+        nodes.append(DocNode { tag: tag, a: a, b: b })
+        return len.to(u32)
     }
 
     - fn add_number(tag: u8, bits: u64) u32 $inline {
         return this.add(tag, bits.to(u32), (bits >> 32).to(u32))
-    }
-
-    - fn add_decoded(text: String) u32 {
-        let decoded = this.decoded ?? Array[String]{}
-        this.decoded = decoded
-        let index = decoded.length.to(u32)
-        decoded.append(text)
-        return this.add(DOC_DECODED_STRING, index, text.bytes.to(u32))
     }
 
     // Moves the links a container collected from the stack to their final place
@@ -73,39 +104,41 @@ class Doc {
         let links = this.links
         let count = stack.length - mark
         if count > DOC_MAP_MEMBERS && this.nodes[node.to(uint)].tag == DOC_OBJECT {
-            let maps = this.maps ?? Array[Map[uint]]{}
-            this.maps = maps
-            let map_index = maps.length.to(u32)
-            let map = Map[uint]{}
-            each mark .. count as i {
-                let key = stack[i]
-                map.set(this.text(key), key.to(uint) + 1)
-            }
-            maps.append(map)
-            links.append(map_index)
+            links.append(DOC_MAP_UNBUILT)
         }
         let first = links.length.to(u32)
         if count > 0 {
             @unsafe
             let end_idx = first.to(uint) + count
-            links.fit_index(end_idx - 1)
+            if end_idx > links.size : links.fit_index(end_idx - 1)
             mem.copy_bytes(stack.items().@cast(ptr) + mark * size_of(u32), links.items().@cast(ptr) + first.to(uint) * size_of(u32), count * size_of(u32))
             links.length = end_idx
             stack.length = mark
         }
-        let item = &this.nodes[node.to(uint)]
+        let item = @ref(@ptrv(this.nodes.items(), DocNode, node.to(uint)))
         item.a = first
         item.b = count.to(u32)
     }
 
-    - fn decoded_text(index: u32) String {
-        let decoded = this.decoded ?! panic("JSON document has no decoded strings")
-        return decoded[index.to(uint)]
+    - fn text_view(index: u32) local &[u8] $inline {
+        let node = this.nodes[index.to(uint)]
+        if node.tag == DOC_DECODED_STRING {
+            let buf = this.decoded_buf ?! panic("JSON document has no decoded buffer")
+            return buf.view(node.a.to(uint), node.b.to(uint))
+        }
+        return this.source_view().view(node.a.to(uint), node.b.to(uint))
     }
 
     - fn text(index: u32) String {
         let node = this.nodes[index.to(uint)]
-        if node.tag == DOC_DECODED_STRING : return this.decoded_text(node.a)
+        if node.tag == DOC_DECODED_STRING {
+            let buf = this.decoded_buf ?! panic("JSON document has no decoded buffer")
+            return buf.view(node.a.to(uint), node.b.to(uint)).to_string()
+        }
+        if this.use_buf {
+            let buf = this.src_buf ?! panic("JSON document has no source buffer")
+            return buf.view(node.a.to(uint), node.b.to(uint)).to_string()
+        }
         return this.source.range(node.a.to(uint), node.b.to(uint))
     }
 
@@ -113,15 +146,31 @@ class Doc {
     - fn find(object: DocNode, name: String) u32 {
         let count = object.b.to(uint)
         if count > DOC_MAP_MEMBERS {
+            let map_slot = object.a.to(uint) - 1
+            let map_idx = this.links[map_slot]
+            if map_idx == DOC_MAP_UNBUILT {
+                let maps = this.maps ?? Array[Map[uint]]{}
+                this.maps = maps
+                map_idx = maps.length.to(u32)
+                let map = Map[uint]{}
+                let first = object.a.to(uint)
+                each 0 .. count as i {
+                    let key = this.links[first + i]
+                    map.set(this.text(key), key.to(uint) + 1)
+                }
+                maps.append(map)
+                this.links[map_slot] = map_idx
+                return (map.get(name) !? 0).to(u32)
+            }
             let maps = this.maps ?! panic("JSON document has no maps")
-            let map = maps[this.links[object.a.to(uint) - 1].to(uint)]
+            let map = maps[map_idx.to(uint)]
             return (map.get(name) !? 0).to(u32)
         }
         let name_len = name.bytes
         let first = object.a.to(uint)
         let i = first + count
         @unsafe
-        let src_data: *[u8] = this.source.data
+        let src_data: *[u8] = this.source_view().data
         let name_data: *[u8] = name.data
         let links_data = this.links.items()
         let nodes_data = this.nodes.items()
@@ -136,11 +185,26 @@ class Doc {
                 } else if mem.equals_bytes(src_data.@offset(node.a.to(uint)), name_data, name_len) {
                     return key + 1
                 }
-            } else if this.decoded_text(node.a) == name {
+            } else if this.text_view(key).equals(name.view()) {
                 return key + 1
             }
         }
         return 0
+    }
+
+    - fn reset(est: uint) {
+        this.nodes.clear()
+        this.links.clear()
+        if this.nodes.size < est : this.nodes.fit_index(est - 1)
+        if this.links.size < est : this.links.fit_index(est - 1)
+        let decoded = this.decoded_buf
+        if isset(decoded) {
+            decoded.clear()
+            if decoded.size > DOC_KEEP_CAP : decoded.shrink_capacity(4096)
+        }
+        let maps = this.maps
+        if isset(maps) : maps.clear()
+        this.add(DOC_NULL, 0, 0)
     }
 }
 
@@ -216,6 +280,7 @@ class Doc {
     + get string: String {
         let tag = this.data.tag
         if tag == DOC_STRING || tag == DOC_DECODED_STRING : return this.doc.text(this.index)
+        if tag == DOC_ARRAY || tag == DOC_OBJECT : return this.encode()
         return this.to_value().string
     }
 
@@ -454,19 +519,58 @@ class Doc {
         return doc.text(this.index)
     }
 
-    /// Converts to a `Value`, so `json.from` and `json.encode` take a view.
+    /// Exchanges the array items at `index_a` and `index_b`; does nothing when this view is not
+    /// an array or either index is out of range.
+    + fn swap(index_a: uint, index_b: uint) $inline {
+        let node = this.data
+        if node.tag != DOC_ARRAY : return
+        let count = node.b.to(uint)
+        if index_a >= count || index_b >= count : return
+        let base = node.a.to(uint)
+        @unsafe
+        let links = this.doc.links.items()
+        let tmp = links[base + index_a]
+        links[base + index_a] = links[base + index_b]
+        links[base + index_b] = tmp
+    }
+
+    /// Reverses the array items in `[from, to)` in place (`to` is exclusive and clamped to
+    /// `length`); does nothing when this view is not an array or fewer than two items are in range.
+    + fn reverse_range(from: uint, to: uint) {
+        let node = this.data
+        if node.tag != DOC_ARRAY : return
+        let count = node.b.to(uint)
+        let end = to > count ? count : to
+        if from >= end || end - from < 2 : return
+        let base = node.a.to(uint)
+        @unsafe
+        let links = this.doc.links.items()
+        let lo = base + from
+        let hi = base + end - 1
+        while lo < hi {
+            let tmp = links[lo]
+            links[lo] = links[hi]
+            links[hi] = tmp
+            lo++
+            hi--
+        }
+    }
+
+    /// Converts to a `Value`, so `json.from` takes a view.
     + fn to_json_value() Value {
         return this.to_value()
     }
 
     /// Returns the value encoded as JSON text; see `json.encode`.
     + fn encode(pretty: bool (false)) String {
-        return encode(this.to_value(), pretty)
+        let v: View = this
+        return encode(v, pretty)
     }
 
     /// Writes the value encoded as JSON text to `out` and returns the bytes written.
     + fn encode_into(out: io.Writer, pretty: bool (false)) uint !io.IoError {
-        return encode_into(this.to_value(), out, pretty) !>
+        let v: View = this
+        return encode_into(v, out, pretty) !>
     }
 
     fn _next(index: uint) (View, ViewKey) !IterError {
@@ -500,7 +604,179 @@ class Doc {
     }
 }
 
-/// Parses JSON text into a read-only `View` of its top-level value.
+/// A reusable parsed JSON document.
+///
+/// Calling `parse` replaces the previous document while reusing internal storage, avoiding
+/// per-document allocations on repeated parses. Views returned from `parse` or `root` remain
+/// valid until the next `parse` call.
++ class Document {
+    - doc: Doc (Doc{})
+
+    /// Creates an empty reusable JSON document.
+    + static fn new() Document {
+        let doc = Doc{}
+        doc.add(DOC_NULL, 0, 0)
+        return Document { doc: doc }
+    }
+
+    /// Returns the root value of the last parsed document, or `null` before the first parse.
+    + get root: View {
+        if this.doc.nodes.length <= 1 : return View { doc: this.doc, index: 0 }
+        return this.doc.root
+    }
+
+    /// Parses JSON text into this document and returns its root `View`.
+    ///
+    /// Accepts a `String` or borrowed byte slice (`local &[u8]`). Takes the same limits and
+    /// throws the same errors as `decode`.
+    + fn parse(json: local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) View !ParseError {
+        let length = json.length
+        if max_bytes > 0 && length > max_bytes : throw .too_large("JSON input exceeds the maximum byte length", max_bytes)
+        if length > u32.$max.to(uint) : throw .too_large("JSON input exceeds the maximum byte length", u32.$max.to(uint))
+        let buf = this.doc.src_buf ?? ByteBuffer.new(length > 256 ? length : 256)
+        this.doc.src_buf = buf
+        buf.clear()
+        if buf.size > DOC_KEEP_CAP && length <= DOC_KEEP_CAP : buf.shrink_capacity(DOC_KEEP_CAP)
+        buf.write(json)
+        this.doc.source = ""
+        this.doc.use_buf = true
+        parse_into_doc[ByteView](this.doc, buf.view(), length, max_depth, max_entries) ! {
+            this.doc.nodes.clear()
+            this.doc.add(DOC_NULL, 0, 0)
+            throw E
+        }
+        return this.doc.root
+    }
+
+    /// Returns the last parsed document encoded as JSON text.
+    + fn encode(pretty: bool (false)) String {
+        return this.root.encode(pretty)
+    }
+
+    /// Writes the last parsed document encoded as JSON text to `out` and returns the bytes written.
+    + fn encode_into(out: io.Writer, pretty: bool (false)) uint !io.IoError {
+        return this.root.encode_into(out, pretty) !>
+    }
+}
+
+fn parse_into_doc[S](doc: Doc, source: S, length: uint, max_depth: uint, max_entries: uint) !ParseError {
+    let parser = Parser[S] {
+        source: source
+        data_length: length
+        max_depth: clamp_depth(max_depth)
+        max_entries: max_entries
+    }
+    let est = length / 8
+    if est < 16 : est = 16
+    if est > 16_384 : est = 16_384
+    doc.reset(est)
+    doc_stack.clear()
+    parser.doc_value(doc) !>
+    if doc_stack.size > DOC_STACK_KEEP : doc_stack = Array[u32]{}
+    parser.skip_whitespace()
+    if parser.index != length : throw .invalid("Trailing character at index", parser.index, parser.get(parser.index))
+}
+
+fn write_view[const PRETTY: bool](view: View, jb: *JsonBuf, output: ByteBuffer, depth: uint) {
+    let doc = view.doc
+    let src = doc.source_view()
+    let dec = doc.decoded_buf
+    write_view_node[PRETTY](doc, src, dec, view.index, jb, output, depth)
+}
+
+fn write_view_node[const PRETTY: bool](doc: Doc, src: local &[u8], dec: ?ByteBuffer, index: u32, jb: *JsonBuf, output: ByteBuffer, depth: uint) {
+    @unsafe
+    let nodes_data = doc.nodes.items()
+    let node = nodes_data[index.to(uint)]
+    let tag = node.tag
+    if tag == DOC_STRING {
+        write_json_valid_utf8_buf(src.view(node.a.to(uint), node.b.to(uint)), jb, output)
+        return
+    }
+    if tag == DOC_DECODED_STRING {
+        let buf = dec ?! panic("JSON document has no decoded buffer")
+        write_json_valid_utf8_buf(buf.view(node.a.to(uint), node.b.to(uint)), jb, output)
+        return
+    }
+    if tag == DOC_INT {
+        jb.ensure(output, 24)
+        jb.write_int_unchecked(node.int_number())
+        return
+    }
+    if tag == DOC_FLOAT {
+        jb.ensure(output, 66)
+        jb.write_float_unchecked(node.float_number())
+        return
+    }
+    if tag == DOC_TRUE {
+        jb.ensure(output, 4)
+        jb.write_bool_unchecked(true)
+        return
+    }
+    if tag == DOC_FALSE {
+        jb.ensure(output, 5)
+        jb.write_bool_unchecked(false)
+        return
+    }
+    if tag == DOC_NULL {
+        jb.ensure(output, 4)
+        jb.write_null_unchecked()
+        return
+    }
+    let links_data = doc.links.items()
+    let first = node.a.to(uint)
+    let count = node.b.to(uint)
+    if tag == DOC_ARRAY {
+        jb.write_byte(output, '[')
+        depth++
+        let i: uint = 0
+        while i < count {
+            if i > 0 : jb.write_byte(output, ',')
+            #if PRETTY
+            indent_newline(jb, output, depth)
+            #end
+            write_view_node[PRETTY](doc, src, dec, links_data[first + i], jb, output, depth)
+            i++
+        }
+        depth--
+        #if PRETTY
+        if count > 0 : indent_newline(jb, output, depth)
+        #end
+        jb.write_byte(output, ']')
+        return
+    }
+    jb.write_byte(output, '{')
+    depth++
+    let i: uint = 0
+    while i < count {
+        if i > 0 : jb.write_byte(output, ',')
+        #if PRETTY
+        indent_newline(jb, output, depth)
+        #end
+        let key_idx = links_data[first + i]
+        let key_node = nodes_data[key_idx.to(uint)]
+        if key_node.tag == DOC_STRING {
+            write_json_valid_utf8_buf(src.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+        } else {
+            let buf = dec ?! panic("JSON document has no decoded buffer")
+            write_json_valid_utf8_buf(buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+        }
+        #if PRETTY
+        jb.write_str(output, ": ")
+        #else
+        jb.write_byte(output, ':')
+        #end
+        write_view_node[PRETTY](doc, src, dec, key_idx + 1, jb, output, depth)
+        i++
+    }
+    depth--
+    #if PRETTY
+    if count > 0 : indent_newline(jb, output, depth)
+    #end
+    jb.write_byte(output, '}')
+}
+
+/// Parses JSON text into a `View` of its top-level value.
 ///
 /// Takes the same limits and throws the same errors as `decode`. Cheaper than `decode` for all
 /// but tiny documents when the data does not have to change. The view keeps `json` alive and
@@ -515,27 +791,8 @@ class Doc {
     if max_bytes > 0 && length > max_bytes : throw .too_large("JSON input exceeds the maximum byte length", max_bytes)
     // Nodes address the input with 32 bits
     if length > u32.$max.to(uint) : throw .too_large("JSON input exceeds the maximum byte length", u32.$max.to(uint))
-    let parser = Parser[String] {
-        source: json
-        data_length: length
-        max_depth: clamp_depth(max_depth)
-        max_entries: max_entries
-    }
-    let est = length / 8
-    if est < 16 : est = 16
-    if est > 16_384 : est = 16_384
-    let doc = Doc {
-        source: json
-        nodes: Array[DocNode].new(est)
-        links: Array[u32].new(est)
-    }
-    doc.add(DOC_NULL, 0, 0)
-    // An error leaves members behind
-    doc_stack.clear()
-    parser.doc_value(doc) !>
-    if doc_stack.size > DOC_STACK_KEEP : doc_stack = Array[u32]{}
-    parser.skip_whitespace()
-    if parser.index != length : throw .invalid("Trailing character at index", parser.index, parser.get(parser.index))
+    let doc = Doc { source: json }
+    parse_into_doc[String](doc, json, length, max_depth, max_entries) !>
     return doc.root
 }
 
@@ -583,7 +840,7 @@ extend Parser[S] {
             this.add_entry() !>
             count++
             if ch != '"' : throw .invalid("Invalid json object syntax", this.index, ch)
-            doc_stack.append(this.doc_string(doc) !>)
+            doc_stack_push(this.doc_string(doc) !>)
             this.expect(':') !>
             this.doc_value(doc) !>
         }
@@ -609,15 +866,15 @@ extend Parser[S] {
             this.add_entry() !>
             count++
             this.index--
-            doc_stack.append(this.doc_value(doc) !>)
+            doc_stack_push(this.doc_value(doc) !>)
         }
         this.leave_container()
         doc.close_container(node, mark)
         return node
     }
 
-    // After the opening quote. A plain string stays a range of the source; read_string
-    // decodes the others, with its checks of escapes and UTF-8
+    // After the opening quote. Plain ASCII and valid UTF-8 strings stay a range of the source;
+    // strings with escapes decode into doc.decoded_buf without allocating a String.
     fn doc_string(doc: Doc) u32 !ParseError {
         @unsafe
         let bytes: *[u8] = this.source.data
@@ -630,7 +887,14 @@ extend Parser[S] {
                 this.index = i + 1
                 return doc.add(DOC_STRING, start.to(u32), (i - start).to(u32))
             }
-            if ch < 32 || ch >= 0x80 || ch == '\\' : break
+            if ch == '\\' : break
+            if ch < 32 : throw .invalid("Unescaped control character in JSON string", i + 1, ch)
+            if ch >= 0x80 {
+                let seq = utf8_sequence_bytes[S](this.source, limit, i)
+                if seq == 0 : throw .invalid("Invalid UTF-8 in JSON string", i, ch)
+                i += seq
+                continue
+            }
             i++
             if i - start == 16 {
                 this.index = i
@@ -638,8 +902,12 @@ extend Parser[S] {
                 i = this.index
             }
         }
-        this.index = start
-        return doc.add_decoded(this.read_string() !>)
+        if i >= limit : throw .invalid("Unexpected EOF", limit, 0)
+        this.index = i
+        let buf = doc.decoded_buffer()
+        let off = buf.length
+        this.decode_string_into(buf, start) !>
+        return doc.add(DOC_DECODED_STRING, off.to(u32), (buf.length - off).to(u32))
     }
 
     fn doc_number(doc: Doc) u32 !ParseError {
