@@ -33,6 +33,27 @@ Note: `fs.write` has filepath first, content: second. even though filepath could
 - A `0` integer value for `unlimited` is prefered unless `0` should be a valid value for the argument.
 - A `0` integer value for `donothing` is also prefered over a nullable integer.
 - Use clear, descriptive parameter names e.g. `route_prefix` over `prefix` when it's not clear what the prefix is for
+- Accept `local &[u8]` instead of `String` for read-only text/byte inputs unless the function retains the `String`. `String` auto-converts to `local &[u8]`, avoiding caller allocations and duplicate `*_bytes` functions.
+- Expose reusable handles or `reset()` for stateful operations (parsers, encoders/decoders, ciphers, hashers) so hot loops can reuse allocations and setup across calls.
 - When writing a function that outputs a String, try having an `_in` and an `_into` variant of that function in order to avoid allocating a new String each time you call that function:
--- `_into` has an `out: io.Writer` argument and returns the result length.
--- `_in` has an `out: local &[u8]` argument and returns the result length. This variant should only exist if the result/output length is somewhat known upfront because this variant is used to e.g. write the output directly to a slice allocated on the stack. Also dont create this variant if the output can be too big to be realistically allocated on the stack.
+  - `_into` has an `out: io.Writer` argument and returns the result length. When writing many small chunks, fast-path `out is ByteBuffer` (or batch into a scratch buffer) instead of dispatching per byte.
+  - `_in` has an `out: local &[u8]` argument and returns the result length. This variant should only exist if the result/output length is somewhat known upfront because this variant is used to e.g. write the output directly to a slice allocated on the stack. Also dont create this variant if the output can be too big to be realistically allocated on the stack. Keep `_in` implementations allocation-free (stack state / concrete dispatch, no heap boxing).
+
+## Performance & Allocations
+
+- **No allocations in scanning, parsing, or formatting loops:**
+  - Scan offsets/slices (`local &[u8]`) directly instead of calling `.split()`, `.lower()`, or `.substring()` inside parsers.
+  - Use stack buffers (`[u8 x N]`) for bounded formatting (numbers, hex, timestamps, IPs, small frames) instead of allocating temporary `String`s.
+  - Construct error messages and paths lazily — never format or allocate them on the happy path.
+- **Avoid extra copies and zero-fills:**
+  - Use `buf.into_string()` instead of `buf.to_string()` when transferring ownership of a `ByteBuffer`, and `str.range(...)` for zero-copy slices where appropriate.
+  - Read/decompress directly into a `ByteBuffer`'s spare capacity instead of via an intermediate buffer.
+  - For escaping/encoding passes, check for a no-change fast path and bulk-copy unchanged spans instead of appending byte-by-byte.
+  - Prefer `String.alloc_unfilled` when immediately overwriting the entire buffer.
+- **Watch `coro.temp_buffer()` aliasing:**
+  - Never hold a slice/pointer into `coro.temp_buffer()` across a call to another function that may also use `coro.temp_buffer()`.
+- **Use O(1) data structures & avoid materializing collections:**
+  - Use `Deque` instead of `Array.pop_first()` / `Array.prepend()` for FIFO, waiter, and ring queues.
+  - Don't materialize full arrays/maps (`headers()`, `keys()`, `to_array()`) just to look up one item or iterate/compare collections.
+- **Cache expensive setup:**
+  - Reuse shared/thread-local heavy resources (e.g., default `SSL_CTX`, parsed config files keyed by mtime, reusable C/OpenSSL contexts) instead of rebuilding or reading from disk per operation.
