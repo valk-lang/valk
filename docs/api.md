@@ -5342,7 +5342,7 @@ type c_long (int)
 + fn lookup_srv(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
 // Looks up `TXT` records for `name` and returns each record's text value.
 + fn lookup_txt(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[String] !NetError
-// Attaches a Linux classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter to steer QUIC Short Header (1-RTT) and Long Header Handshake packets to the owning worker socket encoded in the top 16 bits of our 8-byte server SCID, while hashing Initial/0-RTT packets consistently via `SKF_AD_RXHASH`.
+// Attaches a Linux classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter to steer QUIC Short Header (1-RTT) and Long Header packets with 8-byte DCIDs to the owning worker socket encoded in the top 16 bits of our 8-byte server SCID, while hashing Long Header Initial/0-RTT packets with longer client DCIDs directly from the client's random DCID bytes (works on both loopback and real NICs).
 + fn quic_attach_reuseport_cbpf(fd: i32, count: u16) bool
 // Receives once from the socket `fd` into `buf` and returns the number of bytes read.
 + fn recv(fd: i32, buf: local mut &[u8], timeout_ms: uint (5000)) uint !io:IoError
