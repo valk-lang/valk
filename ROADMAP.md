@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.10.16
+
 + Release 0.10.15
 + Standard library (`json`, `crypto`): added reusable `json.Document`, in-place `json.View` array mutations (`swap`, `reverse_range`), and direct `View` encoding; added reusable keyed `crypto.Aead`, zero-allocation `crypto.{encrypt_in, decrypt_in, seal_in, unseal_in}`, and `crypto.Blake2b.reset`
 + Performance (stdlib): broad allocation and hot-path optimizations across `core`, `mem`, `json`, `http`, `net`, `sync`, `io`, `fs`, `compress`, `crypto`, `url`, `html`, `template`, `regex`, `time`, `log`, `markdown`, and `validate` — switched read-only `String` parameters to `local &[u8]`, eliminated `decode_to` intermediate `Value` fallbacks and shrunk recursive `parse_typed` stack frames, cached shared default client `SSL_CTX` and `/etc/resolv.conf`, added `Deque`-backed HPACK tables and `sync` waiter queues, direct-to-`ByteBuffer` reads/decompression and `ByteBuffer` fast paths in `_into` writers, stack-buffered formatting and one-shot crypto `_in` helpers, and zero-copy string/URL/HTML/regex scanning
