@@ -28,47 +28,65 @@ struct SockFprog {
 }
 
 /// Attaches a Linux classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter to steer QUIC
-/// Short Header (1-RTT) and Long Header Handshake packets to the owning worker
-/// socket encoded in the top 16 bits of our 8-byte server SCID, while hashing
-/// Initial/0-RTT packets consistently via `SKF_AD_RXHASH`.
+/// Short Header (1-RTT) and Long Header packets with 8-byte DCIDs to the owning
+/// worker socket encoded in the top 16 bits of our 8-byte server SCID, while
+/// hashing Long Header Initial/0-RTT packets with longer client DCIDs directly
+/// from the client's random DCID bytes (works on both loopback and real NICs).
 + fn quic_attach_reuseport_cbpf(fd: Fd, count: u16) bool {
     if count <= 1 : return false
     @unsafe
     let n = count.to(u32)
-    let prog: [SockFilter x 15] = {
+    let prog: [SockFilter x 23] = {
         // 0: A = UDP payload length
         SockFilter { code: 0x80, jt: 0, jf: 0, k: 0 },
-        // 1: if len >= 9 goto 2 else goto 12 (fallback)
-        SockFilter { code: 0x35, jt: 0, jf: 10, k: 9 },
+        // 1: if len >= 9 goto 2 else goto 20 (fallback)
+        SockFilter { code: 0x35, jt: 0, jf: 18, k: 9 },
         // 2: A = pkt[0] (QUIC header byte)
         SockFilter { code: 0x30, jt: 0, jf: 0, k: 0 },
         // 3: if (b0 & 0x80) != 0 goto 6 (Long Header) else goto 4 (Short Header)
         SockFilter { code: 0x45, jt: 2, jf: 0, k: 0x80 },
         // 4: Short Header: A = ntohs(pkt[1..2]) (embedded worker index)
         SockFilter { code: 0x28, jt: 0, jf: 0, k: 1 },
-        // 5: goto 13 (mod_ret)
-        SockFilter { code: 0x05, jt: 0, jf: 0, k: 7 },
-        // 6: Long Header: A = b0 & 0x30 (packet type)
-        SockFilter { code: 0x54, jt: 0, jf: 0, k: 0x30 },
-        // 7: if Handshake (0x20) goto 8 else goto 12 (fallback)
-        SockFilter { code: 0x15, jt: 0, jf: 4, k: 0x20 },
+        // 5: goto 21 (mod_ret)
+        SockFilter { code: 0x05, jt: 0, jf: 0, k: 15 },
+        // 6: Long Header: A = UDP payload length
+        SockFilter { code: 0x80, jt: 0, jf: 0, k: 0 },
+        // 7: if len >= 14 goto 8 else goto 20 (fallback)
+        SockFilter { code: 0x35, jt: 0, jf: 12, k: 14 },
         // 8: A = pkt[5] (dcid_len)
         SockFilter { code: 0x30, jt: 0, jf: 0, k: 5 },
-        // 9: if dcid_len == 8 goto 10 else goto 12 (fallback)
+        // 9: if dcid_len == 8 goto 10 else goto 12
         SockFilter { code: 0x15, jt: 0, jf: 2, k: 8 },
-        // 10: Handshake: A = ntohs(pkt[6..7]) (embedded worker index)
+        // 10: Long Header (8-byte DCID: Server SCID for Initial ACK/Handshake, or 8-byte client ODCID):
+        //     A = ntohs(pkt[6..7])
         SockFilter { code: 0x28, jt: 0, jf: 0, k: 6 },
-        // 11: goto 13 (mod_ret)
+        // 11: goto 21 (mod_ret)
+        SockFilter { code: 0x05, jt: 0, jf: 0, k: 9 },
+        // 12: if dcid_len >= 8 goto 13 else goto 20 (fallback)
+        SockFilter { code: 0x35, jt: 0, jf: 7, k: 8 },
+        // 13: Long Header (>8-byte client Initial DCID): hash pkt[6..13] (works on loopback where RXHASH == 0)
+        SockFilter { code: 0x20, jt: 0, jf: 0, k: 6 },
+        // 14: X = A
+        SockFilter { code: 0x07, jt: 0, jf: 0, k: 0 },
+        // 15: A = ntohl(pkt[10..13])
+        SockFilter { code: 0x20, jt: 0, jf: 0, k: 10 },
+        // 16: A = A ^ X
+        SockFilter { code: 0xac, jt: 0, jf: 0, k: 0 },
+        // 17: A = A * 0x9E3779B1 (Knuth multiplicative mix)
+        SockFilter { code: 0x24, jt: 0, jf: 0, k: 0x9E3779B1 },
+        // 18: A = A >> 16
+        SockFilter { code: 0x74, jt: 0, jf: 0, k: 16 },
+        // 19: goto 21 (mod_ret)
         SockFilter { code: 0x05, jt: 0, jf: 0, k: 1 },
-        // 12: Fallback: A = SKF_AD_OFF (-0x1000) + SKF_AD_RXHASH (32)
+        // 20: Fallback (short/malformed packets): A = SKF_AD_OFF (-0x1000) + SKF_AD_RXHASH (32)
         SockFilter { code: 0x20, jt: 0, jf: 0, k: 0xFFFFF020 },
-        // 13: A = A % count
+        // 21: mod_ret: A = A % count
         SockFilter { code: 0x94, jt: 0, jf: 0, k: n },
-        // 14: return A
+        // 22: return A
         SockFilter { code: 0x16, jt: 0, jf: 0, k: 0 }
     }
     let fprog = SockFprog {
-        len: 15,
+        len: 23,
         filter: @ref(prog).@cast(ptr)
     }
     return ext.setsockopt(fd, ext.SOL_SOCKET, ext.SO_ATTACH_REUSEPORT_CBPF, @ref(fprog).@cast(ptr), size_of(SockFprog).to(u32)) == 0

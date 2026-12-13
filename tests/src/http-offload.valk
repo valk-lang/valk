@@ -1,6 +1,7 @@
 @ignore_access
 use valk.http
 use valk.coro
+use valk.ext
 use valk.fs
 use valk.json
 use valk.net
@@ -238,47 +239,130 @@ test "HTTP offload: adaptive offload_inline_threshold runs uncontended inline an
 }
 
 #if OS == "linux"
+@shared h3_cbpf_next_tid: uint (1)
+global h3_cbpf_tid: uint (0)
+
+fn h3_cbpf_direct_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    if h3_cbpf_tid == 0 : h3_cbpf_tid = atomic(h3_cbpf_next_tid + 1)
+    res.send(h3_cbpf_tid.to_string(), 200, "text/plain")
+}
+
 test "HTTP/3: multi-worker reuse_port attaches QUIC DCID cBPF steering and serves concurrent clients" {
     let port: u16 = 29504
     let srv = http.Server.new("127.0.0.1", port)
     srv.tls(tls_cert_path(), tls_key_path()) !!
     srv.http3 = true
     srv.reuse_port = true
-    srv.handle_offload(offload_test_handler)
+    srv.handle(h3_cbpf_direct_handler)
     co offload_run_srv(srv, 4)
     time.sleep_ms(150)
     defer srv.shutdown(3000)
 
-    // Directly verify SO_ATTACH_REUSEPORT_CBPF succeeds on a fresh reuse_port UDP group
+    // Directly verify SO_ATTACH_REUSEPORT_CBPF steers Short Header, 8-byte Long Header,
+    // and >8-byte client Initial DCIDs across all 4 loopback sockets (where RXHASH == 0).
     let qctx = net.QuicServerContext.new(tls_cert_path(), tls_key_path()) !!
-    let ql0 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 0, 2) !!
+    let ql0 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 0, 4) !!
     defer ql0.close()
-    let ql1 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 1, 2) !!
+    let ql1 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 1, 4) !!
     defer ql1.close()
-    assert(net.quic_attach_reuseport_cbpf(ql0.fd, 2))
+    let ql2 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 2, 4) !!
+    defer ql2.close()
+    let ql3 = net.QuicListener.new(qctx, "127.0.0.1", 29505, 5000, true, 3, 4) !!
+    defer ql3.close()
+    assert(net.quic_attach_reuseport_cbpf(ql0.fd, 4))
+    let fds: [net.Fd x 4] = { ql0.fd, ql1.fd, ql2.fd, ql3.fd }
     let ep0 = net.QuicEndpoint.new(ql0)
-    let ep1 = net.QuicEndpoint.new(ql1)
+    let ep3 = net.QuicEndpoint.new(ql3)
     assert((ep0.next_scid() >> 48) == 0)
-    assert((ep1.next_scid() >> 48) == 1)
+    assert((ep3.next_scid() >> 48) == 3)
 
-    // 8 independent H3 clients hitting the 4-worker reuse_port+cBPF server concurrently
+    let sender = net.udp_server("127.0.0.1", 0) !!
+    defer sender.close() ! {}
+    let dest = net.SocketAddress.ipv4(127, 0, 0, 1, 29505)
+    let rx_buf: [u8 x 64] = { 0... }
+    // 1. Short Header (bit 7 = 0): pkt[1..2] = target worker index -> lands on exact socket
+    each 0 .. 4 as wid {
+        let pkt = ByteBuffer.new(32)
+        pkt.resize(16)
+        each 0 .. 16 as i : pkt[i] = 0
+        pkt[0] = 0x40
+        pkt[1] = 0
+        pkt[2] = wid.to(u8)
+        sender.send_to(pkt.view(), dest) !!
+        time.sleep_ms(5)
+        @unsafe {
+            let n = ext.recv(fds[wid], @ref(rx_buf).@cast(ptr), 64, 0)
+            assert(n == 16)
+        }
+    }
+    // 2. Long Header with 8-byte DCID: pkt[6..7] = target worker index -> lands on exact socket
+    each 0 .. 4 as wid {
+        let pkt = ByteBuffer.new(32)
+        pkt.resize(24)
+        each 0 .. 24 as i : pkt[i] = 0
+        pkt[0] = 0xE0
+        pkt[5] = 8
+        pkt[6] = 0
+        pkt[7] = wid.to(u8)
+        sender.send_to(pkt.view(), dest) !!
+        time.sleep_ms(5)
+        @unsafe {
+            let n = ext.recv(fds[wid], @ref(rx_buf).@cast(ptr), 64, 0)
+            assert(n == 24)
+        }
+    }
+    // 3. Long Header Initial with 16-byte client DCID: must fan out across all 4 loopback sockets
+    let hits: [uint x 4] = { 0, 0, 0, 0 }
+    each 0 .. 32 as k {
+        let pkt = ByteBuffer.new(32)
+        pkt.resize(32)
+        each 0 .. 32 as i : pkt[i] = 0
+        pkt[0] = 0xC0
+        pkt[4] = 1
+        pkt[5] = 16
+        let v = (k + 1).to(u64) * 0x9E3779B97F4A7C15
+        each 0 .. 8 as b {
+            pkt[6 + b] = ((v >> (b * 8)) & 0xFF).to(u8)
+        }
+        sender.send_to(pkt.view(), dest) !!
+    }
+    time.sleep_ms(10)
+    @unsafe {
+        each 0 .. 4 as wid {
+            while true {
+                let n = ext.recv(fds[wid], @ref(rx_buf).@cast(ptr), 64, 0)
+                if n <= 0 : break
+                hits[wid]++
+            }
+        }
+    }
+    assert(hits[0] + hits[1] + hits[2] + hits[3] == 32)
+    assert(hits[0] > 0 && hits[1] > 0 && hits[2] > 0 && hits[3] > 0)
+
+    // 4. End-to-end: 24 independent H3 clients on loopback must spread across multiple H3 worker threads
     let base = "https://127.0.0.1:" + port
-    let tasks = Array[co(u16)].new(8)
-    each 0 .. 8 as idx {
+    let tasks = Array[co((u16, String))].new(24)
+    each 0 .. 24 as idx {
         let i = idx
-        tasks.append(co fn() u16 {
+        tasks.append(co fn() (u16, String) {
             let c = http.Client.new()
             c.http3 = true
             defer c.close()
-            let r1 = c.get(base + "/fast?n=" + i, http.Options { verify_tls_cert: false }) ! return 0
-            if r1.status != 200 : return r1.status
-            let r2 = c.post(base + "/fast?n=" + (i + 100), "ok", http.Options { verify_tls_cert: false }) ! return 0
-            return r2.status
+            let r1 = c.get(base + "/fast?n=" + i, http.Options { verify_tls_cert: false }) ! return (0, "")
+            if r1.status != 200 : return (r1.status, "")
+            let r2 = c.post(base + "/fast?n=" + (i + 100), "ok", http.Options { verify_tls_cert: false }) ! return (0, "")
+            // Same connection must stay pinned to the exact same H3 worker thread
+            if !r1.body.equals(r2.body) : return (0, "")
+            return (r2.status, r1.body)
         }())
     }
+    let seen = Map[bool].new()
     each tasks as t {
-        assert((await t) == 200)
+        let st, tid = await t
+        assert(st == 200)
+        seen.set(tid, true)
     }
+    assert(seen.length >= 3)
 }
 #end
 
