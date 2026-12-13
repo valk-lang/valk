@@ -1,6 +1,8 @@
 @ignore_access
 use valk.http
 use valk.coro
+use valk.fs
+use valk.json
 use valk.net
 use valk.regex
 use valk.sync
@@ -284,27 +286,37 @@ test "HTTP offload: atomic Router and atomic Regex dispatch across H2 and H3" {
     let port: u16 = 29506
     let email_re: atomic regex.Regex = regex.Regex.new("(?P<user>\\w+)@(?P<host>[\\w.]+)") !!
 
-    let r = http.Router[atomic fn(http.OffloadRequest, String, String)(http.OffloadResponse)].new()
-    r.add("GET", "/users/@id/tag/@tag", fn(req: http.OffloadRequest, id: String, tag: String) http.OffloadResponse {
+    let r = http.Router[atomic fn(http.OffloadRequest, Map[String])(http.OffloadResponse)].new()
+    r.add("GET", "/users/@id/tag/@tag", fn(req: http.OffloadRequest, params: Map[String]) http.OffloadResponse {
         let wid = coro.current_worker_id()
-        let out = "user=" + id + ",tag=" + tag + ",w=" + wid
+        // Verify `params` is a plain mutable Map[String] (not wrapped in `atomic`)
+        params.set("worker", wid.to_string())
+        let id = params.get("id") !? ""
+        let tag = params.get("tag") !? ""
+        let w = params.get("worker") !? ""
+        let out = "user=" + id + ",tag=" + tag + ",w=" + w
         return http.OffloadResponse { body: out }
     })
-    r.add("POST", "/extract", fn(req: http.OffloadRequest, id: String, tag: String) http.OffloadResponse {
+    r.add("POST", "/extract", fn(req: http.OffloadRequest, params: Map[String]) http.OffloadResponse {
         let m = email_re.find(req.body) ?! return http.OffloadResponse { body: "none", status: 400 }
         return http.OffloadResponse { body: (m.named("user") ?? "") + "/" + (m.named("host") ?? "") }
     })
-    let router: atomic http.Router[atomic fn(http.OffloadRequest, String, String)(http.OffloadResponse)] = r
+    let router: atomic http.Router[atomic fn(http.OffloadRequest, Map[String])(http.OffloadResponse)] = r
 
     let srv = http.Server.new("127.0.0.1", port)
     srv.tls(tls_cert_path(), tls_key_path()) !!
     srv.http2 = true
     srv.http3 = true
     srv.handle_offload(fn(req: http.OffloadRequest) http.OffloadResponse {
-        let found = router.find(req.method, req.path) ! return http.OffloadResponse { body: "not found", status: 404 }
-        let id = found.param(req.path, "id") !? ""
-        let tag = found.param(req.path, "tag") !? ""
-        return found.handler(req, id, tag)
+        let found = router.find(req.method, req.path) ! {
+            let allowed = router.allowed_methods(req.path)
+            if allowed.length > 0 {
+                return http.OffloadResponse.new("method not allowed", 405, "text/plain", http.Headers { "Allow" => allowed.join(", ") })
+            }
+            return http.OffloadResponse { body: "not found", status: 404 }
+        }
+        let params: Map[String] = found.params(req.path)
+        return found.handler(req, params)
     })
     co offload_run_srv(srv, 1)
     time.sleep_ms(120)
@@ -321,6 +333,8 @@ test "HTTP offload: atomic Router and atomic Regex dispatch across H2 and H3" {
     assert(r2b.status == 200 && r2b.body == "alice/valk.dev")
     let r2c = c2.get(base + "/missing", http.Options { verify_tls_cert: false }) !!
     assert(r2c.status == 404)
+    let r2d = c2.get(base + "/extract", http.Options { verify_tls_cert: false }) !!
+    assert(r2d.status == 405 && (r2d.headers.get("allow") !? "") == "POST")
 
     // Test over HTTP/3
     let c3 = http.Client.new()
@@ -331,3 +345,102 @@ test "HTTP offload: atomic Router and atomic Regex dispatch across H2 and H3" {
     let r3b = c3.post(base + "/extract", "hello bob@quic.org!", http.Options { verify_tls_cert: false }) !!
     assert(r3b.status == 200 && r3b.body == "bob/quic.org")
 }
+
+#if OS == "linux" || OS == "macos"
+fn offload_outbound_worker(h1_url: String, h2_url: String, cert_path: String, idx: uint) bool {
+    if coro.current_worker_id() == 0 : return false
+
+    // Read a real file via fs.read inside `co atomic`
+    let cert_bytes = fs.read(cert_path) ! return false
+    if cert_bytes.bytes < 64 : return false
+
+    // Outbound HTTP/1.1 client inside `co atomic`
+    let c1 = http.Client.new()
+    defer c1.close()
+    let payload = json.encode(Map[String] { "idx" => idx.to_string(), "proto" => "h1" })
+    let r1 = c1.post(h1_url + "/echo", payload) ! return false
+    if r1.status != 200 : return false
+    let parsed1 = json.decode(r1.body) ! return false
+    if parsed1["idx"].string != idx.to_string() || parsed1["proto"].string != "h1" : return false
+
+    // Outbound HTTPS + HTTP/2 client inside `co atomic`
+    let c2 = http.Client.new()
+    c2.http2 = true
+    defer c2.close()
+    let r2 = c2.post(h2_url + "/echo", "{\"idx\":" + idx + ",\"proto\":\"h2\"}", http.Options { verify_tls_cert: false }) ! return false
+    if r2.status != 200 : return false
+    let parsed2 = json.decode(r2.body) ! return false
+    if parsed2["idx"].int != idx.to(int) || parsed2["proto"].string != "h2" : return false
+
+    // Outbound HTTPS + HTTP/3 client inside `co atomic`
+    let c3 = http.Client.new()
+    c3.http3 = true
+    defer c3.close()
+    let r3 = c3.post(h2_url + "/echo", "{\"idx\":" + idx + ",\"proto\":\"h3\"}", http.Options { verify_tls_cert: false }) ! return false
+    if r3.status != 200 : return false
+    let parsed3 = json.decode(r3.body) ! return false
+    if parsed3["idx"].int != idx.to(int) || parsed3["proto"].string != "h3" : return false
+
+    return true
+}
+
+test "HTTP offload: outbound http.Client (H1/H2/TLS), fs.read, and json inside co atomic and handle_offload" {
+    let h1_port: u16 = 29507
+    let h2_port: u16 = 29508
+    let gw_port: u16 = 29509
+
+    // Upstream HTTP/1.1 server
+    let up1 = http.Server.new("127.0.0.1", h1_port)
+    up1.handle(fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send(req.body, 200, "application/json")
+    })
+    co offload_run_srv(up1, 1)
+
+    // Upstream HTTPS + HTTP/2 + HTTP/3 server
+    let up2 = http.Server.new("127.0.0.1", h2_port)
+    up2.tls(tls_cert_path(), tls_key_path()) !!
+    up2.http2 = true
+    up2.http3 = true
+    up2.handle(fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send(req.body, 200, "application/json")
+    })
+    co offload_run_srv(up2, 1)
+
+    // Gateway server using handle_offload that makes an outbound H2 call to up2 + reads file via fs
+    let h1_base = "http://127.0.0.1:" + h1_port
+    let h2_base = "https://127.0.0.1:" + h2_port
+    let cert_file = tls_cert_path()
+    let gw = http.Server.new("127.0.0.1", gw_port)
+    gw.tls(cert_file, tls_key_path()) !!
+    gw.http2 = true
+    gw.handle_offload(fn(req: http.OffloadRequest) http.OffloadResponse {
+        let c = http.Client.new()
+        c.http2 = true
+        defer c.close()
+        let up = c.post(h2_base + "/echo", req.body, http.Options { verify_tls_cert: false }) ! {
+            return http.OffloadResponse { body: "upstream-err", status: 502 }
+        }
+        return http.OffloadResponse { body: "gw:" + up.body, status: up.status }
+    })
+    co offload_run_srv(gw, 1)
+
+    time.sleep_ms(140)
+    defer up1.shutdown(2000)
+    defer up2.shutdown(2000)
+    defer gw.shutdown(2000)
+
+    // 1. Direct `co atomic` fan-out calling outbound H1 + H2/TLS + fs.read + json
+    let tasks = Array[co(bool)].new(8)
+    each 0 .. 8 as idx {
+        tasks.append(co atomic offload_outbound_worker(h1_base, h2_base, cert_file, idx + 1))
+    }
+    each tasks as t : assert(await t)
+
+    // 2. Gateway `handle_offload` making outbound H2/TLS upstream calls
+    let gwc = http.Client.new()
+    gwc.http2 = true
+    defer gwc.close()
+    let gr = gwc.post("https://127.0.0.1:" + gw_port + "/proxy", "{\"ok\":true}", http.Options { verify_tls_cert: false }) !!
+    assert(gr.status == 200 && gr.body == "gw:{\"ok\":true}")
+}
+#end

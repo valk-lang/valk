@@ -99,12 +99,15 @@ class H3ClientConnection {
     watcher_armed: bool (false)
     watcher_want_write: bool (false)
     watcher_timeout_ms: uint (25)
+    inline_mode: bool (false)
 
     static fn open(quic: net.QuicClient, idle_timeout_ms: uint) SELF !HttpError {
+        let inline_mode = coro.is_in_steal_task()
         let conn = SELF {
             quic: quic,
             idle_timeout_ms: idle_timeout_ms,
-            last_activity_ms: time.mono_ms()
+            last_activity_ms: time.mono_ms(),
+            inline_mode: inline_mode
         }
         let ctrl = quic.new_stream(true) ?! {
             conn.close()
@@ -114,7 +117,7 @@ class H3ClientConnection {
         h3_write_control_settings(conn.ctrl_out_buf, 0)
         conn.flush_ctrl_out()
         quic.handle_events()
-        conn.start_reactor()
+        if !inline_mode : conn.start_reactor()
         return conn
     }
 
@@ -182,64 +185,71 @@ class H3ClientConnection {
         co this.reactor_loop()
     }
 
+    // Runs one QUIC/H3 reactor iteration; returns `(progressed, peer_closed)`.
+    fn reactor_step() (bool, bool) {
+        this.quic.handle_events()
+        this.flush_ctrl_out()
+
+        let progressed = false
+
+        // Open QUIC bidi streams for newly queued requests
+        while this.pending_streams.length > 0 && !this.closed {
+            let st = this.pending_streams.pop_first() ! break
+            if st.cancelled || st.done : continue
+            let s = this.quic.new_stream(false)
+            if !isset(s) {
+                // Stream limit reached: re-queue at front until a peer MAX_STREAMS arrives
+                this.pending_streams.prepend(st)
+                break
+            }
+            st.ssl = s
+            this.streams.append(st)
+            progressed = true
+        }
+
+        // Accept incoming server unidirectional streams (control, QPACK enc/dec)
+        while !this.closed {
+            let s = this.quic.accept_stream() ?! break
+            progressed = true
+            this.last_activity_ms = time.mono_ms()
+            @unsafe
+            let stype = net.SSL_get_stream_type(s)
+            if stype == net.SSL_STREAM_TYPE_READ {
+                this.uni_streams.append(H3UniStream { ssl: s })
+            } else {
+                net.SSL_free(s)
+            }
+        }
+
+        if this.pump_uni_streams() : progressed = true
+        if this.closed : return (progressed, true)
+        if this.pump_streams() : progressed = true
+        if this.closed : return (progressed, true)
+
+        // Detect peer-closed QUIC connection
+        let item = net.SslPollItem {
+            desc: net.BioPollDescriptor { kind: net.BIO_POLL_DESCRIPTOR_TYPE_SSL, value: this.quic.ssl.ssl.@cast(ptr) },
+            events: net.SSL_POLL_EVENT_EC | net.SSL_POLL_EVENT_ECD
+        }
+        let tv = ext.libc_timeval { tv_sec: 0, tv_usec: 0 }
+        let rcount: uint = 0
+        if net.SSL_poll(@ref(item), 1, size_of(net.SslPollItem), @ref(tv), net.SSL_POLL_FLAG_NO_HANDLE_EVENTS, @ref(rcount)) == 1
+            && rcount > 0 && (item.revents & (net.SSL_POLL_EVENT_EC | net.SSL_POLL_EVENT_ECD)) != 0 {
+            return (progressed, true)
+        }
+
+        this.quic.handle_events()
+        return (progressed, false)
+    }
+
     fn reactor_loop() {
         defer this.close()
         // Track consecutive zero-progress `wait_ms == 0` yields so idle/draining
         // QUIC connections do not busy-spin on the event loop
         let zero_wait_spins: uint = 0
         while !this.closed {
-            this.quic.handle_events()
-            this.flush_ctrl_out()
-
-            let progressed = false
-
-            // Open QUIC bidi streams for newly queued requests
-            while this.pending_streams.length > 0 && !this.closed {
-                let st = this.pending_streams.pop_first() ! break
-                if st.cancelled || st.done : continue
-                let s = this.quic.new_stream(false)
-                if !isset(s) {
-                    // Stream limit reached: re-queue at front until a peer MAX_STREAMS arrives
-                    this.pending_streams.prepend(st)
-                    break
-                }
-                st.ssl = s
-                this.streams.append(st)
-                progressed = true
-            }
-
-            // Accept incoming server unidirectional streams (control, QPACK enc/dec)
-            while !this.closed {
-                let s = this.quic.accept_stream() ?! break
-                progressed = true
-                this.last_activity_ms = time.mono_ms()
-                @unsafe
-                let stype = net.SSL_get_stream_type(s)
-                if stype == net.SSL_STREAM_TYPE_READ {
-                    this.uni_streams.append(H3UniStream { ssl: s })
-                } else {
-                    net.SSL_free(s)
-                }
-            }
-
-            if this.pump_uni_streams() : progressed = true
-            if this.closed : break
-            if this.pump_streams() : progressed = true
-            if this.closed : break
-
-            // Detect peer-closed QUIC connection
-            let item = net.SslPollItem {
-                desc: net.BioPollDescriptor { kind: net.BIO_POLL_DESCRIPTOR_TYPE_SSL, value: this.quic.ssl.ssl.@cast(ptr) },
-                events: net.SSL_POLL_EVENT_EC | net.SSL_POLL_EVENT_ECD
-            }
-            let tv = ext.libc_timeval { tv_sec: 0, tv_usec: 0 }
-            let rcount: uint = 0
-            if net.SSL_poll(@ref(item), 1, size_of(net.SslPollItem), @ref(tv), net.SSL_POLL_FLAG_NO_HANDLE_EVENTS, @ref(rcount)) == 1
-                && rcount > 0 && (item.revents & (net.SSL_POLL_EVENT_EC | net.SSL_POLL_EVENT_ECD)) != 0 {
-                break
-            }
-
-            this.quic.handle_events()
+            let progressed, peer_closed = this.reactor_step()
+            if peer_closed || this.closed : break
 
             if this.streams.length == 0 && this.pending_streams.length == 0 {
                 if this.goaway : break
@@ -625,7 +635,8 @@ class H3ClientConnection {
             let now = time.mono_ms()
             if (deadline_ms > 0 && now >= deadline_ms) || (read_deadline > 0 && now >= read_deadline) {
                 st.cancelled = true
-                this.waker.wake()
+                if this.inline_mode : this.close()
+                else : this.waker.wake()
                 throw .io(.timeout)
             }
             let wait_ms: uint = H3_CLIENT_READ_SLICE_MS
@@ -634,7 +645,20 @@ class H3ClientConnection {
             if wait_ms == 0 : wait_ms = 1
             let prev_bytes = st.body_bytes
             let prev_hdrs = st.headers_done
-            st.waker.wait(wait_ms)
+            if this.inline_mode {
+                let progressed, peer_closed = this.reactor_step()
+                if peer_closed || this.closed {
+                    this.close()
+                    break
+                }
+                if !progressed && !st.done {
+                    let qwait = this.quic.event_timeout_ms(wait_ms)
+                    if qwait == 0 : qwait = 1
+                    net.quic_await_fd(this.quic.fd, true, this.quic.write_desired(), qwait)
+                }
+            } else {
+                st.waker.wait(wait_ms)
+            }
             if st.body_bytes != prev_bytes || st.headers_done != prev_hdrs {
                 if read_timeout_ms > 0 : read_deadline = time.deadline_ms(read_timeout_ms)
             }

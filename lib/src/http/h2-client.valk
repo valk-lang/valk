@@ -6,6 +6,7 @@ use time
 use core
 use io
 use sync
+use coro
 
 value H2_CLIENT_PREFACE ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 value H2_CLIENT_WINDOW (262_144)
@@ -88,22 +89,29 @@ class H2ClientConnection {
     conn_unacked_recv: uint (0)
     last_activity_ms: uint (0)
     write_busy: bool (false)
+    inline_mode: bool (false)
     write_waiters: Array[sync.Waker] (.new())
     window_waiters: Array[sync.Waker] (.new())
 
     static fn open(con: net.TcpConnection, idle_timeout_ms: uint, write_timeout_ms: uint) SELF !HttpError {
+        let inline_mode = coro.is_in_steal_task()
         let conn = SELF {
             con: con,
             idle_timeout_ms: idle_timeout_ms,
             write_timeout_ms: write_timeout_ms,
             last_activity_ms: time.mono_ms(),
+            inline_mode: inline_mode,
         }
         conn.send_preface() ! {
             conn.close()
             throw E
         }
-        co conn.read_loop()
+        if !inline_mode : conn.start_reader()
         return conn
+    }
+
+    fn start_reader() {
+        co this.read_loop()
     }
 
     fn can_take_stream() bool {
@@ -224,6 +232,46 @@ class H2ClientConnection {
             this.recv_buf.skip(n)
         }
         this.close()
+    }
+
+    // Drives one read + frame-processing step synchronously for single-owner `co atomic` tasks.
+    // Returns 0 on progress, 1 on read timeout, 2 on error/close.
+    fn read_once(timeout_ms: uint) u8 {
+        this.process_buffered_frames() ! {
+            this.fail_all(H2_FAIL_INVALID_RESPONSE, false)
+            this.close()
+            return 2
+        }
+        if this.closed : return 2
+
+        this.con.set_timeouts(timeout_ms, this.write_timeout_ms)
+        this.recv_buf.reserve(16_393)
+        let buf = this.recv_buf.view_spare(16_393)
+        let n = this.con.read(buf) ! {
+            if this.closed : return 2
+            if E == .timeout : return 1
+            if E == .closed || E == .cancelled {
+                this.fail_all(H2_FAIL_CLOSED, true)
+                this.close()
+                return 2
+            }
+            this.fail_all(H2_FAIL_READ, true)
+            this.close()
+            return 2
+        }
+        if n == 0 {
+            this.fail_all(H2_FAIL_CLOSED, true)
+            this.close()
+            return 2
+        }
+        this.last_activity_ms = time.mono_ms()
+        this.recv_buf.skip(n)
+        this.process_buffered_frames() ! {
+            this.fail_all(H2_FAIL_INVALID_RESPONSE, false)
+            this.close()
+            return 2
+        }
+        return this.closed ? 2 : 0
     }
 
     fn process_buffered_frames() !HttpError {
@@ -597,6 +645,15 @@ class H2ClientConnection {
                 this.send_rst_stream(stream_id, 8)
                 throw E
             }
+            if this.inline_mode {
+                let step = this.read_once(wait_ms)
+                if step == 1 && !st.done {
+                    this.streams.remove(stream_id)
+                    this.send_rst_stream(stream_id, 8)
+                    throw .io(.timeout)
+                }
+                continue
+            }
             if !st.waker.wait(wait_ms) && !st.done {
                 this.streams.remove(stream_id)
                 this.send_rst_stream(stream_id, 8)
@@ -626,6 +683,11 @@ class H2ClientConnection {
         while pos < total {
             while !this.closed && !st.done && (this.send_window <= 0 || st.send_window <= 0) {
                 let wait_ms = ClientRequest.remaining_timeout(deadline_ms, write_timeout_ms) !>
+                if this.inline_mode {
+                    let step = this.read_once(wait_ms)
+                    if step == 1 && (this.send_window <= 0 || st.send_window <= 0) : throw .io(.timeout)
+                    continue
+                }
                 let waiter = sync.Waker.new() ! throw .io(.write)
                 if this.send_window <= 0 {
                     this.window_waiters.append(waiter)
