@@ -6,6 +6,7 @@ use time
 use core
 use io
 use sync
+use mem
 
 value H2_CLIENT_PREFACE ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 value H2_CLIENT_WINDOW (262_144)
@@ -49,11 +50,11 @@ class H2ClientStream {
     retryable: bool (false)
     // The peer did not process the request (REFUSED_STREAM, or past a GOAWAY's last stream)
     unprocessed: bool (false)
-    send_window_waiters: Array[sync.Waker] (.new())
+    send_window_waiters: Deque[sync.Waker] (.new())
 
     fn wake_window_waiters() {
         while this.send_window_waiters.length > 0 {
-            let w = this.send_window_waiters.pop_first() ! break
+            let w = this.send_window_waiters.pop_front() ! break
             w.wake()
         }
     }
@@ -78,18 +79,21 @@ class H2ClientConnection {
     next_stream_id: u32 (1)
     peer_settings: H2Settings (.{})
     decoder: HpackDecoder (.{})
+    decode_fields: Array[HpackField] (.new(16))
     header_block: H2HeaderBlock (.{})
     // END_STREAM of the HEADERS frame that started the current block
     header_end_stream: bool (false)
     streams: HashMap[u32, H2ClientStream] (.new())
     recv_buf: ByteBuffer (.new(16_384))
+    tx_buf: ByteBuffer (.new(512))
+    hpack_buf: ByteBuffer (.new(256))
     send_window: int (H2_CLIENT_DEFAULT_WINDOW)
     conn_receive_window: int (H2_CLIENT_WINDOW)
     conn_unacked_recv: uint (0)
     last_activity_ms: uint (0)
     write_busy: bool (false)
-    write_waiters: Array[sync.Waker] (.new())
-    window_waiters: Array[sync.Waker] (.new())
+    write_waiters: Deque[sync.Waker] (.new())
+    window_waiters: Deque[sync.Waker] (.new())
 
     static fn open(con: net.TcpConnection, idle_timeout_ms: uint, write_timeout_ms: uint) SELF !HttpError {
         let conn = SELF {
@@ -117,7 +121,7 @@ class H2ClientConnection {
                 time.sleep_ms(1)
                 continue
             }
-            this.write_waiters.append(w)
+            this.write_waiters.push_back(w)
             w.wait()
         }
         this.write_busy = true
@@ -126,14 +130,12 @@ class H2ClientConnection {
     fn unlock_write() {
         this.write_busy = false
         if this.write_waiters.length > 0 {
-            let w = this.write_waiters.pop_first() ! return
+            let w = this.write_waiters.pop_front() ! return
             w.wake()
         }
     }
 
-    fn write_bytes(data: local &[u8], timeout_ms: uint) !HttpError {
-        this.lock_write()
-        defer this.unlock_write()
+    fn write_bytes_unlocked(data: local &[u8], timeout_ms: uint) !HttpError {
         if this.closed : throw .io(.closed)
         this.con.set_timeouts(H2_CLIENT_READ_SLICE_MS, timeout_ms)
         let view = data
@@ -152,6 +154,42 @@ class H2ClientConnection {
             view = view.view(n, view.length - n)
         }
         this.last_activity_ms = time.mono_ms()
+    }
+
+    fn write_bytes(data: local &[u8], timeout_ms: uint) !HttpError {
+        this.lock_write()
+        defer this.unlock_write()
+        this.write_bytes_unlocked(data, timeout_ms) !>
+    }
+
+    fn write_frame_raw(kind: u8, flags: u8, stream_id: u32, payload: local &[u8], timeout_ms: uint) !HttpError {
+        this.lock_write()
+        defer this.unlock_write()
+        let hdr: [u8 x 9] = {
+            (payload.length >> 16).to(u8),
+            (payload.length >> 8).to(u8),
+            payload.length.to(u8),
+            kind,
+            flags,
+            (stream_id >> 24).to(u8),
+            (stream_id >> 16).to(u8),
+            (stream_id >> 8).to(u8),
+            stream_id.to(u8)
+        }
+        if payload.length == 0 {
+            this.write_bytes_unlocked(&hdr, timeout_ms) !>
+            return
+        }
+        if payload.length <= 256 {
+            let small: [u8 x 265] = @undefined
+            @unsafe
+            mem.copy_bytes(&hdr, &small, 9)
+            mem.copy_bytes(payload.data, (&small).@cast(ptr).@offset(9), payload.length)
+            this.write_bytes_unlocked(&small[0 .. 9 + payload.length], timeout_ms) !>
+            return
+        }
+        this.write_bytes_unlocked(&hdr, timeout_ms) !>
+        this.write_bytes_unlocked(payload, timeout_ms) !>
     }
 
     fn send_preface() !HttpError {
@@ -182,7 +220,7 @@ class H2ClientConnection {
 
     fn wake_window_waiters() {
         while this.window_waiters.length > 0 {
-            let w = this.window_waiters.pop_first() ! break
+            let w = this.window_waiters.pop_front() ! break
             w.wake()
         }
     }
@@ -227,43 +265,60 @@ class H2ClientConnection {
     }
 
     fn process_buffered_frames() !HttpError {
-        if this.recv_buf.length < 9 : return
-        let reader = ByteReader.new(this.recv_buf)
+        let pos: uint = 0
         while !this.closed {
-            let frame = h2_read_frame(reader, 16_384) ! {
-                if E == .incomplete : break
-                if reader.pos > 0 : this.recv_buf.clear_until(reader.pos)
+            let avail = this.recv_buf.length - pos
+            if avail < 9 : break
+            let hdr = this.recv_buf.view(pos, 9)
+            let length = (hdr.byte(0).to(uint) << 16) | (hdr.byte(1).to(uint) << 8) | hdr.byte(2).to(uint)
+            let kind = hdr.byte(3)
+            let flags = hdr.byte(4)
+            let stream = ((hdr.byte(5).to(u32) << 24) | (hdr.byte(6).to(u32) << 16) | (hdr.byte(7).to(u32) << 8) | hdr.byte(8).to(u32)) & 0x7fffffff
+            h2_frame_header(kind, flags, stream, length, 16_384) ! {
+                if pos > 0 : this.recv_buf.clear_until(pos)
                 throw .invalid_response
             }
-            this.handle_frame(frame) ! {
-                if reader.pos > 0 : this.recv_buf.clear_until(reader.pos)
+            if length > avail - 9 : break
+            let payload = this.recv_buf.view(pos + 9, length)
+            if kind == H2_DATA || kind == H2_HEADERS || kind == H2_PUSH_PROMISE {
+                h2_fragment_slice(kind, flags, payload) ! {
+                    if pos > 0 : this.recv_buf.clear_until(pos)
+                    throw .invalid_response
+                }
+            }
+            pos += 9 + length
+            this.handle_frame_raw(kind, flags, stream, payload) ! {
+                if pos > 0 : this.recv_buf.clear_until(pos)
                 throw E
             }
         }
-        if reader.pos > 0 : this.recv_buf.clear_until(reader.pos)
+        if pos > 0 : this.recv_buf.clear_until(pos)
         if this.recv_buf.length == 0 && this.recv_buf.size > 65_536 {
             this.recv_buf.shrink_capacity(16_384)
         }
     }
 
     fn handle_frame(frame: H2Frame) !HttpError {
+        this.handle_frame_raw(frame.kind, frame.flags, frame.stream, frame.payload.view()) !>
+    }
+
+    fn handle_frame_raw(kind: u8, flags: u8, stream: u32, payload: local &[u8]) !HttpError {
         // Continuation block enforcement
         if this.header_block.stream != 0 {
-            if frame.kind != H2_CONTINUATION || frame.stream != this.header_block.stream {
+            if kind != H2_CONTINUATION || stream != this.header_block.stream {
                 throw .invalid_response
             }
-        } else if frame.kind == H2_CONTINUATION {
+        } else if kind == H2_CONTINUATION {
             throw .invalid_response
         }
 
-        if frame.kind == H2_PUSH_PROMISE : throw .invalid_response
+        if kind == H2_PUSH_PROMISE : throw .invalid_response
 
-        if frame.kind == H2_SETTINGS {
-            if (frame.flags & 1) != 0 : return
+        if kind == H2_SETTINGS {
+            if (flags & 1) != 0 : return
             let start_window = this.peer_settings.initial_window_size.to(int)
             let highest: int = 0
             let pos: uint = 0
-            let payload = frame.payload.view()
             while pos < payload.length {
                 this.peer_settings.apply_raw(0, 0, payload.view(pos, 6), true) ! throw .invalid_response
                 let delta = this.peer_settings.initial_window_size.to(int) - start_window
@@ -278,34 +333,36 @@ class H2ClientConnection {
                     if delta > 0 : st.wake_window_waiters()
                 }
             }
-            let ack = ByteBuffer.new(9)
-            H2Frame { kind: H2_SETTINGS, flags: 1, stream: 0 }.encode_into(ack, 16_384) ! throw .invalid_response
-            this.write_bytes(ack.view(), this.write_timeout_ms) ! {}
+            let ack: [u8 x 9] = { 0, 0, 0, H2_SETTINGS, 1, 0, 0, 0, 0 }
+            this.write_bytes(&ack, this.write_timeout_ms) ! {}
             return
         }
 
-        if frame.kind == H2_PING {
-            if (frame.flags & 1) != 0 : return
-            let pong = ByteBuffer.new(17)
-            H2Frame { kind: H2_PING, flags: 1, stream: 0, payload: frame.payload }.encode_into(pong, 16_384) ! throw .invalid_response
-            this.write_bytes(pong.view(), this.write_timeout_ms) ! {}
+        if kind == H2_PING {
+            if (flags & 1) != 0 : return
+            let pong: [u8 x 17] = { 0, 0, 8, H2_PING, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+            let pi: uint = 0
+            while pi < 8 {
+                pong[9 + pi] = payload.byte(pi)
+                pi++
+            }
+            this.write_bytes(&pong, this.write_timeout_ms) ! {}
             return
         }
 
-        if frame.kind == H2_WINDOW_UPDATE {
-            let r = ByteReader.new(frame.payload)
-            let inc = (r.read_u32_be() & 0x7fffffff).to(int)
+        if kind == H2_WINDOW_UPDATE {
+            let inc = (h2_read_u32_be(payload, 0) & 0x7fffffff).to(int)
             if inc <= 0 : throw .invalid_response
-            if frame.stream == 0 {
+            if stream == 0 {
                 if this.send_window + inc > 0x7fffffff : throw .invalid_response
                 this.send_window += inc
                 this.wake_window_waiters()
             } else {
-                let st = this.streams.get(frame.stream) !? null
+                let st = this.streams.get(stream) !? null
                 if isset(st) {
                     if st.send_window + inc > 0x7fffffff {
-                        this.streams.remove(frame.stream)
-                        this.send_rst_stream(frame.stream, 3)
+                        this.streams.remove(stream)
+                        this.send_rst_stream(stream, 3)
                         st.fail(H2_FAIL_INVALID_RESPONSE)
                         return
                     }
@@ -316,10 +373,9 @@ class H2ClientConnection {
             return
         }
 
-        if frame.kind == H2_GOAWAY {
-            let r = ByteReader.new(frame.payload)
-            let last_stream = r.read_u32_be() & 0x7fffffff
-            let err_code = r.read_u32_be()
+        if kind == H2_GOAWAY {
+            let last_stream = h2_read_u32_be(payload, 0) & 0x7fffffff
+            let err_code = h2_read_u32_be(payload, 4)
             this.goaway = true
             let keys = Array[u32].new()
             each this.streams as st, sid : keys.append(sid)
@@ -335,25 +391,34 @@ class H2ClientConnection {
             return
         }
 
-        if frame.kind == H2_RST_STREAM {
-            let r = ByteReader.new(frame.payload)
-            let err_code = r.read_u32_be()
-            let st = this.streams.get(frame.stream) !? null
+        if kind == H2_RST_STREAM {
+            let err_code = h2_read_u32_be(payload, 0)
+            let st = this.streams.get(stream) !? null
             if isset(st) {
-                this.streams.remove(frame.stream)
+                this.streams.remove(stream)
                 // REFUSED_STREAM (7) is always safe to retry
                 st.fail(H2_FAIL_INVALID_RESPONSE, err_code == 7, err_code == 7)
             }
             return
         }
 
-        if frame.kind == H2_HEADERS || frame.kind == H2_CONTINUATION {
-            if frame.kind == H2_HEADERS && this.header_block.stream == 0 : this.header_end_stream = (frame.flags & 1) != 0
-            let block = this.header_block.accept(frame) ! throw .invalid_response
-            let stream_id = frame.stream
-            let st = this.streams.get(stream_id) !? null
-            if !isset(block) : return
-            let fields = this.decoder.decode(block) ! throw .invalid_response
+        if kind == H2_HEADERS || kind == H2_CONTINUATION {
+            let single = this.header_block.stream == 0
+            if kind == H2_HEADERS && single : this.header_end_stream = (flags & 1) != 0
+            let frag = h2_fragment_slice(kind, flags, payload) ! throw .invalid_response
+            if !this.header_block.accept_raw(kind, flags, stream, frag) ! throw .invalid_response : return
+            let fields = this.decode_fields
+            fields.clear()
+            if single {
+                this.decoder.decode_into(frag, fields) ! throw .invalid_response
+            } else {
+                this.decoder.decode_into(this.header_block.fragments.view(), fields) ! {
+                    this.header_block.fragments.clear()
+                    throw .invalid_response
+                }
+                this.header_block.fragments.clear()
+            }
+            let st = this.streams.get(stream) !? null
             if !isset(st) : return
 
             if !st.headers_done {
@@ -364,40 +429,40 @@ class H2ClientConnection {
                 let hdrs = Headers.new()
                 each fields as field {
                     if field.name.bytes == 0 || !response_header_value_is_safe(field.value) {
-                        this.fail_stream(stream_id, st, H2_FAIL_INVALID_RESPONSE)
+                        this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE)
                         return
                     }
                     if field.name == ":status" {
                         if saw_regular || status_str.bytes > 0 {
-                            this.fail_stream(stream_id, st, H2_FAIL_INVALID_RESPONSE)
+                            this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE)
                             return
                         }
                         status_str = field.value
                         continue
                     }
                     if field.name.starts_with(":") {
-                        this.fail_stream(stream_id, st, H2_FAIL_INVALID_RESPONSE)
+                        this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE)
                         return
                     }
                     saw_regular = true
                     let add = field.name.bytes + field.value.bytes + 32
                     if add > limit || size > limit - add {
-                        this.fail_stream(stream_id, st, H2_FAIL_TOO_LARGE)
+                        this.fail_stream(stream, st, H2_FAIL_TOO_LARGE)
                         return
                     }
                     size += add
                     hdrs.append(field.name, field.value)
                 }
                 if status_str.bytes != 3 {
-                    this.fail_stream(stream_id, st, H2_FAIL_INVALID_RESPONSE)
+                    this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE)
                     return
                 }
                 let code = status_str.to_uint() ! {
-                    this.fail_stream(stream_id, st, H2_FAIL_INVALID_RESPONSE)
+                    this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE)
                     return
                 }
                 if code < 100 || code > 599 {
-                    this.fail_stream(stream_id, st, H2_FAIL_INVALID_RESPONSE)
+                    this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE)
                     return
                 }
                 // Skip intermediate 1xx response headers (RFC 9110)
@@ -407,45 +472,45 @@ class H2ClientConnection {
                 st.headers_done = true
             }
             if this.header_end_stream {
-                this.streams.remove(stream_id)
+                this.streams.remove(stream)
                 this.finish_stream(st)
             }
             return
         }
 
-        if frame.kind == H2_DATA {
-            let flow_len = frame.payload.bytes
+        if kind == H2_DATA {
+            let flow_len = payload.length
             if flow_len > this.conn_receive_window.to(uint) : throw .invalid_response
             this.conn_receive_window -= flow_len.to(int)
             this.conn_unacked_recv += flow_len
 
-            let st = this.streams.get(frame.stream) !? null
+            let st = this.streams.get(stream) !? null
             if !isset(st) {
                 this.maybe_send_conn_window_update()
                 return
             }
             if !st.headers_done || flow_len > st.receive_window.to(uint) {
-                this.fail_stream(frame.stream, st, H2_FAIL_INVALID_RESPONSE, 0, true)
+                this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE, 0, true)
                 return
             }
             st.receive_window -= flow_len.to(int)
             st.unacked_recv += flow_len
 
-            let data = frame.fragment() ! {
-                this.fail_stream(frame.stream, st, H2_FAIL_INVALID_RESPONSE, 0, true)
+            let data = h2_fragment_slice(kind, flags, payload) ! {
+                this.fail_stream(stream, st, H2_FAIL_INVALID_RESPONSE, 0, true)
                 return
             }
-            if data.bytes > 0 && !st.is_head {
+            if data.length > 0 && !st.is_head {
                 let limit = st.max_body_size == 0 ? uint.$max : st.max_body_size
-                if data.bytes > limit || st.body_bytes > limit - data.bytes {
-                    this.fail_stream(frame.stream, st, H2_FAIL_TOO_LARGE, 11, true)
+                if data.length > limit || st.body_bytes > limit - data.length {
+                    this.fail_stream(stream, st, H2_FAIL_TOO_LARGE, 11, true)
                     return
                 }
-                st.body_bytes += data.bytes
+                st.body_bytes += data.length
                 let out = st.output
                 if isset(out) {
-                    io.write_all(out, data.view()) ! {
-                        this.fail_stream(frame.stream, st, H2_FAIL_WRITE, 8, true)
+                    io.write_all(out, data) ! {
+                        this.fail_stream(stream, st, H2_FAIL_WRITE, 8, true)
                         return
                     }
                 } else {
@@ -453,8 +518,8 @@ class H2ClientConnection {
                 }
             }
 
-            if (frame.flags & 1) != 0 {
-                this.streams.remove(frame.stream)
+            if (flags & 1) != 0 {
+                this.streams.remove(stream)
                 this.finish_stream(st)
             } else {
                 this.maybe_send_stream_window_update(st)
@@ -477,9 +542,12 @@ class H2ClientConnection {
     }
 
     fn send_u32_frame(kind: u8, stream_id: u32, value: u32) {
-        let buf = ByteBuffer.new(13)
-        H2Frame { kind: kind, flags: 0, stream: stream_id, payload: h2_number(value) }.encode_into(buf, 16_384) ! return
-        this.write_bytes(buf.view(), this.write_timeout_ms) ! {}
+        let buf: [u8 x 13] = {
+            0, 0, 4, kind, 0,
+            (stream_id >> 24).to(u8), (stream_id >> 16).to(u8), (stream_id >> 8).to(u8), stream_id.to(u8),
+            (value >> 24).to(u8), (value >> 16).to(u8), (value >> 8).to(u8), value.to(u8)
+        }
+        this.write_bytes(&buf, this.write_timeout_ms) ! {}
     }
 
     fn maybe_send_conn_window_update() {
@@ -540,7 +608,6 @@ class H2ClientConnection {
         }
 
         let fields = h2_build_request_fields(method, target, options) !>
-        let block = hpack_encode(fields, this.peer_settings.max_header_list_size) ! throw .invalid_request
 
         let stream_id = this.next_stream_id
         this.next_stream_id += 2
@@ -557,21 +624,17 @@ class H2ClientConnection {
         }
         this.streams.set(stream_id, st)
 
-        // Encode & write HEADERS (+ CONTINUATION if needed)
+        // Encode & write HEADERS (+ CONTINUATION if needed) under write lock reusing connection buffers
         let has_body = body.bytes > 0
         let max_frame = this.peer_settings.max_frame_size
         if max_frame < 16_384 : max_frame = 16_384
-        let head_out = ByteBuffer.new(block.bytes + 32)
-        h2_encode_header_frames(head_out, stream_id, block, !has_body, max_frame) ! {
-            this.streams.remove(stream_id)
-            throw .invalid_request
-        }
         let write_timeout = ClientRequest.remaining_timeout(deadline_ms, write_timeout_ms) ! {
             this.streams.remove(stream_id)
             throw E
         }
-        this.write_bytes(head_out.view(), write_timeout) ! {
+        this.send_header_block(stream_id, fields, !has_body, max_frame, write_timeout) ! {
             this.streams.remove(stream_id)
+            if E == .invalid_request : throw E
             let io_err = E.io_error()
             if idempotent && (io_err == .closed || io_err == .write) : return null
             throw E
@@ -620,6 +683,20 @@ class H2ClientConnection {
         return resp
     }
 
+    fn send_header_block(stream_id: u32, fields: Array[HpackField], end_stream: bool, max_frame: uint, write_timeout: uint) !HttpError {
+        this.lock_write()
+        defer this.unlock_write()
+        let hbuf = this.hpack_buf
+        hbuf.clear()
+        hpack_encode_into(fields, hbuf, this.peer_settings.max_header_list_size) ! throw .invalid_request
+        let out = this.tx_buf
+        out.clear()
+        h2_encode_header_frames_raw(out, stream_id, hbuf.view(), end_stream, max_frame) ! throw .invalid_request
+        this.write_bytes_unlocked(out.view(), write_timeout) !>
+        if hbuf.size > 65_536 : hbuf.shrink_capacity(256)
+        if out.size > 65_536 : out.shrink_capacity(512)
+    }
+
     fn send_request_body(st: H2ClientStream, body: String, deadline_ms: uint, write_timeout_ms: uint) !HttpError {
         let pos: uint = 0
         let total = body.bytes
@@ -628,9 +705,9 @@ class H2ClientConnection {
                 let wait_ms = ClientRequest.remaining_timeout(deadline_ms, write_timeout_ms) !>
                 let waiter = sync.Waker.new() ! throw .io(.write)
                 if this.send_window <= 0 {
-                    this.window_waiters.append(waiter)
+                    this.window_waiters.push_back(waiter)
                 } else {
-                    st.send_window_waiters.append(waiter)
+                    st.send_window_waiters.push_back(waiter)
                 }
                 if !waiter.wait(wait_ms) {
                     if this.send_window <= 0 || st.send_window <= 0 : throw .io(.timeout)
@@ -649,45 +726,46 @@ class H2ClientConnection {
             if chunk > avail_stream : chunk = avail_stream
 
             let end_stream = pos + chunk == total
-            let frame_buf = ByteBuffer.new(chunk + 9)
-            H2Frame {
-                kind: H2_DATA,
-                flags: end_stream ? 1 : 0,
-                stream: st.id,
-                payload: body.range(pos, chunk),
-            }.encode_into(frame_buf, max_frame) ! throw .io(.write)
-
             this.send_window -= chunk.to(int)
             st.send_window -= chunk.to(int)
             let wt = ClientRequest.remaining_timeout(deadline_ms, write_timeout_ms) !>
-            this.write_bytes(frame_buf.view(), wt) !>
+            this.write_frame_raw(H2_DATA, end_stream ? 1 : 0, st.id, body.view(pos, chunk), wt) !>
             pos += chunk
         }
     }
 }
 
-fn h2_encode_header_frames(out: ByteBuffer, stream_id: u32, block: String, end_stream: bool, max_frame: uint) !H2Error {
-    let total = block.bytes
+fn h2_read_u32_be(data: local &[u8], offset: uint) u32 $inline {
+    return (data.byte(offset).to(u32) << 24)
+        | (data.byte(offset + 1).to(u32) << 16)
+        | (data.byte(offset + 2).to(u32) << 8)
+        | data.byte(offset + 3).to(u32)
+}
+
+fn h2_write_frame_hdr(out: ByteBuffer, len: uint, kind: u8, flags: u8, stream_id: u32) $inline {
+    out.write_byte((len >> 16).to(u8))
+    out.write_byte((len >> 8).to(u8))
+    out.write_byte(len.to(u8))
+    out.write_byte(kind)
+    out.write_byte(flags)
+    out.write_u32_be(stream_id)
+}
+
+fn h2_encode_header_frames_raw(out: ByteBuffer, stream_id: u32, block: local &[u8], end_stream: bool, max_frame: uint) !H2Error {
+    if stream_id == 0 || stream_id > 0x7fffffff : throw .protocol
+    let total = block.length
     let first_end = total < max_frame ? total : max_frame
     let first_flags: u8 = end_stream ? 1 : 0
     if first_end == total : first_flags |= 4
-    H2Frame {
-        kind: H2_HEADERS,
-        flags: first_flags,
-        stream: stream_id,
-        payload: block.range(0, first_end),
-    }.encode_into(out, max_frame) !>
+    h2_write_frame_hdr(out, first_end, H2_HEADERS, first_flags, stream_id)
+    out.write(block.view(0, first_end))
     let pos = first_end
     while pos < total {
         let next = pos + max_frame
         if next > total : next = total
         let flags: u8 = next == total ? 4 : 0
-        H2Frame {
-            kind: H2_CONTINUATION,
-            flags: flags,
-            stream: stream_id,
-            payload: block.range(pos, next - pos),
-        }.encode_into(out, max_frame) !>
+        h2_write_frame_hdr(out, next - pos, H2_CONTINUATION, flags, stream_id)
+        out.write(block.view(pos, next - pos))
         pos = next
     }
 }

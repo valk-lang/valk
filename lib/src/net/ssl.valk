@@ -9,6 +9,49 @@ use ext
 #end
 
 global ca_paths: ?Array[String]
+shared default_client_ctx_lock: core.SyncMutex (core.SyncMutex.new())
+shared default_tls_client_ctx: uint (0)
+shared default_quic_client_ctx: uint (0)
+
+fn create_client_ctx(quic: bool) SSL_CTX {
+    @unsafe
+    let ctx = SSL_CTX_new(quic ? OSSL_QUIC_client_method() : TLS_client_method())
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null)
+
+    let found = false
+    let paths = Ssl.default_ca_cert_paths()
+    each paths as path {
+        if SSL_CTX_load_verify_locations(ctx, path.data_cstring, null) != 1 : continue
+        found = true
+        break
+    }
+
+    if !found {
+        SSL_CTX_set_default_verify_paths(ctx)
+        #if OS == "win"
+        trust_windows_roots(ctx)
+        #end
+    }
+    if !quic : SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_RELEASE_BUFFERS, null)
+    ERR_clear_error()
+    return ctx
+}
+
+fn get_default_client_ctx(quic: bool) SSL_CTX {
+    let existing = quic ? atomic_load(default_quic_client_ctx) : atomic_load(default_tls_client_ctx)
+    if existing != 0 : return existing.@cast(SSL_CTX)
+    default_client_ctx_lock.lock()
+    existing = quic ? atomic_load(default_quic_client_ctx) : atomic_load(default_tls_client_ctx)
+    if existing != 0 {
+        default_client_ctx_lock.unlock()
+        return existing.@cast(SSL_CTX)
+    }
+    let ctx = create_client_ctx(quic)
+    if quic : atomic_store(default_quic_client_ctx, ctx.@cast(uint))
+    else : atomic_store(default_tls_client_ctx, ctx.@cast(uint))
+    default_client_ctx_lock.unlock()
+    return ctx
+}
 
 /// A TLS protocol version, for the minimum and maximum version settings.
 + enum TlsVersion: i32 {
@@ -174,6 +217,7 @@ fn x509_subject(cert: X509) ?String {
     ~ host_set: bool (false)
     - server_context: ?atomic SslServerContext
     - owns_context: bool (true)
+    - is_quic: bool (false)
     - closed: bool (false)
     - write_blocked: bool (false)
     poll_owner: uint (0)
@@ -226,29 +270,12 @@ fn x509_subject(cert: X509) ?String {
 
     static fn new_client(quic: bool) Ssl {
         @unsafe
-        let ctx = SSL_CTX_new(quic ? OSSL_QUIC_client_method() : TLS_client_method())
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null)
-
-        let found = false
-        let ca_paths = SELF.default_ca_cert_paths()
-        each ca_paths as path {
-            if SSL_CTX_load_verify_locations(ctx, path.data_cstring, null) != 1 : continue
-            found = true
-            break
-        }
-
-        if !found {
-            SSL_CTX_set_default_verify_paths(ctx)
-            #if OS == "win"
-            trust_windows_roots(ctx)
-            #end
-        }
-        if !quic : SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_RELEASE_BUFFERS, null)
-        ERR_clear_error()
-
+        let ctx = get_default_client_ctx(quic)
         return Ssl {
             ctx: ctx
             ssl: SSL_new(ctx)
+            owns_context: false
+            is_quic: quic
         }
     }
 
@@ -298,6 +325,16 @@ fn x509_subject(cert: X509) ?String {
         let file = this.cert_file
         let dir = this.cert_dir
         if !isset(file) && !isset(dir) : return
+        // Detach from the shared default client context before mutating its CA store
+        if !this.owns_context {
+            let private_ctx = create_client_ctx(this.is_quic)
+            if SSL_ctrl(this.ssl, SSL_CTRL_SET_VERIFY_CERT_STORE, 1, SSL_CTX_get_cert_store(private_ctx)) != 1 {
+                SSL_CTX_free(private_ctx)
+                throw .ssl
+            }
+            this.ctx = private_ctx
+            this.owns_context = true
+        }
         let file_arg: ?cstring = isset(file) ? file.data_cstring : null
         let dir_arg: ?cstring = isset(dir) ? dir.data_cstring : null
         if SSL_CTX_load_verify_locations(this.ctx, file_arg, dir_arg) != 1 : throw .ssl

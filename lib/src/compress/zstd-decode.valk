@@ -134,6 +134,20 @@ struct ZstdRevBits {
 
     fn refill() $inline {
         @unsafe
+        if this.buf_bits <= 56 && this.byte_pos >= 8 {
+            if this.buf_bits == 0 {
+                this.byte_pos -= 8
+                this.buf = zstd_load_le64(this.data, this.byte_pos)
+                this.buf_bits = 64
+                return
+            }
+            let nbytes = (64 - this.buf_bits) >> 3
+            let raw = zstd_load_le64(this.data, this.byte_pos - 8)
+            this.buf = (this.buf << (nbytes * 8).to(u64)) | (raw >> ((8 - nbytes) * 8).to(u64))
+            this.byte_pos -= nbytes
+            this.buf_bits += nbytes * 8
+            return
+        }
         while this.buf_bits <= 56 && this.byte_pos > 0 {
             this.byte_pos--
             this.buf = (this.buf << 8) | this.data[this.byte_pos].to(u64)
@@ -501,6 +515,12 @@ class ZstdDecoder {
         let lit_len = this.literals.length
         let lit_pos: uint = 0
 
+        let out = this.out
+        let out_len = out.length
+        let out_cap = out.size
+        let out_ptr = out.data.@cast(*[u8])
+        let limit = this.limit
+
         let seq_i: uint = 0
         while seq_i < num_seq {
             let ll_e = this.ll_table.entries[ll_st].to(uint)
@@ -510,18 +530,21 @@ class ZstdDecoder {
             let ll_code = ll_e & 0xff
             let of_code = of_e & 0xff
             let ml_code = ml_e & 0xff
-            if ll_code > 35 || of_code > 31 || ml_code > 52 : throw .invalid_input
+            if ll_code > 35 || of_code > 31 || ml_code > 52 {
+                out.skip(out_len - out.length)
+                throw .invalid_input
+            }
 
             // Read extra bits in order: OF, ML, LL
-            let of_extra = rb.read(of_code) !>
+            let of_extra = rb.read(of_code) ! { out.skip(out_len - out.length); throw E }
             let of_val = ((1).to(uint) << of_code) + of_extra
 
             let ml_nb = zstd_ml_bits[ml_code].to(uint)
-            let ml_extra = rb.read(ml_nb) !>
+            let ml_extra = rb.read(ml_nb) ! { out.skip(out_len - out.length); throw E }
             let ml = zstd_ml_base[ml_code].to(uint) + ml_extra
 
             let ll_nb = zstd_ll_bits[ll_code].to(uint)
-            let ll_extra = rb.read(ll_nb) !>
+            let ll_extra = rb.read(ll_nb) ! { out.skip(out_len - out.length); throw E }
             let ll = zstd_ll_base[ll_code].to(uint) + ll_extra
 
             // Update FSE states for next sequence in order: LL, ML, OF
@@ -529,9 +552,9 @@ class ZstdDecoder {
                 let ll_snb = (ll_e >> 8) & 0xff
                 let ml_snb = (ml_e >> 8) & 0xff
                 let of_snb = (of_e >> 8) & 0xff
-                ll_st = (ll_e >> 16) + (rb.read(ll_snb) !>)
-                ml_st = (ml_e >> 16) + (rb.read(ml_snb) !>)
-                of_st = (of_e >> 16) + (rb.read(of_snb) !>)
+                ll_st = (ll_e >> 16) + (rb.read(ll_snb) ! { out.skip(out_len - out.length); throw E })
+                ml_st = (ml_e >> 16) + (rb.read(ml_snb) ! { out.skip(out_len - out.length); throw E })
+                of_st = (of_e >> 16) + (rb.read(of_snb) ! { out.skip(out_len - out.length); throw E })
             }
 
             // Resolve repeat offsets (RFC 8878 §3.1.1.5)
@@ -550,52 +573,72 @@ class ZstdDecoder {
                     if idx == 1 : offset = this.rep1
                     else if idx == 2 : offset = this.rep2
                     else : offset = this.rep0 - 1
-                    if offset == 0 : throw .invalid_input
+                    if offset == 0 {
+                        out.skip(out_len - out.length)
+                        throw .invalid_input
+                    }
                     if idx != 1 : this.rep2 = this.rep1
                     this.rep1 = this.rep0
                     this.rep0 = offset
                 }
             }
 
+            let seq_len = ll + ml
+            if ll > lit_len - lit_pos || seq_len > max_block_size - (out_len - block_start) {
+                out.skip(out_len - out.length)
+                throw .invalid_input
+            }
+            if seq_len > limit - out_len {
+                out.skip(out_len - out.length)
+                throw .too_large
+            }
+            let frame_produced = (out_len + ll) - frame_start
+            if offset == 0 || offset > frame_produced || offset > window_size {
+                out.skip(out_len - out.length)
+                throw .invalid_input
+            }
+
+            if out_len + seq_len > out_cap {
+                out.skip(out_len - out.length)
+                out.reserve(seq_len)
+                out_cap = out.size
+                out_ptr = out.data.@cast(*[u8])
+            }
+
             // Emit `ll` literals
-            if ll > lit_len - lit_pos : throw .invalid_input
-            if ll + ml > max_block_size - (this.out.length - block_start) : throw .invalid_input
-            if ll + ml > this.limit - this.out.length : throw .too_large
             if ll > 0 {
-                let slice = [u8]{ owner: null, data: lit_data.@offset(lit_pos), length: ll }
-                this.out.write(slice)
+                mem.copy_bytes(lit_data.@offset(lit_pos), out_ptr.@offset(out_len), ll)
                 lit_pos += ll
+                out_len += ll
             }
 
             // Emit `ml` match bytes
-            let frame_produced = this.out.length - frame_start
-            if offset == 0 || offset > frame_produced || offset > window_size : throw .invalid_input
-            this.out.reserve(ml)
-            let dst_off = this.out.length
-            let out_ptr = this.out.data.@cast(*[u8])
             if offset >= ml {
-                mem.copy_bytes(out_ptr.@offset(dst_off - offset), out_ptr.@offset(dst_off), ml)
+                mem.copy_bytes(out_ptr.@offset(out_len - offset), out_ptr.@offset(out_len), ml)
+            } else if offset == 1 {
+                out_ptr.@offset(out_len).@cast(ptr).fill_bytes(out_ptr[out_len - 1], ml)
             } else {
                 let m: uint = 0
                 while m < ml {
-                    out_ptr[dst_off + m] = out_ptr[dst_off - offset + m]
+                    out_ptr[out_len + m] = out_ptr[out_len - offset + m]
                     m++
                 }
             }
-            this.out.skip(ml)
+            out_len += ml
 
             seq_i++
         }
 
+        out.skip(out_len - out.length)
         if rb.bits_left != 0 : throw .invalid_input
 
         // Copy trailing literals
         let rem_lit = lit_len - lit_pos
         if rem_lit > 0 {
-            if rem_lit > max_block_size - (this.out.length - block_start) : throw .invalid_input
-            if rem_lit > this.limit - this.out.length : throw .too_large
+            if rem_lit > max_block_size - (out_len - block_start) : throw .invalid_input
+            if rem_lit > limit - out_len : throw .too_large
             let tail = [u8]{ owner: null, data: lit_data.@offset(lit_pos), length: rem_lit }
-            this.out.write(tail)
+            out.write(tail)
         }
     }
 

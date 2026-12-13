@@ -164,21 +164,21 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 // Ends the process with exit code `code`.
 + fn exit(code: i32) void
 // Formats floating-point `value` using format specifier `spec` (e.g. `".2f"`, `"08.2f"`, `".3e"`).
-+ fn format_float(value: f64, spec: String) String !SyntaxError
++ fn format_float(value: f64, spec: local &[u8]) String !SyntaxError
 // Formats floating-point `value` using format specifier `spec` to `out` and returns the bytes written.
-+ fn format_float_into(value: f64, spec: String, out: Writer) uint !FormatError
++ fn format_float_into(value: f64, spec: local &[u8], out: Writer) uint !FormatError
 // Formats signed integer `value` using format specifier `spec` (e.g. `"05"`, `"#06x"`, `"+>8"`).
-+ fn format_int(value: int, spec: String) String !SyntaxError
++ fn format_int(value: int, spec: local &[u8]) String !SyntaxError
 // Formats signed integer `value` using format specifier `spec` to `out` and returns the bytes written.
-+ fn format_int_into(value: int, spec: String, out: Writer) uint !FormatError
++ fn format_int_into(value: int, spec: local &[u8], out: Writer) uint !FormatError
 // Formats string `value` using format specifier `spec` (e.g. `">10"`, `"*^12"`, `".5"`).
-+ fn format_string(value: String, spec: String) String !SyntaxError
++ fn format_string(value: String, spec: local &[u8]) String !SyntaxError
 // Formats string `value` using format specifier `spec` to `out` and returns the bytes written.
-+ fn format_string_into(value: String, spec: String, out: Writer) uint !FormatError
++ fn format_string_into(value: local &[u8], spec: local &[u8], out: Writer) uint !FormatError
 // Formats unsigned integer `value` using format specifier `spec` (e.g. `"05"`, `"#08x"`, `"b"`).
-+ fn format_uint(value: uint, spec: String) String !SyntaxError
++ fn format_uint(value: uint, spec: local &[u8]) String !SyntaxError
 // Formats unsigned integer `value` using format specifier `spec` to `out` and returns the bytes written.
-+ fn format_uint_into(value: uint, spec: String, out: Writer) uint !FormatError
++ fn format_uint_into(value: uint, spec: local &[u8], out: Writer) uint !FormatError
 // Returns the value of the environment variable `var`.
 + fn getenv(var: String) String !LookupError
 // Returns the host name of this machine.
@@ -941,7 +941,6 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn get(key: K) T !LookupError
     // Looks up `key`; when it is absent, removes `remove_key` and stores `replacement` under `key` instead, without probing for `key` twice.
     + fn get_or_replace(key: K, remove_key: K, replacement: T) (T, bool) !LookupError
-    // Returns whether an entry for `key` exists.
     + fn has(key: K) bool
     // Returns whether any entry holds a value equal to `value` (a linear scan using `==`).
     + fn has_value(value: T) bool
@@ -957,7 +956,6 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn merge_in_place(map: HashMap[K, T]) void
     // Creates an empty map with room for `capacity` entries, without rehashing.
     + static fn new(capacity: uint (0)) HashMap[K, T]
-    // Removes the entry for `key`; does nothing when it is absent.
     + fn remove(key: K) void
     // Removes the entries for which `func` returns true; the rest keep their order.
     + fn remove_where(func: fn(T, K)(bool)) void
@@ -1016,7 +1014,6 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn equals(other: HashSet[T]) bool
     // Builds a set from a JSON array, converting each item with `to_type`.
     + static fn from_json_value_auto[X](value: X) HashSet[T] !LookupError
-    // Returns true when `value` is in the set.
     + fn has(value: T) bool
     // Adds `value` and returns true when it was not present yet.
     + fn insert(value: T) bool
@@ -1034,7 +1031,6 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + get length: uint
     // Creates an empty set with room for `capacity` values.
     + static fn new(capacity: uint (0)) HashSet[T]
-    // Removes `value` and returns true when it was present.
     + fn remove(value: T) bool
     // Removes the values for which `func` returns true; the rest keep their order.
     + fn remove_where(func: fn(T)(bool)) void
@@ -2391,6 +2387,8 @@ type c_long (int)
 + fn constant_time_equals(a: local &[u8], b: local &[u8]) bool
 // Decrypts `ciphertext`, as returned by `encrypt`, with the same `key`, `nonce` and `aad`.
 + fn decrypt(ciphertext: local &[u8], cipher: Cipher, key: local &[u8], nonce: local &[u8], aad: local &[u8] ("")) String !CipherError
+// Decrypts `ciphertext` into `out` and returns the plaintext length (`ciphertext.length - CIPHER_TAG_SIZE`).
++ fn decrypt_in(ciphertext: local &[u8], cipher: Cipher, key: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
 // Returns the digest size in bytes of `algorithm`.
 + fn digest_size(algorithm: HashAlgorithm) uint
 // Converts a fixed-size ECDSA signature (`r` and `s` side by side, as in JWT) into the DER form `verify` takes.
@@ -2399,6 +2397,8 @@ type c_long (int)
 + fn ecdsa_signature_to_raw(der: local &[u8], curve: Curve) String !KeyError
 // Encrypts `plaintext` with `key` and the 12-byte `nonce`, and returns the ciphertext with the 16-byte tag appended.
 + fn encrypt(plaintext: local &[u8], cipher: Cipher, key: local &[u8], nonce: local &[u8], aad: local &[u8] ("")) String !CipherError
+// Encrypts `plaintext` into `out` (ciphertext followed by the 16-byte tag) and returns the bytes written (`plaintext.length + CIPHER_TAG_SIZE`).
++ fn encrypt_in(plaintext: local &[u8], cipher: Cipher, key: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
 // Returns the raw digest of `data` as binary bytes (not text).
 + fn hash(data: local &[u8], algorithm: HashAlgorithm) String
 // Returns the digest of `data` as lowercase hex.
@@ -2463,6 +2463,8 @@ type c_long (int)
 + fn random_bytes_into(out: Writer, length: uint) uint !io:IoError
 // Encrypts `plaintext` with AES-256-GCM under the 32-byte `key` and a random nonce, and returns the nonce, ciphertext and tag together, ready for `unseal`.
 + fn seal(plaintext: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CipherError
+// Encrypts `plaintext` with AES-256-GCM and a random nonce into `out` (nonce + ciphertext + tag) and returns the bytes written (`plaintext.length + CIPHER_NONCE_SIZE + CIPHER_TAG_SIZE`).
++ fn seal_in(plaintext: local &[u8], key: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
 // Returns the SHA-1 digest of `data` as lowercase hex.
 + fn sha1_hex(data: local &[u8]) String
 // Writes the SHA-1 digest of `data` as hex into `out`; see `hash_hex_in`.
@@ -2513,11 +2515,37 @@ type c_long (int)
 + fn sha512_hex_into(data: local &[u8], out: Writer) uint !io:IoError
 // Decrypts what `seal` returned, with the same `key` and `aad`.
 + fn unseal(sealed: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CipherError
+// Decrypts what `seal` returned into `out` and returns the plaintext length.
++ fn unseal_in(sealed: local &[u8], key: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
 // Overwrites every byte of `buf` with zero in a way the compiler will not optimize away.
 + fn zero_bytes(buf: local mut &[u8]) void
 ```
 
 ## Classes for 'crypto'
+
+```js
+// A pre-keyed AEAD cipher context that reuses its key schedule across many messages.
++ class Aead {
+    // Decrypts `ciphertext` with `nonce` and `aad`.
+    + fn decrypt(ciphertext: local &[u8], nonce: local &[u8], aad: local &[u8] ("")) String !CipherError
+    // Decrypts `ciphertext` into `out` and returns the plaintext length.
+    + fn decrypt_in(ciphertext: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
+    // Encrypts `plaintext` with `nonce` and `aad`, returning ciphertext + 16-byte tag.
+    + fn encrypt(plaintext: local &[u8], nonce: local &[u8], aad: local &[u8] ("")) String !CipherError
+    // Encrypts `plaintext` into `out` and returns `plaintext.length + CIPHER_TAG_SIZE`.
+    + fn encrypt_in(plaintext: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
+    // Creates a pre-keyed AEAD instance for `cipher` and `key`.
+    + static fn new(cipher: Cipher, key: local &[u8]) Aead !CipherError
+    // Encrypts `plaintext` with a random 12-byte nonce, returning nonce + ciphertext + tag.
+    + fn seal(plaintext: local &[u8], aad: local &[u8] ("")) String !CipherError
+    // Encrypts `plaintext` with a random 12-byte nonce into `out`, returning total bytes written.
+    + fn seal_in(plaintext: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
+    // Decrypts what `seal` returned with `aad`.
+    + fn unseal(sealed: local &[u8], aad: local &[u8] ("")) String !CipherError
+    // Decrypts what `seal` returned into `out` and returns the plaintext length.
+    + fn unseal_in(sealed: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError
+}
+```
 
 ```js
 // A streaming BLAKE2b hash with a digest of 1 to 64 bytes and an optional key.
@@ -2532,6 +2560,8 @@ type c_long (int)
     + static fn hash_hex_into(data: local &[u8], out: Writer, key: ?String (null), lowercase: bool (true)) uint !CryptoError
     // Returns a BLAKE2b hasher producing `hash_size` bytes, keyed with `key` when given.
     + static fn new(hash_size: uint, key: ?String (null)) Blake2b !CryptoError
+    // Resets the hasher to its initial state (preserving its digest size and key).
+    + fn reset() void
     // Feeds more input into the hash.
     + fn update(data: local &[u8]) void
 }
@@ -2618,7 +2648,6 @@ type c_long (int)
 ```
 
 ```js
-// A streaming MD5 `Hasher`; a literal `Md5 {}` is ready for input.
 + class Md5 is Hasher, KeyedHasher {
     // Returns 64, the MD5 block size in bytes.
     + fn block_size() uint
@@ -2686,7 +2715,6 @@ type c_long (int)
 ```
 
 ```js
-// A streaming SHA-1 `Hasher`; a literal `Sha1 {}` is ready for input.
 + class Sha1 is Hasher, KeyedHasher {
     // Returns 64, the SHA-1 block size in bytes.
     + fn block_size() uint
@@ -2702,7 +2730,6 @@ type c_long (int)
 ```
 
 ```js
-// A streaming SHA-256 `Hasher`; a literal `Sha256 {}` is ready for input.
 + class Sha256 is Hasher, KeyedHasher {
     // Returns 64, the SHA-256 block size in bytes.
     + fn block_size() uint
@@ -2718,7 +2745,6 @@ type c_long (int)
 ```
 
 ```js
-// A streaming SHA-3 (FIPS 202) hash supporting SHA3-256 and SHA3-512.
 + class Sha3 is Hasher {
     // Returns the sponge block rate in bytes (136 for SHA3-256, 72 for SHA3-512).
     + fn block_size() uint
@@ -2738,7 +2764,6 @@ type c_long (int)
 ```
 
 ```js
-// A streaming SHA-512 or SHA-384 `Hasher`.
 + class Sha512 is Hasher, KeyedHasher {
     // Returns 128, the SHA-512 block size in bytes.
     + fn block_size() uint
@@ -3535,9 +3560,9 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 // Returns `code` with the value of every URL attribute whose scheme is not allowed emptied.
 + fn sanitize_url_attributes(code: String, allowed_schemes: Array[String] (.{ "http", "https", "mailto" })) String
 // Writes `sanitize_url_attributes(code, allowed_schemes)` to `out` and returns the bytes written.
-+ fn sanitize_url_attributes_into(code: String, out: Writer, allowed_schemes: Array[String] (.{ "http", "https", "mailto" })) uint !io:IoError
++ fn sanitize_url_attributes_into(code: local &[u8], out: Writer, allowed_schemes: Array[String] (.{ "http", "https", "mailto" })) uint !io:IoError
 // Returns whether a URL taken from an HTML attribute uses a scheme in `allowed_schemes`.
-+ fn url_is_allowed(url: String, allowed_schemes: Array[String] (.{ "http", "https", "mailto" })) bool
++ fn url_is_allowed(url: local &[u8], allowed_schemes: Array[String] (.{ "http", "https", "mailto" })) bool
 ```
 
 ## Classes for 'html'
@@ -3598,7 +3623,7 @@ type RequestHandler (atomic fn(Request)(Response))
 // Sends a HEAD request; see `request`.
 + fn head(url: String, options: ?Options (null)) ClientResponse !HttpError
 // Reads an HTTP date such as `Sun, 06 Nov 1994 08:49:37 GMT`.
-+ fn parse_date(text: String) DateTime !SyntaxError
++ fn parse_date(text: local &[u8]) DateTime !SyntaxError
 // Sends a PATCH request with `body`; see `post`.
 + fn patch(url: String, body: String, options: ?Options (null)) ClientResponse !HttpError
 // Sends a POST request with `body`; see `request`.
@@ -3766,7 +3791,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Creates a cookie with `name` and `value`, and the defaults of the class.
     + static fn new(name: String, value: String) Cookie
     // Reads a `Set-Cookie` field value, as a client does.
-    + static fn parse(header: String) Cookie !SyntaxError
+    + static fn parse(header: local &[u8]) Cookie !SyntaxError
     // Returns the `Set-Cookie` field value for this cookie.
     + fn to_header() String
     // Writes the `Set-Cookie` field value for this cookie to `out` and returns the bytes written.
@@ -4343,7 +4368,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // The address of the peer.
     + fn peer_address() SocketAddress !net:NetError
     // Sends a ping; the peer answers with a pong that `read` consumes.
-    + fn ping(data: String ("")) void !WebSocketError
+    + fn ping(data: local &[u8] ("")) void !WebSocketError
     // Waits for the next text or binary message.
     + fn read() WebSocketMessage !WebSocketError
     // Like `read`, but writes the payload to `out` and returns the message type.
@@ -5008,7 +5033,7 @@ alias Fd for i32
 // Returns the lowest level that is written.
 + fn level() Level
 // Returns the level named `name`: `debug`, `info`, `warn` (or `warning`) or `error`, in any case, such as from an environment variable.
-+ fn parse_level(name: String) Level !LookupError
++ fn parse_level(name: local &[u8]) Level !LookupError
 // Sets the record layout for every thread; `text` at the start.
 + fn set_format(format: Format) void
 // Sets the lowest level that is written, for every thread; `info` at the start.
@@ -5070,9 +5095,9 @@ alias Fd for i32
 
 ```js
 // Converts the markdown text `md` to an HTML fragment.
-+ fn to_html(md: String, options: ?ToHtmlOptions (null)) String
++ fn to_html(md: local &[u8], options: ?ToHtmlOptions (null)) String
 // Writes `to_html(md)` to `out` and returns the bytes written.
-+ fn to_html_into(md: String, out: Writer, options: ?ToHtmlOptions (null)) uint !io:IoError
++ fn to_html_into(md: local &[u8], out: Writer, options: ?ToHtmlOptions (null)) uint !io:IoError
 ```
 
 ## Classes for 'markdown'
@@ -5296,7 +5321,7 @@ type c_long (int)
     // Returns whether this prefix and `other` share at least one address.
     + fn overlaps(other: Cidr) bool
     // Parses a CIDR string such as `"192.168.1.0/24"` or `"2001:db8::/32"`.
-    + static fn parse(text: String) Cidr !NetError
+    + static fn parse(text: local &[u8]) Cidr !NetError
     // Formats the CIDR as `"<network>/<prefix>"`.
     + fn to_string() String
     // Writes the formatted CIDR (`"<network>/<prefix>"`) into `buf` and returns the bytes written.
@@ -5350,7 +5375,7 @@ type c_long (int)
     // True for `0.0.0.0` or `::`.
     + get is_unspecified: bool
     // Parses a numeric IPv4 (`"127.0.0.1"`) or IPv6 (`"::1"`, `"[::1]"`, `"::ffff:10.0.0.1"`) address without performing any DNS lookup.
-    + static fn parse(text: String) IpAddr !NetError
+    + static fn parse(text: local &[u8]) IpAddr !NetError
     // Returns this address as an IPv4 address if it is IPv4 or IPv4-mapped IPv6 (`::ffff:a.b.c.d`), or `null` otherwise.
     + fn to_ipv4() ?IpAddr
     // Combines this IP address with `port` into a `SocketAddress`.
@@ -5402,7 +5427,7 @@ type c_long (int)
     // Returns the IPv4 address `a.b.c.d` with `port`.
     + static fn ipv4(a: u8, b: u8, c: u8, d: u8, port: u16 (0)) SocketAddress
     // Parses a numeric host such as `"127.0.0.1"`, `"::1"` or `"[::1]"`; never does a DNS lookup.
-    + static fn parse(host: String, port: u16 (0)) SocketAddress !NetError
+    + static fn parse(host: local &[u8], port: u16 (0)) SocketAddress !NetError
     // Resolves a host name or numeric host to one address, preferring IPv4 when both exist.
     + static fn resolve(host: String, port: u16, timeout_ms: uint (5000)) SocketAddress !NetError
     // Returns the address with its port, as `"127.0.0.1:80"` or `"[::1]:80"`.
@@ -5790,11 +5815,11 @@ type c_long (int)
 
 ```js
 // Returns `text` with every regex metacharacter escaped, so the result matches `text` literally.
-+ fn escape(text: String) String
++ fn escape(text: local &[u8]) String
 // Writes `text` with every regex metacharacter escaped to `out` and returns the bytes written.
-+ fn escape_into(text: String, out: Writer) uint !io:IoError
++ fn escape_into(text: local &[u8], out: Writer) uint !io:IoError
 // Returns whether `pattern` matches anywhere in `text`, compiling the pattern on every call.
-+ fn is_match(text: String, pattern: String) bool !RegexError
++ fn is_match(text: local &[u8], pattern: String) bool !RegexError
 ```
 
 ## Classes for 'regex'
@@ -5812,9 +5837,9 @@ type c_long (int)
     // Byte offset in `text` just past the end of the whole match.
     + get end: uint
     // Returns `template` with group references replaced by the group texts of this match.
-    + fn expand(template: String) String
+    + fn expand(template: local &[u8]) String
     // Writes `template` with group references expanded to `out` and returns the bytes written.
-    + fn expand_into(template: String, out: Writer) uint !io:IoError
+    + fn expand_into(template: local &[u8], out: Writer) uint !io:IoError
     // Returns the text of group `index`.
     + fn get(index: uint) ?String
     // Returns the text of the group called `name`.
@@ -5847,21 +5872,21 @@ type c_long (int)
     // Returns the name of each group by group index, `null` for unnamed groups.
     + fn group_names() Array[?String]
     // Returns whether the pattern matches anywhere in `text`.
-    + fn is_match(text: String) bool
+    + fn is_match(text: local &[u8]) bool
     // Returns the match that begins exactly at byte offset `start`, or `null`.
     + fn match_at(text: String, start: uint (0)) ?Match
     // Compiles `pattern` with the given `flags`.
     + static fn new(pattern: String, flags: String ("")) Regex !RegexError
     // Returns `text` with the matches replaced by `replacement`, at most `limit` (0 means all).
-    + fn replace(text: String, replacement: String, limit: uint (0)) String
+    + fn replace(text: local &[u8], replacement: local &[u8], limit: uint (0)) String
     // Writes `text` with matches replaced by `replacement` to `out` and returns the bytes written.
-    + fn replace_into(text: String, replacement: String, out: Writer, limit: uint (0)) uint !io:IoError
+    + fn replace_into(text: local &[u8], replacement: local &[u8], out: Writer, limit: uint (0)) uint !io:IoError
     // Returns `text` with each match replaced by what `func` returns for it.
     + fn replace_with(text: String, func: fn(Match)(String), limit: uint (0)) String
     // Writes `text` with each match replaced by `func(m)` to `out` and returns the bytes written.
     + fn replace_with_into(text: String, func: fn(Match)(String), out: Writer, limit: uint (0)) uint !io:IoError
     // Splits `text` at the matches into at most `limit` pieces (0 means all).
-    + fn split(text: String, limit: uint (0)) Array[String]
+    + fn split(text: local &[u8], limit: uint (0)) Array[String]
 }
 ```
 
@@ -6408,11 +6433,11 @@ type Loader (fn(String)(?String))
     // Returns the most bytes `format(pattern)` can write for any date.
     + static fn format_size(pattern: String) uint
     // Parses `value` laid out by `pattern`, using the tokens of `format`.
-    + static fn from_format(value: String, pattern: String) DateTime !SyntaxError
+    + static fn from_format(value: local &[u8], pattern: String) DateTime !SyntaxError
     // Parses `value` laid out by `pattern` as wall-clock time in `zone`; see `from_format` and, for times around a daylight saving change, `new_in`. An offset in the value wins over `zone`.
-    + static fn from_format_in(value: String, pattern: String, zone: Zone) DateTime !SyntaxError
+    + static fn from_format_in(value: local &[u8], pattern: String, zone: Zone) DateTime !SyntaxError
     // Parses ISO 8601 text as written by `to_iso8601`, such as `2024-03-05T14:07:09Z`, `2024-03-05 15:07:09.25+01:00` or `2024-03-05`.
-    + static fn from_iso8601(value: String) DateTime !SyntaxError
+    + static fn from_iso8601(value: local &[u8]) DateTime !SyntaxError
     // Reads a DateTime from a JSON string in ISO 8601 form (see `from_iso8601`).
     + static fn from_json_value_auto[X](value: X) DateTime !LookupError
     // Creates a date and time from whole seconds since the Unix epoch.
@@ -6628,23 +6653,23 @@ type Loader (fn(String)(?String))
 // Writes the encoded query string for `params` to `out` and returns the bytes written.
 + fn build_query_into(params: Map[String], out: Writer) uint !io:IoError
 // Decodes `%XX` escapes and turns every `+` into a space.
-+ fn decode(str: String) String
++ fn decode(str: local &[u8]) String
 // Writes `str` decoded as `decode` does to `out` and returns the bytes written.
-+ fn decode_into(str: String, out: Writer) uint !io:IoError
++ fn decode_into(str: local &[u8], out: Writer) uint !io:IoError
 // Decodes `%XX` escapes in a URL path; unlike `decode`, a `+` stays a `+`.
-+ fn decode_path(str: String) String
++ fn decode_path(str: local &[u8]) String
 // Writes `str` decoded as `decode_path` does to `out` and returns the bytes written.
-+ fn decode_path_into(str: String, out: Writer) uint !io:IoError
++ fn decode_path_into(str: local &[u8], out: Writer) uint !io:IoError
 // Percent-encodes `str` for use in the given URL `component`.
-+ fn encode(str: String, component: Component (Component.unreserved)) String
++ fn encode(str: local &[u8], component: Component (Component.unreserved)) String
 // Writes `str` percent-encoded as `encode` does to `out` and returns the bytes written.
-+ fn encode_into(str: String, out: Writer, component: Component (Component.unreserved)) uint !io:IoError
++ fn encode_into(str: local &[u8], out: Writer, component: Component (Component.unreserved)) uint !io:IoError
 // Splits `str` into a `Url`; it never fails.
 + fn parse(str: String) Url
 // Parses a query string such as `a=1&b=x%20y` (without the leading `?`) into its parameters.
-+ fn parse_query(query: String) Map[String]
++ fn parse_query(query: local &[u8]) Map[String]
 // Parses a query string like `parse_query`, keeping every value of a repeated key in order.
-+ fn parse_query_grouped(query: String) Map[Array[String]]
++ fn parse_query_grouped(query: local &[u8]) Map[Array[String]]
 // Removes the `.` and `..` segments from a URL path, as RFC 3986 section 5.2.4 describes.
 + fn remove_dot_segments(path: String) String
 ```

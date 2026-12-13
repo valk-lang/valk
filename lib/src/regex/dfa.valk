@@ -76,7 +76,8 @@ class Dfa {
     // Per state and class: 0 unknown, else next state's row << 3 | 4 | it is an unanchored
     // start state << 1 | a match ends before the byte, a row being state × stride
     table: Array[u32] (.{})
-    lookup: HashMap[String, uint] (.{})
+    // Open-addressed table mapping (prev, seeds) -> state index + 1 (0 = empty)
+    state_buckets: Array[uint] (Array[uint]{ 0 x 64 })
     // Start states per flag, anchored and unanchored; 0 unknown
     start_cache: [uint x 8] ({ 0... })
     // Keys ((state + 1) << 32 | code point, 0 = empty) and entries like `table`'s
@@ -96,7 +97,6 @@ class Dfa {
     stack: Array[uint]
     consuming: Array[uint] (.{})
     seeds: Array[uint] (.{})
-    key: ByteBuffer (ByteBuffer.new(64))
 
     static fn new(program: Array[Inst], longest: bool) SELF {
         let dfa = SELF {
@@ -159,7 +159,11 @@ class Dfa {
         this.states.clear()
         this.start_marks.clear()
         this.table.clear()
-        this.lookup.clear()
+        let bi: uint = 0
+        while bi < this.state_buckets.length {
+            this.state_buckets[bi] = 0
+            bi++
+        }
         let i: uint = 0
         while i < 8 {
             this.start_cache[i] = 0
@@ -180,20 +184,68 @@ class Dfa {
         }
     }
 
+    fn hash_state_key(seeds: Array[uint], prev: uint) uint {
+        let h: u64 = 14695981039346656037 ^ prev.to(u64)
+        h *= 1099511628211
+        each seeds as seed {
+            h = (h ^ seed.to(u64)) * 1099511628211
+        }
+        return h.to(uint)
+    }
+
+    fn state_matches(st: DfaState, seeds: Array[uint], prev: uint) bool {
+        if st.prev != prev || st.seeds.length != seeds.length : return false
+        let i: uint = 0
+        while i < seeds.length {
+            if st.seeds[i] != seeds[i] : return false
+            i++
+        }
+        return true
+    }
+
+    fn rehash_states() {
+        let new_cap = this.state_buckets.length * 2
+        let buckets = Array[uint]{ 0 x new_cap }
+        let mask = new_cap - 1
+        let idx: uint = 1
+        while idx < this.states.length {
+            let st = this.states[idx]
+            let slot = this.hash_state_key(st.seeds, st.prev) & mask
+            while buckets[slot] != 0 : slot = (slot + 1) & mask
+            buckets[slot] = idx + 1
+            idx++
+        }
+        this.state_buckets = buckets
+    }
+
     fn state_for(seeds: Array[uint], prev: uint) uint {
         if seeds.length == 0 : return DFA_DEAD
-        let key = this.key
-        key.clear()
-        key.write_byte(prev.to(u8))
-        each seeds as seed : key.write_u32_le(seed.to(u32))
-        let text = key.to_string()
-        let found = this.lookup.get(text) !? DFA_NONE
-        if found != DFA_NONE : return found
+        let h = this.hash_state_key(seeds, prev)
+        let buckets = this.state_buckets
+        let mask = buckets.length - 1
+        let slot = h & mask
+        while true {
+            let entry = buckets[slot]
+            if entry == 0 : break
+            let idx = entry - 1
+            if this.state_matches(this.states[idx], seeds, prev) : return idx
+            slot = (slot + 1) & mask
+        }
         if this.states.length >= DFA_STATE_LIMIT {
             this.resets++
             if this.resets > DFA_RESET_LIMIT : this.failed = true
             this.reset()
             this.reset_happened = true
+            buckets = this.state_buckets
+            mask = buckets.length - 1
+            slot = h & mask
+            while buckets[slot] != 0 : slot = (slot + 1) & mask
+        } else if this.states.length * 2 >= buckets.length {
+            this.rehash_states()
+            buckets = this.state_buckets
+            mask = buckets.length - 1
+            slot = h & mask
+            while buckets[slot] != 0 : slot = (slot + 1) & mask
         }
         let index = this.states.length
         this.states.append(DfaState { seeds: seeds.copy(), prev: prev })
@@ -203,7 +255,7 @@ class Dfa {
             this.table.append(0)
             i++
         }
-        this.lookup.set(text, index)
+        buckets[slot] = index + 1
         return index
     }
 
@@ -321,9 +373,9 @@ class Dfa {
     // The end of the leftmost-first match at or after `start` (with `earliest`, the first
     // position where any match ends); DFA_NONE without a match, DFA_FAIL when the cache
     // thrashes and the VM should search instead
-    fn find_end(text: String, start: uint, anchored: bool, earliest: bool, filter: StartFilter) uint {
+    fn find_end(text: local &[u8], start: uint, anchored: bool, earliest: bool, filter: StartFilter) uint {
         if this.failed : return DFA_FAIL
-        let length = text.bytes
+        let length = text.length
         let data = text.data
         let stride = this.stride
         let pos = start
@@ -395,10 +447,10 @@ class Dfa {
     }
 
     // The first position at or after `pos` whose bytes can begin a match, or the text length
-    fn skip_ahead(text: String, pos: uint, filter: StartFilter) uint {
-        let length = text.bytes
+    fn skip_ahead(text: local &[u8], pos: uint, filter: StartFilter) uint {
+        let length = text.length
         let prefix = filter.prefix
-        if isset(prefix) : return text.index_of(prefix, pos) ! return length
+        if isset(prefix) : return bytes_index_of(text, prefix, pos) ! return length
         let data = text.data
         let skip = pos
         let pairs = filter.pairs
@@ -417,9 +469,9 @@ class Dfa {
 
     // Runs the reversed program backwards from `end`, not below `bound`, and returns the
     // start of the longest match; DFA_FAIL on invalid UTF-8 or a thrashing cache
-    fn find_start(text: String, end: uint, bound: uint) uint {
+    fn find_start(text: local &[u8], end: uint, bound: uint) uint {
         if this.failed : return DFA_FAIL
-        let length = text.bytes
+        let length = text.length
         let data = text.data
         let stride = this.stride
         let pos = end
@@ -469,8 +521,8 @@ class Dfa {
 
 // Skips 16 bytes at a time while none of them is in `few` (1 to 3 bytes); the byte loop
 // of the caller finishes the tail
-fn skip_to_first_few(text: String, pos: uint, few: Array[u8]) uint {
-    let length = text.bytes
+fn skip_to_first_few(text: local &[u8], pos: uint, few: Array[u8]) uint {
+    let length = text.length
     let a = $splat[u8x16](few[0])
     let b = $splat[u8x16](few[few.length > 1 ? 1 : 0])
     let c = $splat[u8x16](few[few.length > 2 ? 2 : 0])

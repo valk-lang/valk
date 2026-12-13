@@ -41,16 +41,21 @@ use random
 + fn dns_lookup(name: String, record_type: DnsType, server: ?String (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError {
     let host, port = resolve_dns_server(server ?? "") !>
     let txid = (random.below(65536)).to(u16)
-    let query = build_dns_query(txid, name, record_type) !>
+    let query_buf: [u8 x 280] = @undefined
+    let query_len = build_dns_query_in(&query_buf, txid, name, record_type) !>
+    let query: local &[u8] = &query_buf[0 .. query_len]
 
-    let resp = send_dns_udp(host, port, query, timeout_ms) !>
-    if resp.bytes < 12 : throw .invalid_host
-    let flags = read_u16_be(resp, 2)
+    let udp_buf: [u8 x 4096] = @undefined
+    let udp_len = send_dns_udp_in(host, port, query, &udp_buf, timeout_ms) !>
+    if udp_len < 12 : throw .invalid_host
+    let udp_resp: local &[u8] = &udp_buf[0 .. udp_len]
+    let flags = read_u16_be(udp_resp, 2)
     // TC bit (0x0200): truncated UDP response, retry over TCP
     if (flags & 0x0200) != 0 {
-        resp = send_dns_tcp(host, port, query, timeout_ms) !>
+        let tcp_resp = send_dns_tcp(host, port, query, timeout_ms) !>
+        return parse_dns_response(txid, record_type, tcp_resp) !>
     }
-    return parse_dns_response(txid, record_type, resp) !>
+    return parse_dns_response(txid, record_type, udp_resp) !>
 }
 
 /// Looks up `TXT` records for `name` and returns each record's text value.
@@ -83,11 +88,21 @@ use random
     return out
 }
 
+#if OS != "win"
+global cached_resolv_ip: String ("")
+global cached_resolv_mtime: uint (0)
+#end
+
 fn resolve_dns_server(server: String) (String, u16) !NetError {
     if server.bytes > 0 {
         return parse_host_port(server, 53) !>
     }
     #if OS != "win"
+    let info = fs.stat("/etc/resolv.conf") !? null
+    let mtime: uint = isset(info) ? info.modified_time : 0
+    if mtime != 0 && mtime == cached_resolv_mtime && cached_resolv_ip.bytes > 0 {
+        return (cached_resolv_ip, 53)
+    }
     let content = fs.read("/etc/resolv.conf") !? ""
     if content.bytes > 0 {
         each content.lines() as raw {
@@ -98,7 +113,11 @@ fn resolve_dns_server(server: String) (String, u16) !NetError {
                 let end: uint = 0
                 while end < rest.bytes && rest[end] != ' ' && rest[end] != '\t' && rest[end] != '#' : end++
                 let ip = rest.range(0, end)
-                if ip.bytes > 0 : return (ip, 53)
+                if ip.bytes > 0 {
+                    cached_resolv_ip = ip
+                    cached_resolv_mtime = mtime
+                    return (ip, 53)
+                }
             }
         }
     }
@@ -131,38 +150,41 @@ fn parse_host_port(text: String, default_port: u16) (String, u16) !NetError {
     return (host, p.to(u16))
 }
 
-fn build_dns_query(txid: u16, name: String, qtype: DnsType) String !NetError {
+fn build_dns_query_in(out: local mut &[u8], txid: u16, name: local &[u8], qtype: DnsType) uint !NetError {
     let trimmed = name
-    if trimmed.ends_with(".") : trimmed = trimmed.range(0, trimmed.bytes - 1)
-    if trimmed.bytes == 0 || trimmed.bytes > 253 : throw .invalid_host
+    if trimmed.length > 0 && trimmed[trimmed.length - 1] == '.' {
+        trimmed = trimmed.view(0, trimmed.length - 1)
+    }
+    if trimmed.length == 0 || trimmed.length > 253 : throw .invalid_host
 
-    let buf = ByteBuffer.new(64)
+    let idx: uint = 0
     // Header: ID, Flags (RD=1 -> 0x0100), QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
-    write_u16_be(buf, txid)
-    write_u16_be(buf, 0x0100)
-    write_u16_be(buf, 1)
-    write_u16_be(buf, 0)
-    write_u16_be(buf, 0)
-    write_u16_be(buf, 0)
+    idx = write_u16_be_in(out, idx, txid)
+    idx = write_u16_be_in(out, idx, 0x0100)
+    idx = write_u16_be_in(out, idx, 1)
+    idx = write_u16_be_in(out, idx, 0)
+    idx = write_u16_be_in(out, idx, 0)
+    idx = write_u16_be_in(out, idx, 0)
 
     // QNAME labels
     let pos: uint = 0
-    while pos < trimmed.bytes {
-        let dot = trimmed.index_of_byte('.', pos) !? trimmed.bytes
+    while pos < trimmed.length {
+        let dot = trimmed.index_of_byte('.', pos) !? trimmed.length
         let label_len = dot - pos
         if label_len == 0 || label_len > 63 : throw .invalid_host
-        buf.write_byte(label_len.to(u8))
-        buf.write(trimmed.view(pos, label_len))
+        out[idx++] = label_len.to(u8)
+        let k: uint = 0
+        while k < label_len : out[idx++] = trimmed[pos + k++]
         pos = dot + 1
     }
-    buf.write_byte(0)
+    out[idx++] = 0
     // QTYPE and QCLASS (IN = 1)
-    write_u16_be(buf, qtype.to(u16))
-    write_u16_be(buf, 1)
-    return buf.into_string()
+    idx = write_u16_be_in(out, idx, qtype.to(u16))
+    idx = write_u16_be_in(out, idx, 1)
+    return idx
 }
 
-fn send_dns_udp(host: String, port: u16, query: String, timeout_ms: uint) String !NetError {
+fn send_dns_udp_in(host: String, port: u16, query: local &[u8], out: local mut &[u8], timeout_ms: uint) uint !NetError {
     let client = UdpClient.new(host, port, timeout_ms) !>
     defer client.close() _
     client.read_timeout_ms = timeout_ms
@@ -171,24 +193,28 @@ fn send_dns_udp(host: String, port: u16, query: String, timeout_ms: uint) String
         if E == .timeout : throw .io(.timeout)
         throw .io(.write)
     }
-    if sent != query.bytes : throw .io(.write)
-    let buf = [u8]{ 0 x 4096 }
-    let got = client.read(buf) ! {
+    if sent != query.length : throw .io(.write)
+    let got = client.read(out) ! {
         if E == .timeout : throw .io(.timeout)
         throw .io(.read)
     }
-    return buf.view(0, got).to_string()
+    return got
 }
 
-fn send_dns_tcp(host: String, port: u16, query: String, timeout_ms: uint) String !NetError {
+fn send_dns_tcp(host: String, port: u16, query: local &[u8], timeout_ms: uint) String !NetError {
     let con = TcpConnection.new(host, port, timeout_ms) !>
     defer con.close() _
     con.read_timeout_ms = timeout_ms
     con.write_timeout_ms = timeout_ms
-    let frame = ByteBuffer.new(query.bytes + 2)
-    write_u16_be(frame, query.bytes.to(u16))
-    frame.write(query)
-    io.write_all(con, frame) ! {
+    let frame: [u8 x 282] = @undefined
+    frame[0] = (query.length >> 8).to(u8)
+    frame[1] = (query.length & 0xff).to(u8)
+    let i: uint = 0
+    while i < query.length {
+        frame[2 + i] = query[i]
+        i++
+    }
+    io.write_all(con, &frame[0 .. query.length + 2]) ! {
         if E == .timeout : throw .io(.timeout)
         throw .io(.write)
     }
@@ -207,8 +233,8 @@ fn send_dns_tcp(host: String, port: u16, query: String, timeout_ms: uint) String
     return body.to_string()
 }
 
-fn parse_dns_response(txid: u16, want_type: DnsType, msg: String) Array[DnsRecord] !NetError {
-    if msg.bytes < 12 : throw .invalid_host
+fn parse_dns_response(txid: u16, want_type: DnsType, msg: local &[u8]) Array[DnsRecord] !NetError {
+    if msg.length < 12 : throw .invalid_host
     let resp_id = read_u16_be(msg, 0)
     if resp_id != txid : throw .invalid_host
     let flags = read_u16_be(msg, 2)
@@ -220,11 +246,11 @@ fn parse_dns_response(txid: u16, want_type: DnsType, msg: String) Array[DnsRecor
     let ancount = read_u16_be(msg, 6).to(uint)
 
     let pos: uint = 12
-    // Skip questions
+    // Skip questions without allocating
     let q: uint = 0
     while q < qdcount {
-        let _, next = read_dns_name(msg, pos) !>
-        if next + 4 > msg.bytes : throw .invalid_host
+        let next = skip_dns_name(msg, pos) !>
+        if next + 4 > msg.length : throw .invalid_host
         pos = next + 4
         q++
     }
@@ -232,16 +258,18 @@ fn parse_dns_response(txid: u16, want_type: DnsType, msg: String) Array[DnsRecor
     let out = Array[DnsRecord]{}
     let a: uint = 0
     while a < ancount {
-        let rname, after_name = read_dns_name(msg, pos) !>
-        if after_name + 10 > msg.bytes : throw .invalid_host
+        let name_start = pos
+        let after_name = skip_dns_name(msg, name_start) !>
+        if after_name + 10 > msg.length : throw .invalid_host
         let rtype = read_u16_be(msg, after_name)
         let ttl = read_u32_be(msg, after_name + 4)
         let rdlen = read_u16_be(msg, after_name + 8).to(uint)
         let rdata_pos = after_name + 10
-        if rdata_pos + rdlen > msg.bytes : throw .invalid_host
+        if rdata_pos + rdlen > msg.length : throw .invalid_host
         pos = rdata_pos + rdlen
 
         if rtype == want_type.to(u16) {
+            let rname, _ = read_dns_name(msg, name_start) !>
             let rec = parse_dns_rdata(msg, rname, want_type, ttl, rdata_pos, rdlen) !>
             out.append(rec)
         }
@@ -250,7 +278,7 @@ fn parse_dns_response(txid: u16, want_type: DnsType, msg: String) Array[DnsRecor
     return out
 }
 
-fn parse_dns_rdata(msg: String, rname: String, rtype: DnsType, ttl: u32, pos: uint, len: uint) DnsRecord !NetError {
+fn parse_dns_rdata(msg: local &[u8], rname: String, rtype: DnsType, ttl: u32, pos: uint, len: uint) DnsRecord !NetError {
     if rtype == DnsType.a {
         if len != 4 : throw .invalid_host
         let ip = IpAddr.from_bytes(msg.view(pos, 4)) !>
@@ -302,29 +330,47 @@ fn parse_dns_rdata(msg: String, rname: String, rtype: DnsType, ttl: u32, pos: ui
     throw .invalid_host
 }
 
+// Skips an RFC 1035 domain name without allocating.
+fn skip_dns_name(msg: local &[u8], start: uint) uint !NetError {
+    let pos = start
+    while true {
+        if pos >= msg.length : throw .invalid_host
+        let len = msg[pos].to(uint)
+        if len == 0 : return pos + 1
+        if (len & 0xc0) == 0xc0 {
+            if pos + 1 >= msg.length : throw .invalid_host
+            return pos + 2
+        }
+        if (len & 0xc0) != 0 : throw .invalid_host
+        pos += 1 + len
+        if pos > msg.length : throw .invalid_host
+    }
+}
+
 // Decodes an RFC 1035 domain name with compression pointer support and cycle protection.
-fn read_dns_name(msg: String, start: uint) (String, uint) !NetError {
-    let out = ByteBuffer.new(64)
+fn read_dns_name(msg: local &[u8], start: uint) (String, uint) !NetError {
+    let buf: [u8 x 260] = @undefined
+    let out_len: uint = 0
     let pos = start
     let next_pos: uint = 0
     let jumped = false
     let jumps: uint = 0
 
     while true {
-        if pos >= msg.bytes : throw .invalid_host
+        if pos >= msg.length : throw .invalid_host
         let len = msg[pos].to(uint)
         if len == 0 {
             if !jumped : next_pos = pos + 1
             break
         }
         if (len & 0xc0) == 0xc0 {
-            if pos + 1 >= msg.bytes : throw .invalid_host
+            if pos + 1 >= msg.length : throw .invalid_host
             if !jumped {
                 next_pos = pos + 2
                 jumped = true
             }
             let ptr_off = ((len & 0x3f) << 8) | msg[pos + 1].to(uint)
-            if ptr_off >= msg.bytes : throw .invalid_host
+            if ptr_off >= msg.length : throw .invalid_host
             jumps++
             if jumps > 64 : throw .invalid_host
             pos = ptr_off
@@ -332,25 +378,31 @@ fn read_dns_name(msg: String, start: uint) (String, uint) !NetError {
         }
         if (len & 0xc0) != 0 : throw .invalid_host
         pos++
-        if pos + len > msg.bytes : throw .invalid_host
-        if out.length > 0 : out.write_byte('.')
-        out.write(msg.view(pos, len))
+        if pos + len > msg.length : throw .invalid_host
+        if out_len > 0 {
+            if out_len >= 255 : throw .invalid_host
+            buf[out_len++] = '.'
+        }
+        if out_len + len > 255 : throw .invalid_host
+        let k: uint = 0
+        while k < len : buf[out_len++] = msg[pos + k++]
         pos += len
-        if out.length > 255 : throw .invalid_host
     }
-    return (out.into_string(), next_pos)
+    let view: local &[u8] = &buf
+    return (view.view(0, out_len).to_string(), next_pos)
 }
 
-fn write_u16_be(buf: ByteBuffer, value: u16) {
-    buf.write_byte((value >> 8).to(u8))
-    buf.write_byte((value & 0xff).to(u8))
+fn write_u16_be_in(buf: local mut &[u8], offset: uint, value: u16) uint {
+    buf[offset] = (value >> 8).to(u8)
+    buf[offset + 1] = (value & 0xff).to(u8)
+    return offset + 2
 }
 
-fn read_u16_be(msg: String, offset: uint) u16 {
+fn read_u16_be(msg: local &[u8], offset: uint) u16 {
     return (msg[offset].to(u16) << 8) | msg[offset + 1].to(u16)
 }
 
-fn read_u32_be(msg: String, offset: uint) u32 {
+fn read_u32_be(msg: local &[u8], offset: uint) u32 {
     return (msg[offset].to(u32) << 24)
         | (msg[offset + 1].to(u32) << 16)
         | (msg[offset + 2].to(u32) << 8)

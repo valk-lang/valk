@@ -6,6 +6,7 @@ use json
 use time
 use core
 use ext
+use mem
 
 /// How important a log record is. A logger drops records below its level.
 + enum Level {
@@ -87,36 +88,24 @@ use ext
         if !this.enabled(level) : return
         let shared = this.fields
         let own = fields
-        if isset(own) && shared.length > 0 {
-            let repeats = false
-            each own as _, key : if shared.has(key) : repeats = true
-            if repeats {
-                shared = merge_fields(shared, own)
-                own = null
-            }
-        }
         let buf = this.buffer
         buf.clear()
-        let now = time.DateTime.now()
-        if this.local_time : now = now.in_zone(time.local_zone()) !? now
         if this.format == Format.json {
             buf.write("{\"time\":\"")
-            write_time(buf, now)
+            write_cached_time(buf, this.local_time)
             buf.write("\",\"level\":\"")
             buf.write(level_name(level))
             buf.write("\",\"msg\":")
             json.write_json_string(message, buf)
-            write_json_fields(buf, shared)
-            if isset(own) : write_json_fields(buf, own)
+            write_json_fields(buf, shared, own)
             buf.write("}\n")
         } else {
-            write_time(buf, now)
+            write_cached_time(buf, this.local_time)
             buf.write_byte(' ')
             buf.write(level_label(level))
             buf.write_byte(' ')
             write_text_message(buf, message)
-            write_text_fields(buf, shared)
-            if isset(own) : write_text_fields(buf, own)
+            write_text_fields(buf, shared, own)
             buf.write_byte('\n')
         }
         this.out.write(buf) ! return
@@ -326,12 +315,11 @@ fn set_output(output: uint) {
 /// case, such as from an environment variable.
 ///
 /// Throws `missing` for any other name.
-+ fn parse_level(name: String) Level !LookupError {
-    let lower = name.lower()
-    if lower == "debug" : return Level.debug
-    if lower == "info" : return Level.info
-    if lower == "warn" || lower == "warning" : return Level.warn
-    if lower == "error" : return Level.error
++ fn parse_level(name: local &[u8]) Level !LookupError {
+    if mem.ascii_equal_ignore_case(name, "debug") : return Level.debug
+    if mem.ascii_equal_ignore_case(name, "info") : return Level.info
+    if mem.ascii_equal_ignore_case(name, "warn") || mem.ascii_equal_ignore_case(name, "warning") : return Level.warn
+    if mem.ascii_equal_ignore_case(name, "error") : return Level.error
     throw .missing
 }
 
@@ -367,24 +355,72 @@ fn level_label(level: Level) String {
     return "ERROR"
 }
 
-// RFC 3339 with milliseconds: `Z` in UTC, the offset otherwise
-fn write_time(buf: ByteBuffer, now: time.DateTime) {
-    now.format_into("Y-m-d\\TH:i:s.v", buf) ! return
-    let offset = now.utc_offset()
-    if now.zone().name == "UTC" {
-        buf.write_byte('Z')
-        return
-    }
-    let value = (offset < 0 ? -offset : offset).to(uint)
-    buf.write_byte(offset < 0 ? '-' : '+')
-    write_two(buf, value / 3600)
-    buf.write_byte(':')
-    write_two(buf, value % 3600 / 60)
+// Per-thread cached RFC 3339 date/time prefix (updated at most once per second)
+class TimeFormatCache {
+    sec: int (-1)
+    local_time: bool (false)
+    prefix: [u8 x 20] ({ 0... })
+    suffix: [u8 x 6] ({ 0... })
+    suffix_len: uint (0)
 }
 
-fn write_two(buf: ByteBuffer, value: uint) {
-    buf.write_byte(('0' + value / 10).to(u8))
-    buf.write_byte(('0' + value % 10).to(u8))
+global thread_time_cache: ?TimeFormatCache (null)
+
+// RFC 3339 with milliseconds: `Z` in UTC, the offset otherwise
+fn write_cached_time(buf: ByteBuffer, local_time: bool) {
+    let cache = thread_time_cache
+    if !isset(cache) {
+        let created = TimeFormatCache {}
+        thread_time_cache = created
+        cache = created
+    }
+    let us = time.unix_us().to(int)
+    let sec = us / 1_000_000
+    let rem = us % 1_000_000
+    if rem < 0 {
+        rem += 1_000_000
+        sec -= 1
+    }
+    let ms = (rem / 1000).to(uint)
+    if sec != cache.sec || local_time != cache.local_time {
+        let dt = time.DateTime.from_unix_seconds(sec) !? time.DateTime.now()
+        if local_time : dt = dt.in_zone(time.local_zone()) !? dt
+        let tmp: [u8 x 35] = @undefined
+        let _ = dt.to_iso8601_in(&tmp)
+        // `YYYY-MM-DDTHH:MM:SS` (19 bytes) + '.'
+        let i: uint = 0
+        while i < 19 {
+            cache.prefix[i] = tmp[i]
+            i++
+        }
+        cache.prefix[19] = '.'
+        if dt.zone().name == "UTC" {
+            cache.suffix[0] = 'Z'
+            cache.suffix_len = 1
+        } else {
+            let offset = dt.utc_offset()
+            let value = (offset < 0 ? -offset : offset).to(uint)
+            let hh = value / 3600
+            let mm = value % 3600 / 60
+            cache.suffix[0] = offset < 0 ? '-' : '+'
+            cache.suffix[1] = ('0' + hh / 10).to(u8)
+            cache.suffix[2] = ('0' + hh % 10).to(u8)
+            cache.suffix[3] = ':'
+            cache.suffix[4] = ('0' + mm / 10).to(u8)
+            cache.suffix[5] = ('0' + mm % 10).to(u8)
+            cache.suffix_len = 6
+        }
+        cache.sec = sec
+        cache.local_time = local_time
+    }
+    buf.write(&cache.prefix)
+    let ms_buf: [u8 x 3] = {
+        ('0' + ms / 100).to(u8),
+        ('0' + (ms / 10) % 10).to(u8),
+        ('0' + ms % 10).to(u8)
+    }
+    buf.write(&ms_buf)
+    buf.write(&cache.suffix[0 .. cache.suffix_len])
 }
 
 // `extra` replaces fields of `base` with the same key, in their position
@@ -395,34 +431,72 @@ fn merge_fields(base: Map[Field], extra: Map[Field]) Map[Field] {
     return merged
 }
 
-fn write_json_fields(buf: ByteBuffer, fields: Map[Field]) {
-    each fields as value, key {
-        buf.write_byte(',')
-        json.write_json_string(key, buf)
-        buf.write_byte(':')
-        match value {
-            null => buf.write("null")
-            String as text => json.write_json_string(text, buf)
-            int as number => buf.write_int_ascii(number)
-            uint as number => buf.write_uint_ascii(number)
-            float as number => json.write_json_float(number, buf)
-            bool as flag => buf.write(flag ? "true" : "false")
+fn write_json_field_entry(buf: ByteBuffer, key: String, value: Field) {
+    buf.write_byte(',')
+    json.write_json_string(key, buf)
+    buf.write_byte(':')
+    match value {
+        null => buf.write("null")
+        String as text => json.write_json_string(text, buf)
+        int as number => buf.write_int_ascii(number)
+        uint as number => buf.write_uint_ascii(number)
+        float as number => json.write_json_float(number, buf)
+        bool as flag => buf.write(flag ? "true" : "false")
+    }
+}
+
+fn write_json_fields(buf: ByteBuffer, shared: Map[Field], own: ?Map[Field]) {
+    each shared as value, key {
+        if isset(own) {
+            own.get(key) -> override {
+                write_json_field_entry(buf, key, override)
+                continue
+            }
+        }
+        write_json_field_entry(buf, key, value)
+    }
+    if isset(own) {
+        let has_shared = shared.length > 0
+        each own as value, key {
+            if has_shared && shared.has(key) : continue
+            write_json_field_entry(buf, key, value)
         }
     }
 }
 
-fn write_text_fields(buf: ByteBuffer, fields: Map[Field]) {
-    each fields as value, key {
-        buf.write_byte(' ')
-        write_text_value(buf, key)
-        buf.write_byte('=')
-        match value {
-            null => buf.write("null")
-            String as text => write_text_value(buf, text)
-            int as number => buf.write(number.to_string())
-            uint as number => buf.write(number.to_string())
-            float as number => buf.write(number.to_shortest_string())
-            bool as flag => buf.write(flag ? "true" : "false")
+fn write_text_field_entry(buf: ByteBuffer, key: String, value: Field) {
+    buf.write_byte(' ')
+    write_text_value(buf, key)
+    buf.write_byte('=')
+    match value {
+        null => buf.write("null")
+        String as text => write_text_value(buf, text)
+        int as number => buf.write_int_ascii(number)
+        uint as number => buf.write_uint_ascii(number)
+        float as number => {
+            let digits: [u8 x 65] = @undefined
+            let scratch: local mut &[u8] = &digits
+            buf.write(scratch.view(0, number.to_shortest_string_in(scratch)))
+        }
+        bool as flag => buf.write(flag ? "true" : "false")
+    }
+}
+
+fn write_text_fields(buf: ByteBuffer, shared: Map[Field], own: ?Map[Field]) {
+    each shared as value, key {
+        if isset(own) {
+            own.get(key) -> override {
+                write_text_field_entry(buf, key, override)
+                continue
+            }
+        }
+        write_text_field_entry(buf, key, value)
+    }
+    if isset(own) {
+        let has_shared = shared.length > 0
+        each own as value, key {
+            if has_shared && shared.has(key) : continue
+            write_text_field_entry(buf, key, value)
         }
     }
 }
@@ -430,14 +504,23 @@ fn write_text_fields(buf: ByteBuffer, fields: Map[Field]) {
 // The message as is, except that line breaks and other control characters but tab are
 // escaped: a record is one line and cannot carry terminal escape sequences
 fn write_text_message(buf: ByteBuffer, message: String) {
+    let len = message.bytes
+    let run_start: uint = 0
     let i: uint = 0
-    while i < message.bytes {
-        let ch = message.get(i++)
+    while i < len {
+        let ch = message.get(i)
+        if ch >= ' ' && ch != 127 || ch == '\t' {
+            i++
+            continue
+        }
+        if i > run_start : buf.write(message.view(run_start, i - run_start))
         if ch == '\n' : buf.write("\\n")
         else if ch == '\r' : buf.write("\\r")
-        else if (ch < ' ' && ch != '\t') || ch == 127 : write_text_control(buf, ch)
-        else : buf.write_byte(ch)
+        else : write_text_control(buf, ch)
+        i++
+        run_start = i
     }
+    if len > run_start : buf.write(message.view(run_start, len - run_start))
 }
 
 fn write_text_control(buf: ByteBuffer, ch: u8) {
@@ -449,27 +532,40 @@ fn write_text_control(buf: ByteBuffer, ch: u8) {
 // A field text: bare when it holds no space, quote, `=` or control character, quoted with
 // escapes otherwise
 fn write_text_value(buf: ByteBuffer, text: String) {
-    let plain = text.bytes > 0
+    let len = text.bytes
+    let plain = len > 0
     let i: uint = 0
-    while i < text.bytes && plain {
-        let ch = text.get(i++)
-        if ch <= ' ' || ch == '"' || ch == '=' || ch == '\\' || ch == 127 : plain = false
+    while i < len {
+        let ch = text.get(i)
+        if ch <= ' ' || ch == '"' || ch == '=' || ch == '\\' || ch == 127 {
+            plain = false
+            break
+        }
+        i++
     }
     if plain {
         buf.write(text)
         return
     }
     buf.write_byte('"')
+    let run_start: uint = 0
     i = 0
-    while i < text.bytes {
-        let ch = text.get(i++)
+    while i < len {
+        let ch = text.get(i)
+        if ch >= ' ' && ch != '"' && ch != '\\' && ch != 127 {
+            i++
+            continue
+        }
+        if i > run_start : buf.write(text.view(run_start, i - run_start))
         if ch == '"' : buf.write("\\\"")
         else if ch == '\\' : buf.write("\\\\")
         else if ch == '\n' : buf.write("\\n")
         else if ch == '\r' : buf.write("\\r")
         else if ch == '\t' : buf.write("\\t")
-        else if ch < ' ' || ch == 127 : write_text_control(buf, ch)
-        else : buf.write_byte(ch)
+        else : write_text_control(buf, ch)
+        i++
+        run_start = i
     }
+    if len > run_start : buf.write(text.view(run_start, len - run_start))
     buf.write_byte('"')
 }

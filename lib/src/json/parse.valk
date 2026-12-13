@@ -2,6 +2,7 @@
 
 use core
 use mem
+use time
 
 struct ParsedKey {
     start: uint
@@ -174,8 +175,8 @@ local struct Parser[S] {
 
     - fn parse_typed[T](lazy_marker: bool) T !DecodeError {
         #if T.$is_nullable
-        let value = this.parse_value() !>
-        return value.to_type[T]() ! throw .wrong_type("JSON value has the wrong type", this.index, 0)
+        if this.skip_null() : return null
+        return this.parse_typed[T.$nonnull](lazy_marker) !>
         #elif T.$is_type_of(Value)
         return this.parse_value() !>
         #elif T.$is_enum && T.$is_integer
@@ -192,7 +193,7 @@ local struct Parser[S] {
         if (ch < '0' || ch > '9') && ch != '-' : throw .wrong_type("Expected JSON integer", this.index, ch)
         let parsed = this.scan_number() !>
         if parsed.is_float {
-            let float_number = this.view(parsed.start, parsed.bytes).to_float() !? 0.5
+            let float_number = this.parsed_float(parsed) ?! throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
             let whole = whole_float(float_number) ?! throw .wrong_type("Expected JSON integer, got a float that is not whole", this.index, 0)
             #if T.$is_signed
             if !integer_fits[T](whole) : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
@@ -202,15 +203,25 @@ local struct Parser[S] {
             return whole.to(T)
         }
         #if T.$is_signed
-        let number_view = this.view(parsed.start, parsed.bytes)
-        if !integer_in_range(number_view) : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
-        let number = number_view.to_int() ! throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
+        if !parsed.exact : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
+        let number: int = 0
+        if !parsed.negative {
+            if parsed.digits > 9223372036854775807 : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
+            number = parsed.digits.to(int)
+        } else {
+            if parsed.digits > 9223372036854775808 : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
+            number = (0.to(u64) - parsed.digits).to(int)
+        }
         if !integer_fits[T](number) : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
         return number.to(T)
         #else
-        let number_view = this.view(parsed.start, parsed.bytes)
-        if number_view[0] == '-' : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
-        let number = number_view.to_uint() ! throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
+        if parsed.negative : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
+        let number: uint = 0
+        if parsed.exact {
+            number = parsed.digits.to(uint)
+        } else {
+            number = this.view(parsed.start, parsed.bytes).to_uint() ! throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
+        }
         if !uint_fits[T](number) : throw .wrong_type("JSON integer is outside the target type's range", this.index, 0)
         return number.to(T)
         #end
@@ -421,10 +432,28 @@ local struct Parser[S] {
                 this.index = i + 1
                 return
             }
-            if ch < 32 || ch == '\\' || ch >= 0x80 {
-                this.index = start
-                this.read_string() !>
-                return
+            if ch < 32 : throw .invalid("Unescaped control character in JSON string", i + 1, ch)
+            if ch == '\\' {
+                i++
+                if i >= limit : throw .invalid("Unexpected EOF", limit, 0)
+                let esc = bytes[i]
+                if esc == 'u' {
+                    this.index = i + 1
+                    this.read_hex4() !>
+                    i = this.index
+                    continue
+                }
+                if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                    i++
+                    continue
+                }
+                throw .invalid("Invalid JSON string escape", i + 1, esc)
+            }
+            if ch >= 0x80 {
+                let seq = utf8_sequence_bytes[S](this.source, limit, i)
+                if seq == 0 : throw .invalid("Invalid UTF-8 in JSON string", i, ch)
+                i += seq
+                continue
             }
             i++
             if i - start == 16 {
@@ -534,6 +563,128 @@ local struct Parser[S] {
             this.add_entry() !>
             count++
             result.append(this.parse_typed_type[T]() !>)
+        }
+        this.leave_container()
+        return result
+    }
+
+    - fn parse_typed_map[V]() HashMap[String, V] !DecodeError {
+        this.expect_typed('{', "Expected JSON object") !>
+        this.enter_container() !>
+        let result = HashMap[String, V].new()
+        let count = 0
+        while true {
+            this.skip_whitespace()
+            let ch = this.get(this.index++)
+            if ch == '}' : break
+            if count > 0 {
+                if ch != ',' : throw .parse(.invalid("Missing object comma", this.index, ch))
+                this.skip_whitespace()
+                ch = this.get(this.index++)
+            }
+            this.add_entry() !>
+            count++
+            if ch != '"' : throw .parse(.invalid("Invalid JSON object syntax", this.index, ch))
+            let key = this.read_object_key() !>
+            this.expect(':') !>
+            result.set(key, this.parse_typed_type[V]() !>)
+        }
+        this.leave_container()
+        return result
+    }
+
+    - fn parse_typed_int_map[K, V]() HashMap[K, V] !DecodeError {
+        this.expect_typed('{', "Expected JSON object") !>
+        this.enter_container() !>
+        let result = HashMap[K, V].new()
+        let count = 0
+        while true {
+            this.skip_whitespace()
+            let ch = this.get(this.index++)
+            if ch == '}' : break
+            if count > 0 {
+                if ch != ',' : throw .parse(.invalid("Missing object comma", this.index, ch))
+                this.skip_whitespace()
+                ch = this.get(this.index++)
+            }
+            this.add_entry() !>
+            count++
+            if ch != '"' : throw .parse(.invalid("Invalid JSON object syntax", this.index, ch))
+            let key_str = this.read_object_key() !>
+            let key = key_str.to(K) ! throw .wrong_type("JSON object key is not a valid integer", this.index, 0)
+            this.expect(':') !>
+            result.set(key, this.parse_typed_type[V]() !>)
+        }
+        this.leave_container()
+        return result
+    }
+
+    - fn parse_typed_flat_map[V]() FlatMap[String, V] !DecodeError {
+        this.expect_typed('{', "Expected JSON object") !>
+        this.enter_container() !>
+        let result = FlatMap[String, V].new()
+        let count = 0
+        while true {
+            this.skip_whitespace()
+            let ch = this.get(this.index++)
+            if ch == '}' : break
+            if count > 0 {
+                if ch != ',' : throw .parse(.invalid("Missing object comma", this.index, ch))
+                this.skip_whitespace()
+                ch = this.get(this.index++)
+            }
+            this.add_entry() !>
+            count++
+            if ch != '"' : throw .parse(.invalid("Invalid JSON object syntax", this.index, ch))
+            let key = this.read_object_key() !>
+            this.expect(':') !>
+            result.set(key, this.parse_typed_type[V]() !>)
+        }
+        this.leave_container()
+        return result
+    }
+
+    - fn parse_typed_set[T]() HashSet[T] !DecodeError {
+        this.expect_typed('[', "Expected JSON array") !>
+        this.enter_container() !>
+        let result = HashSet[T].new()
+        let count = 0
+        while true {
+            this.skip_whitespace()
+            let ch = this.get(this.index++)
+            if ch == ']' : break
+            if count > 0 {
+                if ch != ',' : throw .parse(.invalid("Missing array comma", this.index, ch))
+                this.skip_whitespace()
+            } else {
+                this.index--
+            }
+            this.add_entry() !>
+            count++
+            result.add(this.parse_typed_type[T]() !>)
+        }
+        this.leave_container()
+        return result
+    }
+
+    - fn parse_typed_deque[T]() Deque[T] !DecodeError {
+        this.expect_typed('[', "Expected JSON array") !>
+        this.enter_container() !>
+        let result = Deque[T].new()
+        let count = 0
+        while true {
+            this.skip_whitespace()
+            let ch = this.get(this.index++)
+            if ch == ']' : break
+            if count > 0 {
+                if ch != ',' : throw .parse(.invalid("Missing array comma", this.index, ch))
+                this.skip_whitespace()
+            } else {
+                this.index--
+            }
+            this.add_entry() !>
+            count++
+            result.push_back(this.parse_typed_type[T]() !>)
         }
         this.leave_container()
         return result
@@ -911,6 +1062,45 @@ local struct Parser[S] {
 extend Array[JSON_ITEM] {
     - static fn from_json_parser_auto[P](parser: local mut &P, lazy_marker: $X) SELF !DecodeError {
         return parser.parse_typed_array[JSON_ITEM]() !>
+    }
+}
+
+extend HashMap[JSON_MAP_KEY, JSON_MAP_VALUE] {
+    #if JSON_MAP_KEY.$is_type_of(String)
+    - static fn from_json_parser_auto[P](parser: local mut &P, lazy_marker: $X) SELF !DecodeError {
+        return parser.parse_typed_map[JSON_MAP_VALUE]() !>
+    }
+    #elif JSON_MAP_KEY.$is_integer && !JSON_MAP_KEY.$is_enum
+    - static fn from_json_parser_auto[P](parser: local mut &P, lazy_marker: $X) SELF !DecodeError {
+        return parser.parse_typed_int_map[JSON_MAP_KEY, JSON_MAP_VALUE]() !>
+    }
+    #end
+}
+
+extend FlatMap[JSON_FLAT_KEY, JSON_FLAT_VALUE] {
+    #if JSON_FLAT_KEY.$is_type_of(String)
+    - static fn from_json_parser_auto[P](parser: local mut &P, lazy_marker: $X) SELF !DecodeError {
+        return parser.parse_typed_flat_map[JSON_FLAT_VALUE]() !>
+    }
+    #end
+}
+
+extend HashSet[JSON_SET_ITEM] {
+    - static fn from_json_parser_auto[P](parser: local mut &P, lazy_marker: $X) SELF !DecodeError {
+        return parser.parse_typed_set[JSON_SET_ITEM]() !>
+    }
+}
+
+extend Deque[JSON_DEQUE_ITEM] {
+    - static fn from_json_parser_auto[P](parser: local mut &P, lazy_marker: $X) SELF !DecodeError {
+        return parser.parse_typed_deque[JSON_DEQUE_ITEM]() !>
+    }
+}
+
+extend time.DateTime {
+    - static fn from_json_parser_auto[P](parser: local mut &P, lazy_marker: $X) SELF !DecodeError {
+        let text = parser.parse_typed_type[String]() !>
+        return SELF.from_iso8601(text) ! throw .wrong_type("Expected ISO 8601 date-time string", parser.index, 0)
     }
 }
 

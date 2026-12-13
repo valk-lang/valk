@@ -29,6 +29,8 @@ class H3UniStream {
     }
 }
 
+global h3_client_decode_fields: Array[HpackField] (.new(16))
+
 class H3ClientStream {
     ssl: ?net.OSSL (null)
     waker: sync.Waker (.{})
@@ -376,7 +378,6 @@ class H3ClientConnection {
     fn pump_streams() bool {
         let progressed = false
         let i: uint = 0
-        let scratch: [u8 x 16_384] = @undefined
         while i < this.streams.length {
             let st = this.streams[i]
             let s = st.ssl
@@ -424,17 +425,17 @@ class H3ClientConnection {
                 }
             }
 
-            // Read response bytes
+            // Read response bytes directly into st.recv_buf spare capacity
             if !st.done {
                 @unsafe
                 while !st.done {
+                    st.recv_buf.reserve(H3_READ_CHUNK)
                     let nread: uint = 0
-                    let ok = net.SSL_read_ex(s, @ref(scratch).@cast(ptr), H3_READ_CHUNK, @ref(nread).@cast(ptr))
+                    let ok = net.SSL_read_ex(s, st.recv_buf.data.@offset(st.recv_buf.length), H3_READ_CHUNK, @ref(nread).@cast(ptr))
                     if ok == 1 && nread > 0 {
                         progressed = true
                         this.last_activity_ms = time.mono_ms()
-                        let view: local &[u8] = &scratch
-                        st.recv_buf.write(view.view(0, nread))
+                        st.recv_buf.skip(nread)
                         this.parse_response_frames(st)
                         continue
                     }
@@ -503,19 +504,36 @@ class H3ClientConnection {
             st.frame_remaining -= take.to(u64)
 
             if st.frame_type == H3_FRAME_HEADERS {
-                let hbuf = st.headers_buf ?? <{
-                    let b = ByteBuffer.new(take < 256 ? 256 : take)
-                    st.headers_buf = b
-                    return b
-                }
-                hbuf.write(chunk)
-                if st.frame_remaining == 0 {
+                let existing_hbuf = st.headers_buf
+                let ready = false
+                let fields = h3_client_decode_fields
+                if !isset(existing_hbuf) && st.frame_remaining == 0 {
                     st.frame_in_progress = false
-                    let fields = qpack_decode(hbuf.view(0, hbuf.length), st.max_header_size) ! {
+                    fields.clear()
+                    qpack_decode_into(chunk, st.max_header_size, fields) ! {
                         st.fail(E == .limit ? H2_FAIL_TOO_LARGE : H2_FAIL_INVALID_RESPONSE, false)
                         return
                     }
-                    hbuf.clear()
+                    ready = true
+                } else {
+                    let hbuf = existing_hbuf ?? <{
+                        let b = ByteBuffer.new(take < 256 ? 256 : take)
+                        st.headers_buf = b
+                        return b
+                    }
+                    hbuf.write(chunk)
+                    if st.frame_remaining == 0 {
+                        st.frame_in_progress = false
+                        fields.clear()
+                        qpack_decode_into(hbuf.view(0, hbuf.length), st.max_header_size, fields) ! {
+                            st.fail(E == .limit ? H2_FAIL_TOO_LARGE : H2_FAIL_INVALID_RESPONSE, false)
+                            return
+                        }
+                        hbuf.clear()
+                        ready = true
+                    }
+                }
+                if ready {
                     if !st.headers_done {
                         let status: u16 = 0
                         let saw_regular = false

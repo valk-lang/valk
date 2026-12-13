@@ -17,6 +17,80 @@
 // Bytes per EVP update: its lengths are 32-bit
 value CIPHER_CHUNK (1 << 30)
 
+#if OS != "wasm"
+class CipherCtxHolder {
+    ctx: ?EVP_CIPHER_CTX (null)
+
+    fn gc_free() {
+        @unsafe
+        let c = this.ctx
+        if isset(c) {
+            this.ctx = null
+            EVP_CIPHER_CTX_free(c)
+        }
+    }
+}
+
+global thread_cipher_holder: ?CipherCtxHolder (null)
+
+fn get_thread_cipher_ctx() EVP_CIPHER_CTX !CipherError {
+    @unsafe
+    let holder = thread_cipher_holder
+    if !isset(holder) {
+        let made = CipherCtxHolder {}
+        thread_cipher_holder = made
+        holder = made
+    }
+    let ctx = holder.ctx
+    if isset(ctx) {
+        if EVP_CIPHER_CTX_reset(ctx) == 1 : return ctx
+        EVP_CIPHER_CTX_free(ctx)
+        holder.ctx = null
+    }
+    let fresh = EVP_CIPHER_CTX_new() ?! throw .failed
+    holder.ctx = fresh
+    return fresh
+}
+
+fn aead_encrypt_raw(ctx: EVP_CIPHER_CTX, out_ptr: ptr, plaintext: local &[u8], cipher: Cipher, key: local &[u8], nonce: local &[u8], aad: local &[u8]) !CipherError {
+    @unsafe
+    let final_length: i32 = 0
+    let ok = EVP_EncryptInit_ex(ctx, cipher_method(cipher), null, null, null) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, CIPHER_NONCE_SIZE, null) == 1
+        && EVP_EncryptInit_ex(ctx, null, null, key.data, nonce.data) == 1
+        && cipher_update(ctx, true, null, aad)
+        && cipher_update(ctx, true, out_ptr, plaintext)
+        && EVP_EncryptFinal_ex(ctx, out_ptr + plaintext.length, @ref(final_length)) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, CIPHER_TAG_SIZE, out_ptr + plaintext.length) == 1
+    if !ok {
+        ERR_clear_error()
+        throw .failed
+    }
+}
+
+fn aead_decrypt_raw(ctx: EVP_CIPHER_CTX, out_ptr: ptr, ciphertext: local &[u8], length: uint, cipher: Cipher, key: local &[u8], nonce: local &[u8], aad: local &[u8]) !CipherError {
+    @unsafe
+    let ok = EVP_DecryptInit_ex(ctx, cipher_method(cipher), null, null, null) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, CIPHER_NONCE_SIZE, null) == 1
+        && EVP_DecryptInit_ex(ctx, null, null, key.data, nonce.data) == 1
+        && cipher_update(ctx, false, null, aad)
+        && cipher_update(ctx, false, out_ptr, ciphertext.view(0, length))
+        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, CIPHER_TAG_SIZE, ciphertext.data + length) == 1
+    if !ok {
+        if length > 0 : OPENSSL_cleanse(out_ptr, length)
+        ERR_clear_error()
+        throw .failed
+    }
+    let final_length: i32 = 0
+    let authentic = EVP_DecryptFinal_ex(ctx, out_ptr + length, @ref(final_length)) == 1
+    if !authentic {
+        if length > 0 : OPENSSL_cleanse(out_ptr, length)
+        ERR_clear_error()
+        throw .auth
+    }
+}
+#end
+
 /// Returns the key size in bytes that `cipher` takes: 16 for AES-128-GCM, 32 for the others.
 + fn cipher_key_size(cipher: Cipher) uint {
     if cipher == Cipher.aes_128_gcm : return 16
@@ -36,22 +110,28 @@ value CIPHER_CHUNK (1 << 30)
     #end
     @unsafe
     check_cipher_input(cipher, key, nonce) !>
-    let ctx = EVP_CIPHER_CTX_new() ?! throw .failed
+    let ctx = get_thread_cipher_ctx() !>
     let result = String.alloc(plaintext.length + CIPHER_TAG_SIZE)
-    let final_length: i32 = 0
-    let ok = EVP_EncryptInit_ex(ctx, cipher_method(cipher), null, null, null) == 1
-        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, CIPHER_NONCE_SIZE, null) == 1
-        && EVP_EncryptInit_ex(ctx, null, null, key.data, nonce.data) == 1
-        && cipher_update(ctx, true, null, aad)
-        && cipher_update(ctx, true, result.data, plaintext)
-        && EVP_EncryptFinal_ex(ctx, result.data + plaintext.length, @ref(final_length)) == 1
-        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, CIPHER_TAG_SIZE, result.data + plaintext.length) == 1
-    EVP_CIPHER_CTX_free(ctx)
-    if !ok {
-        ERR_clear_error()
-        throw .failed
-    }
+    aead_encrypt_raw(ctx, result.data, plaintext, cipher, key, nonce, aad) !>
     return result
+}
+
+/// Encrypts `plaintext` into `out` (ciphertext followed by the 16-byte tag) and returns the
+/// bytes written (`plaintext.length + CIPHER_TAG_SIZE`).
+///
+/// `out` must hold at least `plaintext.length + CIPHER_TAG_SIZE` bytes; a shorter buffer
+/// panics. Throws `invalid_input` when the key or nonce has the wrong size.
++ fn encrypt_in(plaintext: local &[u8], cipher: Cipher, key: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+    #if OS == "wasm"
+    #error "valk.crypto.encrypt_in requires OpenSSL and is not supported on wasm"
+    #end
+    @unsafe
+    check_cipher_input(cipher, key, nonce) !>
+    let needed = plaintext.length + CIPHER_TAG_SIZE
+    crypto_room(out, needed, "encrypt_in")
+    let ctx = get_thread_cipher_ctx() !>
+    aead_encrypt_raw(ctx, out.data, plaintext, cipher, key, nonce, aad) !>
+    return needed
 }
 
 /// Decrypts `ciphertext`, as returned by `encrypt`, with the same `key`, `nonce` and `aad`.
@@ -67,27 +147,29 @@ value CIPHER_CHUNK (1 << 30)
     check_cipher_input(cipher, key, nonce) !>
     if ciphertext.length < CIPHER_TAG_SIZE : throw .auth
     let length = ciphertext.length - CIPHER_TAG_SIZE
-    let ctx = EVP_CIPHER_CTX_new() ?! throw .failed
+    let ctx = get_thread_cipher_ctx() !>
     let result = String.alloc(length)
-    let ok = EVP_DecryptInit_ex(ctx, cipher_method(cipher), null, null, null) == 1
-        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, CIPHER_NONCE_SIZE, null) == 1
-        && EVP_DecryptInit_ex(ctx, null, null, key.data, nonce.data) == 1
-        && cipher_update(ctx, false, null, aad)
-        && cipher_update(ctx, false, result.data, ciphertext.view(0, length))
-        && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, CIPHER_TAG_SIZE, ciphertext.data + length) == 1
-    if !ok {
-        EVP_CIPHER_CTX_free(ctx)
-        ERR_clear_error()
-        throw .failed
-    }
-    let final_length: i32 = 0
-    let authentic = EVP_DecryptFinal_ex(ctx, result.data + length, @ref(final_length)) == 1
-    EVP_CIPHER_CTX_free(ctx)
-    if !authentic {
-        ERR_clear_error()
-        throw .auth
-    }
+    aead_decrypt_raw(ctx, result.data, ciphertext, length, cipher, key, nonce, aad) !>
     return result
+}
+
+/// Decrypts `ciphertext` into `out` and returns the plaintext length (`ciphertext.length - CIPHER_TAG_SIZE`).
+///
+/// `out` must hold at least `ciphertext.length - CIPHER_TAG_SIZE` bytes; a shorter buffer
+/// panics. Throws `auth` when the tag does not match (clearing `out` on failure), and
+/// `invalid_input` when the key or nonce has the wrong size.
++ fn decrypt_in(ciphertext: local &[u8], cipher: Cipher, key: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+    #if OS == "wasm"
+    #error "valk.crypto.decrypt_in requires OpenSSL and is not supported on wasm"
+    #end
+    @unsafe
+    check_cipher_input(cipher, key, nonce) !>
+    if ciphertext.length < CIPHER_TAG_SIZE : throw .auth
+    let length = ciphertext.length - CIPHER_TAG_SIZE
+    crypto_room(out, length, "decrypt_in")
+    let ctx = get_thread_cipher_ctx() !>
+    aead_decrypt_raw(ctx, out.data, ciphertext, length, cipher, key, nonce, aad) !>
+    return length
 }
 
 /// Encrypts `plaintext` with AES-256-GCM under the 32-byte `key` and a random nonce, and
@@ -97,9 +179,35 @@ value CIPHER_CHUNK (1 << 30)
 /// seal no more than a few billion messages. Throws `invalid_input` when the key is not 32
 /// bytes.
 + fn seal(plaintext: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CipherError {
-    let nonce = random_bytes(CIPHER_NONCE_SIZE)
-    let encrypted = encrypt(plaintext, Cipher.aes_256_gcm, key, nonce, aad) !>
-    return nonce + encrypted
+    #if OS == "wasm"
+    #error "valk.crypto.seal requires OpenSSL and is not supported on wasm"
+    #end
+    @unsafe
+    if key.length != 32 : throw .invalid_input
+    let total = CIPHER_NONCE_SIZE + plaintext.length + CIPHER_TAG_SIZE
+    let result = String.alloc(total)
+    let nonce_view: local mut &[u8] = [u8]{ owner: result.owner, data: result.data, length: CIPHER_NONCE_SIZE }
+    random_bytes_in(nonce_view)
+    let ctx = get_thread_cipher_ctx() !>
+    aead_encrypt_raw(ctx, result.data + CIPHER_NONCE_SIZE, plaintext, Cipher.aes_256_gcm, key, nonce_view, aad) !>
+    return result
+}
+
+/// Encrypts `plaintext` with AES-256-GCM and a random nonce into `out` (nonce + ciphertext +
+/// tag) and returns the bytes written (`plaintext.length + CIPHER_NONCE_SIZE + CIPHER_TAG_SIZE`).
++ fn seal_in(plaintext: local &[u8], key: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+    #if OS == "wasm"
+    #error "valk.crypto.seal_in requires OpenSSL and is not supported on wasm"
+    #end
+    @unsafe
+    if key.length != 32 : throw .invalid_input
+    let total = CIPHER_NONCE_SIZE + plaintext.length + CIPHER_TAG_SIZE
+    crypto_room(out, total, "seal_in")
+    let nonce_view = out.view(0, CIPHER_NONCE_SIZE)
+    random_bytes_in(nonce_view)
+    let ctx = get_thread_cipher_ctx() !>
+    aead_encrypt_raw(ctx, out.data + CIPHER_NONCE_SIZE, plaintext, Cipher.aes_256_gcm, key, nonce_view, aad) !>
+    return total
 }
 
 /// Decrypts what `seal` returned, with the same `key` and `aad`.
@@ -107,9 +215,194 @@ value CIPHER_CHUNK (1 << 30)
 /// Throws `auth` when the data was altered or sealed with another key, and `invalid_input`
 /// when the key is not 32 bytes.
 + fn unseal(sealed: local &[u8], key: local &[u8], aad: local &[u8] ("")) String !CipherError {
+    if key.length != 32 : throw .invalid_input
     if sealed.length < CIPHER_NONCE_SIZE + CIPHER_TAG_SIZE : throw .auth
     let body = sealed.view(CIPHER_NONCE_SIZE, sealed.length - CIPHER_NONCE_SIZE)
     return decrypt(body, Cipher.aes_256_gcm, key, sealed.view(0, CIPHER_NONCE_SIZE), aad) !>
+}
+
+/// Decrypts what `seal` returned into `out` and returns the plaintext length.
++ fn unseal_in(sealed: local &[u8], key: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+    if key.length != 32 : throw .invalid_input
+    if sealed.length < CIPHER_NONCE_SIZE + CIPHER_TAG_SIZE : throw .auth
+    let body = sealed.view(CIPHER_NONCE_SIZE, sealed.length - CIPHER_NONCE_SIZE)
+    return decrypt_in(body, Cipher.aes_256_gcm, key, sealed.view(0, CIPHER_NONCE_SIZE), out, aad) !>
+}
+
+/// A pre-keyed AEAD cipher context that reuses its key schedule across many messages.
++ class Aead {
+    - cipher: Cipher
+    #if OS != "wasm"
+    - enc_ctx: ?EVP_CIPHER_CTX (null)
+    - dec_ctx: ?EVP_CIPHER_CTX (null)
+    #end
+
+    /// Creates a pre-keyed AEAD instance for `cipher` and `key`.
+    ///
+    /// Throws `invalid_input` when `key.length != cipher_key_size(cipher)`.
+    + static fn new(cipher: Cipher, key: local &[u8]) SELF !CipherError {
+        #if OS == "wasm"
+        #error "valk.crypto.Aead requires OpenSSL and is not supported on wasm"
+        #end
+        @unsafe
+        if key.length != cipher_key_size(cipher) : throw .invalid_input
+        let method = cipher_method(cipher)
+        let enc = EVP_CIPHER_CTX_new() ?! throw .failed
+        let dec = EVP_CIPHER_CTX_new() ?! {
+            EVP_CIPHER_CTX_free(enc)
+            throw .failed
+        }
+        let ok = EVP_EncryptInit_ex(enc, method, null, null, null) == 1
+            && EVP_CIPHER_CTX_ctrl(enc, EVP_CTRL_AEAD_SET_IVLEN, CIPHER_NONCE_SIZE, null) == 1
+            && EVP_EncryptInit_ex(enc, null, null, key.data, null) == 1
+            && EVP_DecryptInit_ex(dec, method, null, null, null) == 1
+            && EVP_CIPHER_CTX_ctrl(dec, EVP_CTRL_AEAD_SET_IVLEN, CIPHER_NONCE_SIZE, null) == 1
+            && EVP_DecryptInit_ex(dec, null, null, key.data, null) == 1
+        if !ok {
+            EVP_CIPHER_CTX_free(enc)
+            EVP_CIPHER_CTX_free(dec)
+            ERR_clear_error()
+            throw .failed
+        }
+        return SELF { cipher: cipher, enc_ctx: enc, dec_ctx: dec }
+    }
+
+    /// Encrypts `plaintext` with `nonce` and `aad`, returning ciphertext + 16-byte tag.
+    + fn encrypt(plaintext: local &[u8], nonce: local &[u8], aad: local &[u8] ("")) String !CipherError {
+        @unsafe
+        if nonce.length != CIPHER_NONCE_SIZE : throw .invalid_input
+        let result = String.alloc(plaintext.length + CIPHER_TAG_SIZE)
+        this.encrypt_ptr(result.data, plaintext, nonce, aad) !>
+        return result
+    }
+
+    /// Encrypts `plaintext` into `out` and returns `plaintext.length + CIPHER_TAG_SIZE`.
+    + fn encrypt_in(plaintext: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+        @unsafe
+        if nonce.length != CIPHER_NONCE_SIZE : throw .invalid_input
+        let needed = plaintext.length + CIPHER_TAG_SIZE
+        crypto_room(out, needed, "Aead.encrypt_in")
+        this.encrypt_ptr(out.data, plaintext, nonce, aad) !>
+        return needed
+    }
+
+    /// Decrypts `ciphertext` with `nonce` and `aad`.
+    + fn decrypt(ciphertext: local &[u8], nonce: local &[u8], aad: local &[u8] ("")) String !CipherError {
+        @unsafe
+        if nonce.length != CIPHER_NONCE_SIZE : throw .invalid_input
+        if ciphertext.length < CIPHER_TAG_SIZE : throw .auth
+        let length = ciphertext.length - CIPHER_TAG_SIZE
+        let result = String.alloc(length)
+        this.decrypt_ptr(result.data, ciphertext, length, nonce, aad) !>
+        return result
+    }
+
+    /// Decrypts `ciphertext` into `out` and returns the plaintext length.
+    + fn decrypt_in(ciphertext: local &[u8], nonce: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+        @unsafe
+        if nonce.length != CIPHER_NONCE_SIZE : throw .invalid_input
+        if ciphertext.length < CIPHER_TAG_SIZE : throw .auth
+        let length = ciphertext.length - CIPHER_TAG_SIZE
+        crypto_room(out, length, "Aead.decrypt_in")
+        this.decrypt_ptr(out.data, ciphertext, length, nonce, aad) !>
+        return length
+    }
+
+    /// Encrypts `plaintext` with a random 12-byte nonce, returning nonce + ciphertext + tag.
+    + fn seal(plaintext: local &[u8], aad: local &[u8] ("")) String !CipherError {
+        @unsafe
+        let total = CIPHER_NONCE_SIZE + plaintext.length + CIPHER_TAG_SIZE
+        let result = String.alloc(total)
+        let nonce_view: local mut &[u8] = [u8]{ owner: result.owner, data: result.data, length: CIPHER_NONCE_SIZE }
+        random_bytes_in(nonce_view)
+        this.encrypt_ptr(result.data + CIPHER_NONCE_SIZE, plaintext, nonce_view, aad) !>
+        return result
+    }
+
+    /// Encrypts `plaintext` with a random 12-byte nonce into `out`, returning total bytes written.
+    + fn seal_in(plaintext: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+        @unsafe
+        let total = CIPHER_NONCE_SIZE + plaintext.length + CIPHER_TAG_SIZE
+        crypto_room(out, total, "Aead.seal_in")
+        let nonce_view = out.view(0, CIPHER_NONCE_SIZE)
+        random_bytes_in(nonce_view)
+        this.encrypt_ptr(out.data + CIPHER_NONCE_SIZE, plaintext, nonce_view, aad) !>
+        return total
+    }
+
+    /// Decrypts what `seal` returned with `aad`.
+    + fn unseal(sealed: local &[u8], aad: local &[u8] ("")) String !CipherError {
+        if sealed.length < CIPHER_NONCE_SIZE + CIPHER_TAG_SIZE : throw .auth
+        let body = sealed.view(CIPHER_NONCE_SIZE, sealed.length - CIPHER_NONCE_SIZE)
+        return this.decrypt(body, sealed.view(0, CIPHER_NONCE_SIZE), aad) !>
+    }
+
+    /// Decrypts what `seal` returned into `out` and returns the plaintext length.
+    + fn unseal_in(sealed: local &[u8], out: local mut &[u8], aad: local &[u8] ("")) uint !CipherError {
+        if sealed.length < CIPHER_NONCE_SIZE + CIPHER_TAG_SIZE : throw .auth
+        let body = sealed.view(CIPHER_NONCE_SIZE, sealed.length - CIPHER_NONCE_SIZE)
+        return this.decrypt_in(body, sealed.view(0, CIPHER_NONCE_SIZE), out, aad) !>
+    }
+
+    fn encrypt_ptr(out_ptr: ptr, plaintext: local &[u8], nonce: local &[u8], aad: local &[u8]) !CipherError {
+        #if OS == "wasm"
+        #error "valk.crypto.Aead requires OpenSSL and is not supported on wasm"
+        #else
+        @unsafe
+        let ctx = this.enc_ctx ?! throw .failed
+        let final_length: i32 = 0
+        let ok = EVP_EncryptInit_ex(ctx, null, null, null, nonce.data) == 1
+            && cipher_update(ctx, true, null, aad)
+            && cipher_update(ctx, true, out_ptr, plaintext)
+            && EVP_EncryptFinal_ex(ctx, out_ptr + plaintext.length, @ref(final_length)) == 1
+            && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, CIPHER_TAG_SIZE, out_ptr + plaintext.length) == 1
+        if !ok {
+            ERR_clear_error()
+            throw .failed
+        }
+        #end
+    }
+
+    fn decrypt_ptr(out_ptr: ptr, ciphertext: local &[u8], length: uint, nonce: local &[u8], aad: local &[u8]) !CipherError {
+        #if OS == "wasm"
+        #error "valk.crypto.Aead requires OpenSSL and is not supported on wasm"
+        #else
+        @unsafe
+        let ctx = this.dec_ctx ?! throw .failed
+        let ok = EVP_DecryptInit_ex(ctx, null, null, null, nonce.data) == 1
+            && cipher_update(ctx, false, null, aad)
+            && cipher_update(ctx, false, out_ptr, ciphertext.view(0, length))
+            && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, CIPHER_TAG_SIZE, ciphertext.data + length) == 1
+        if !ok {
+            if length > 0 : OPENSSL_cleanse(out_ptr, length)
+            ERR_clear_error()
+            throw .failed
+        }
+        let final_length: i32 = 0
+        let authentic = EVP_DecryptFinal_ex(ctx, out_ptr + length, @ref(final_length)) == 1
+        if !authentic {
+            if length > 0 : OPENSSL_cleanse(out_ptr, length)
+            ERR_clear_error()
+            throw .auth
+        }
+        #end
+    }
+
+    fn gc_free() {
+        #if OS != "wasm"
+        @unsafe
+        let enc = this.enc_ctx
+        if isset(enc) {
+            this.enc_ctx = null
+            EVP_CIPHER_CTX_free(enc)
+        }
+        let dec = this.dec_ctx
+        if isset(dec) {
+            this.dec_ctx = null
+            EVP_CIPHER_CTX_free(dec)
+        }
+        #end
+    }
 }
 
 fn check_cipher_input(cipher: Cipher, key: local &[u8], nonce: local &[u8]) !CipherError {

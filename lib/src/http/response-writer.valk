@@ -186,6 +186,22 @@ fn trim_blanks(text: local &[u8]) local &[u8] $inline {
 }
 
 // Reads the next piece of a body of unknown length; `closed` ends it like 0 does
+global stream_copy_pool: Array[ByteBuffer] (.new())
+
+fn acquire_stream_copy_buf(size: uint) ByteBuffer {
+    let buf = stream_copy_pool.pop_last() !? ByteBuffer.new(size)
+    buf.clear()
+    buf.reserve(size)
+    return buf
+}
+
+fn release_stream_copy_buf(buf: ByteBuffer) {
+    if stream_copy_pool.length >= 8 : return
+    buf.clear()
+    if buf.size > 65536 : buf.shrink_capacity(16402)
+    stream_copy_pool.append(buf)
+}
+
 fn read_body_piece(reader: io.Reader, buf: local mut &[u8]) uint !io.IoError {
     let count = reader.read(buf) ! {
         if E == .closed : return 0
@@ -1145,12 +1161,14 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     - fn copy_body(reader: io.Reader, writer: io.Writer) !HttpError {
         let left = this.body_left
         let chunk: uint = left < 65536 ? left : 65536
-        let buf = [u8]{ 0 x chunk }
+        let buf = acquire_stream_copy_buf(chunk)
+        defer release_stream_copy_buf(buf)
+        let slice = buf.view_spare(chunk)
         while left > 0 {
             let amount = left < chunk ? left : chunk
-            let count = reader.read(buf.view(0, amount)) !>
+            let count = reader.read(slice.view(0, amount)) !>
             if count == 0 || count > amount : throw .io(.write)
-            io.write_all(writer, buf.view(0, count)) !>
+            io.write_all(writer, slice.view(0, count)) !>
             left -= count
             this.body_left = left
         }
@@ -1158,27 +1176,37 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
 
     // Copies `body_reader` until it ends, sending each piece as soon as it is read
     - fn copy_open_body(reader: io.Reader, writer: io.Writer) !HttpError {
-        let buf = [u8]{ 0 x 16384 }
-        // Only chunked bodies need room for the chunk framing
-        let chunk = ByteBuffer.new(this.body_chunked ? 16400 : 0)
+        // Reserve 16-byte prefix headroom + 16384 payload + 2-byte CRLF suffix for in-place chunk framing
+        let buf = acquire_stream_copy_buf(16 + 16384 + 2)
+        defer release_stream_copy_buf(buf)
+        let full = buf.view_spare(16 + 16384 + 2)
+        let payload = full.view(16, 16384)
         while true {
-            let count = read_body_piece(reader, buf) ! throw .io(.write)
+            let count = read_body_piece(reader, payload) ! throw .io(.write)
             if !this.body_chunked {
                 if count == 0 : return
-                io.write_all(writer, buf.view(0, count)) ! throw .io(.write)
+                io.write_all(writer, payload.view(0, count)) ! throw .io(.write)
                 continue
             }
-            chunk.clear()
             if count > 0 {
-                chunk.write(count.to_hex())
-                chunk.write("\r\n")
-                chunk.write(buf.view(0, count))
-                chunk.write("\r\n")
+                // Format hex size backwards before offset 14, followed by "\r\n" at 14..16
+                full[14] = '\r'
+                full[15] = '\n'
+                let pos: uint = 14
+                let n = count
+                while n > 0 {
+                    pos--
+                    let d = (n & 15).to(u8)
+                    full[pos] = d < 10 ? ('0' + d) : ('a' + d - 10)
+                    n = n >> 4
+                }
+                full[16 + count] = '\r'
+                full[16 + count + 1] = '\n'
+                io.write_all(writer, full.view(pos, 16 + count + 2 - pos)) ! throw .io(.write)
             } else {
-                chunk.write("0\r\n\r\n")
+                io.write_all(writer, "0\r\n\r\n") ! throw .io(.write)
+                return
             }
-            io.write_all(writer, chunk.view()) ! throw .io(.write)
-            if count == 0 : return
         }
     }
 

@@ -8,6 +8,11 @@ value FSCTL_GET_REPARSE_POINT (0x000900A8)
 value REPARSE_TAG_SYMLINK (0xA000000C)
 value REPARSE_TAG_MOUNT_POINT (0xA0000003)
 extern fn MoveFileExW(from: ptr, to: ptr, flags: u32) i32;
+extern fn GetFileSizeEx(handle: ext.HANDLE, size: *i64) i32;
+#end
+#if OS == "linux"
+use gc
+extern fn copy_file_range(fd_in: i32, off_in: ?*i64, fd_out: i32, off_out: ?*i64, len: uint, flags: u32) int;
 #end
 
 /// How `open` treats the contents of a file it opens for writing.
@@ -160,6 +165,18 @@ extern fn MoveFileExW(from: ptr, to: ptr, flags: u32) i32;
     #end
 }
 
+- fn fd_size(fd: Fd) uint {
+    #if OS == "win"
+    let size: i64 = 0
+    if GetFileSizeEx(fd, @ref(size)) != 0 && size > 0 : return size.to(uint)
+    return 0
+    #else
+    let st: ext.libc_stat = @undefined
+    if ext.fstat(fd, @ref(st)) == 0 && st.st_size > 0 : return st.st_size.to(uint)
+    return 0
+    #end
+}
+
 /// Reads the whole file at `path` into a string.
 ///
 /// Reads until the end of the file, so files that report size 0 (such as those in `/proc`)
@@ -167,7 +184,7 @@ extern fn MoveFileExW(from: ptr, to: ptr, flags: u32) i32;
 + fn read(path: String) String !io.IoError {
     let fd = open(path) ! throw .open
     // Only a capacity hint: the file can grow meanwhile, and /proc files report 0
-    let size: uint = size(path) !? 0
+    let size: uint = fd_size(fd)
     let offset: uint = 0
     let buffer = ByteBuffer.new(size + 1)
 
@@ -195,6 +212,30 @@ extern fn MoveFileExW(from: ptr, to: ptr, flags: u32) i32;
 /// Throws `.open` when the file cannot be opened, `.read` when reading fails and the
 /// writer's error when `out` fails; bytes written before a failure stay written.
 + fn read_into(path: String, out: io.Writer, chunk_size: uint (65536)) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let fd = open(path) ! throw .open
+            let hint = fd_size(fd)
+            let step = chunk_size == 0 ? 1 : chunk_size
+            if hint > 0 : buf.reserve(hint)
+            let offset: uint = 0
+            while true {
+                buf.reserve(step)
+                @unsafe
+                let spare: local mut &[u8] = [u8]{ owner: null, data: @ref(@ptrv(buf.data, u8, buf.length)), length: buf.size - buf.length }
+                let rcount = io.read(fd, spare, offset) ! {
+                    io.close_cleanup(fd, __FILE__, __LINE__)
+                    throw .read
+                }
+                if rcount == 0 : break
+                buf.skip(rcount)
+                offset += rcount
+            }
+            io.close(fd) !>
+            return offset
+        }
+        default => {}
+    }
     let source = stream(path) !>
     let count = io.copy(source, out, chunk_size) ! {
         source.close() ! {}
@@ -492,9 +533,30 @@ extern fn MoveFileExW(from: ptr, to: ptr, flags: u32) i32;
         }
         ext.fchmod(out, (source.st_mode & 0c777).to(u32))
         #end
-        let buf = [u8]{ 0 x 32000 }
-
         let offset: uint = 0
+        #if OS == "linux"
+        let copied_done = false
+        while true {
+            gc.unlock()
+            let n = copy_file_range(in, null, out, null, 67108864, 0)
+            gc.lock()
+            if n > 0 {
+                offset += n.to(uint)
+                continue
+            }
+            if n == 0 {
+                copied_done = true
+                break
+            }
+            if ext.get_errno() == ext.EINTR : continue
+            break
+        }
+        if copied_done {
+            close_pair(in, out) !>
+            return
+        }
+        #end
+        let buf = [u8]{ 0 x 32000 }
 
         while true {
             let rcount = io.read(in, buf, offset) ! {
@@ -674,14 +736,17 @@ fn list_dir(dir: String, prefix: String, recursive: bool, files: bool, dirs: boo
     let entries = read_dir(dir) !>
     defer entries.close() ! core.cleanup_warning("Failed to close directory", __FILE__, __LINE__)
     while true {
-        let name = entries.next() !>
-        if !isset(name) : break
+        let entry = entries.next_with_kind() !>
+        if !isset(entry) : break
+        let name = entry.name
+        let kind = entry.kind
         let full = add(dir, name)
         let relative = prefix.length > 0 ? add(prefix, name) : name
-        let directory = is_dir(full)
+        let directory = kind == DirEntryKind.dir ? true : (kind == DirEntryKind.file ? false : is_dir(full))
         if (dirs && directory) || (files && !directory) : result.append(relative)
-        if recursive && directory && !is_traversal_link(full) {
-            list_dir(full, relative, recursive, files, dirs, result) !>
+        if recursive && directory {
+            let is_link = kind == DirEntryKind.dir ? false : (kind == DirEntryKind.link ? true : is_traversal_link(full))
+            if !is_link : list_dir(full, relative, recursive, files, dirs, result) !>
         }
     }
 }
