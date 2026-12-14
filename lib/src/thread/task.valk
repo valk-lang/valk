@@ -5,21 +5,74 @@ class TaskState {
     tasks: Deque[atomic Task] (.{})
     threads_waiting: uint (0)
     taskrunners: uint (0)
+    max_runners: uint (0)
     #if TEST
     fail_taskrunner_start: bool (false)
     #end
 }
 
+class TaskResultBox[T] {
+    value: ?T (null)
+}
+
 shared task_gate: ThreadSuspendGate (.new())
 shared task_state: Lock[TaskState] (.new(.{}) !!)
 
-value TASKRUNNER_LIMIT (8)
+value TASKRUNNER_DEFAULT_MIN (8)
+value TASKRUNNER_DEFAULT_MAX (64)
 
-/// Runs `handler` on a pool of up to 8 reused task threads; await the returned `Task` for it.
+fn default_taskrunner_limit() uint {
+    let cpus = core.cpu_thread_count()
+    if cpus < TASKRUNNER_DEFAULT_MIN : return TASKRUNNER_DEFAULT_MIN
+    if cpus > TASKRUNNER_DEFAULT_MAX : return TASKRUNNER_DEFAULT_MAX
+    return cpus
+}
+
+fn effective_taskrunner_limit(st: locked TaskState) uint {
+    if st.max_runners > 0 : return st.max_runners
+    let limit = default_taskrunner_limit()
+    st.max_runners = limit
+    return limit
+}
+
+/// Returns the maximum number of background threads the task runner pool may keep alive.
 ///
-/// A new runner thread is started when none is idle and fewer than 8 exist; otherwise the
-/// task is queued. Queued tasks are started in the order they were queued. Idle runners
-/// exit after 5 seconds. Throws `init` when a needed runner thread cannot be started.
+/// Defaults to the logical CPU count clamped to `8 .. 64`; change it with `set_task_limit`.
++ fn task_limit() uint {
+    lock task_state as st : return effective_taskrunner_limit(st)
+}
+
+/// Sets the maximum number of background threads used by `task` and `run`.
+///
+/// Pass `0` to restore the default (logical CPU count clamped to `8 .. 64`). Raising the
+/// limit starts additional runner threads right away when tasks are already queued. Lowering
+/// it prevents new runners from starting and lets excess runners retire as soon as the queue
+/// drains.
++ fn set_task_limit(limit: uint) {
+    let wake_excess: uint = 0
+    lock task_state as st {
+        st.max_runners = limit > 0 ? limit : default_taskrunner_limit()
+        if st.taskrunners > st.max_runners {
+            let excess = st.taskrunners - st.max_runners
+            wake_excess = excess < st.threads_waiting ? excess : st.threads_waiting
+        } else {
+            while st.tasks.length > st.threads_waiting && st.taskrunners < st.max_runners {
+                start_taskrunner(st) ! break
+            }
+        }
+    }
+    while wake_excess > 0 {
+        task_gate.signal()
+        wake_excess--
+    }
+}
+
+/// Runs `handler` on a pool of reused background task threads; await the returned `Task` for it.
+///
+/// A new runner thread is started when none is idle and fewer than `task_limit()` exist;
+/// otherwise the task is queued. Queued tasks are started in the order they were queued.
+/// Idle runners exit after 5 seconds. Throws `init` when a needed runner thread cannot be
+/// started.
 + fn task(handler: atomic fn()()) Task !InitError {
     let mutex: atomic core.Mutex = .new() ! throw .init
     mutex.lock()
@@ -46,6 +99,39 @@ value TASKRUNNER_LIMIT (8)
     return task
 }
 
+/// Runs `handler` on the background task thread pool, parks the current coroutine until it
+/// finishes, and returns its result.
+///
+/// Use this to offload CPU-heavy or blocking work from an event-loop or HTTP worker thread
+/// without stalling other coroutines on that thread. Outside a coroutine it blocks the
+/// calling thread until done. Throws `init` when a needed runner thread cannot be started.
++ fn run[T](handler: atomic fn()(T)) T !InitError {
+    #if T.$has_borrows
+    #error "A task's result cannot hold a borrow: the storage may belong to the runner thread; return an owned value"
+    #end
+    #if T.$is_void
+    let t = task(handler) !>
+    t.await()
+    #else
+    let slot = TaskResultBox[T] {}
+    let shared_slot = slot.@cast(atomic TaskResultBox[T])
+    let t = task(fn() {
+        let res = handler()
+        @unsafe {
+            shared_slot.@cast(TaskResultBox[T]).value = res
+        }
+    }) !>
+    t.await()
+    #if T.$is_nullable
+    return slot.value
+    #else
+    let result = slot.value
+    if !isset(result) : panic("Task finished without a result")
+    return result
+    #end
+    #end
+}
+
 /// A handler queued with `task`.
 + class Task {
     - handler: atomic fn()()
@@ -59,7 +145,8 @@ value TASKRUNNER_LIMIT (8)
 }
 
 fn start_taskrunner(st: locked TaskState) !InitError {
-    let should_start = st.tasks.length > st.threads_waiting && st.taskrunners < TASKRUNNER_LIMIT
+    let limit = effective_taskrunner_limit(st)
+    let should_start = st.tasks.length > st.threads_waiting && st.taskrunners < limit
     if should_start : st.taskrunners++
     #if TEST
     let fail_start = should_start && st.fail_taskrunner_start
@@ -100,31 +187,49 @@ fn taskrunner_run_next() uint $noinline {
 }
 
 // The next queued task, waiting for one when the queue is empty. Null when
-// nothing arrived within the timeout, which retires this runner.
+// nothing arrived within the timeout or the runner limit was lowered, which retires this runner.
 fn taskrunner_next() ?atomic Task {
     let task: ?atomic Task = null
+    let retire = false
+    let poke = false
     lock task_state as st {
-        task = st.tasks.pop_front() !? null
-        if !isset(task) : st.threads_waiting++
+        if st.taskrunners > effective_taskrunner_limit(st) {
+            st.taskrunners--
+            retire = true
+            poke = st.tasks.length > 0 && st.threads_waiting > 0
+        } else {
+            task = st.tasks.pop_front() !? null
+            if !isset(task) : st.threads_waiting++
+        }
     }
-    if isset(task) : return task
+    if poke : task_gate.signal()
+    if isset(task) || retire : return task
 
     while true {
         gc.clear_stack()
         let ready = task_gate.wait(fn() bool {
-            lock task_state as st : return st.tasks.length == 0
+            lock task_state as st {
+                return st.tasks.length == 0 && st.taskrunners <= effective_taskrunner_limit(st)
+            }
         }, 5000)
-        let retire = false
         lock task_state as st {
-            task = st.tasks.pop_front() !? null
-            if isset(task) {
-                st.threads_waiting--
-            } else if !ready {
+            if st.taskrunners > effective_taskrunner_limit(st) {
                 st.threads_waiting--
                 st.taskrunners--
                 retire = true
+                poke = st.tasks.length > 0 && st.threads_waiting > 0
+            } else {
+                task = st.tasks.pop_front() !? null
+                if isset(task) {
+                    st.threads_waiting--
+                } else if !ready {
+                    st.threads_waiting--
+                    st.taskrunners--
+                    retire = true
+                }
             }
         }
+        if poke : task_gate.signal()
         if isset(task) || retire : return task
     }
 }
@@ -132,7 +237,7 @@ fn taskrunner_next() ?atomic Task {
 #if TEST
 /// Test hook: returns the number of running task threads and the limit.
 + fn taskrunner_counts_for_test() (uint, uint) {
-    lock task_state as st : return (st.taskrunners, TASKRUNNER_LIMIT)
+    lock task_state as st : return (st.taskrunners, effective_taskrunner_limit(st))
 }
 
 /// Test hook: makes the next task-thread start fail.

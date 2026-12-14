@@ -140,9 +140,11 @@ test "Threads: tasks use a bounded runner pool" {
     release.lock()
     let state: atomic TaskPoolState = .{}
     let tasks = Array[thread.Task].new()
+    let limit = thread.task_limit()
+    assert(limit >= 8 && limit <= 64)
 
-    let i = 0
-    while i < 8 {
+    let i: uint = 0
+    while i < limit {
         i++
         tasks.append(thread.task(fn() {
             atomic(state.started + 1)
@@ -151,7 +153,8 @@ test "Threads: tasks use a bounded runner pool" {
         while state.started < i : time.sleep_ns(10)
     }
 
-    while i < 25 {
+    let total = limit + 17
+    while i < total {
         i++
         tasks.append(thread.task(fn() {
             atomic(state.started + 1)
@@ -159,13 +162,13 @@ test "Threads: tasks use a bounded runner pool" {
         }) !!)
     }
 
-    let active, limit = thread.taskrunner_counts_for_test()
-    assert(active == limit)
-    assert(limit == 8)
+    let active, cur_limit = thread.taskrunner_counts_for_test()
+    assert(active == cur_limit)
+    assert(cur_limit == limit)
 
     release.unlock()
     each tasks as task : task.await()
-    assert(state.started == 25)
+    assert(state.started == total)
 }
 
 synctest "Threads: failed task runner startup does not publish work" {
@@ -480,9 +483,10 @@ synctest "Threads: queued tasks run first-in first-out" {
     let state: atomic TaskOrder = .{}
     let blockers = Array[thread.Task]{}
 
-    // Occupy all 8 runners
+    // Occupy all runners up to the current pool limit
+    let cap = thread.task_limit()
     let i: uint = 0
-    while i < 8 {
+    while i < cap {
         let first = i == 0
         blockers.append(thread.task(fn() {
             atomic(state.started + 1)
@@ -494,6 +498,7 @@ synctest "Threads: queued tasks run first-in first-out" {
     }
     let active, limit = thread.taskrunner_counts_for_test()
     assert(active == limit)
+    assert(limit == cap)
 
     let queued = Array[thread.Task]{}
     queued.append(thread.task(fn() { state.order = state.order * 10 + 1 }) !!)
@@ -615,3 +620,121 @@ synctest "Threads: an ended thread gives its alternate signal stack back" {
     assert(before > 0 && coro.alt_stacks_live_for_test() == before)
 }
 #end
+
+class RunParkState {
+    sibling_ticks: uint (0)
+    work_done: bool (false)
+}
+
+struct TaskExportResult {
+    name: String
+    rows: uint
+}
+
+test "Threads: run returns values across types and parks only the calling coroutine" {
+    // void
+    let ran: atomic TaskPoolState = .{}
+    thread.run[void](fn() { atomic(ran.started + 1) }) !!
+    assert(ran.started == 1)
+
+    // primitive
+    let sum = thread.run(fn() int { return 19 + 23 }) !!
+    assert(sum == 42)
+
+    // String (GC-managed immutable string built on the runner thread)
+    let text = thread.run(fn() String {
+        let buf = ByteBuffer.new(64)
+        buf.write("excel-rows=")
+        buf.write("1000")
+        return buf.into_string()
+    }) !!
+    assert(text == "excel-rows=1000")
+
+    // Nullable String (null and present)
+    let none = thread.run(fn() ?String { return null }) !!
+    assert(!isset(none))
+    let some = thread.run(fn() ?String { return "ready" }) !!
+    assert(isset(some) && some == "ready")
+
+    // Tuple & struct containing String
+    let rows, label = thread.run(fn() (uint, String) { return (500, "sheet1") }) !!
+    assert(rows == 500 && label == "sheet1")
+    let exported = thread.run(fn() TaskExportResult {
+        return TaskExportResult { name: "report.xlsx", rows: 1234 }
+    }) !!
+    assert(exported.name == "report.xlsx" && exported.rows == 1234)
+
+    // atomic class
+    let obj = thread.run(fn() atomic MTValue {
+        let v = MTValue { value: 99 }
+        v.increment()
+        return v
+    }) !!
+    assert(obj.value == 100)
+
+    // Parks only the calling coroutine while the runner thread works
+    let park = RunParkState {}
+    let offloaded = co fn() String {
+        let res = thread.run(fn() String {
+            time.sleep_ms(20)
+            return "done"
+        }) !!
+        park.work_done = true
+        return res
+    }()
+    let ticker = co fn() {
+        while !park.work_done {
+            park.sibling_ticks++
+            time.sleep_ms(2)
+        }
+    }()
+    assert((await offloaded) == "done")
+    await ticker
+    assert(park.sibling_ticks >= 2)
+
+    // Parallel fan-out via `co thread.run`
+    let f1 = co thread.run(fn() uint { return 10 })
+    let f2 = co thread.run(fn() uint { return 20 })
+    let f3 = co thread.run(fn() uint { return 30 })
+    let v1 = await f1 !!
+    let v2 = await f2 !!
+    let v3 = await f3 !!
+    assert(v1 + v2 + v3 == 60)
+}
+
+synctest "Threads: set_task_limit adjusts pool cap and starts queued runners" {
+    let orig = thread.task_limit()
+    defer thread.set_task_limit(0)
+
+    thread.set_task_limit(2)
+    assert(thread.task_limit() == 2)
+
+    let release: atomic core.Mutex = .new() !!
+    release.lock()
+    let state: atomic TaskPoolState = .{}
+    let tasks = Array[thread.Task].new()
+    each 0 .. 4 {
+        tasks.append(thread.task(fn() {
+            atomic(state.started + 1)
+            release.await_unlock()
+        }) !!)
+    }
+
+    // Wait until the 2 runners are busy (and 2 tasks remain queued)
+    while state.started < 2 : time.sleep_ms(1)
+    time.sleep_ms(10)
+    assert(state.started == 2)
+
+    // Raising the limit to 4 starts 2 more runners for the queued tasks right away
+    thread.set_task_limit(4)
+    assert(thread.task_limit() == 4)
+    while state.started < 4 : time.sleep_ms(1)
+    assert(state.started == 4)
+
+    release.unlock()
+    each tasks as t : t.await()
+
+    // Passing 0 restores the CPU-scaled default
+    thread.set_task_limit(0)
+    assert(thread.task_limit() == orig)
+}

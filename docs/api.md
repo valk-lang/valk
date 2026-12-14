@@ -2278,6 +2278,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 + fn await_coro(coro: Coro) void
 // Moves the current coroutine to the back of the run queue and suspends it.
 + fn await_last() void
+// Yields the current coroutine once it has run for at least `slice_ms` milliseconds since its last resume or yield, and returns whether it yielded.
++ fn makeway(slice_ms: uint (5)) bool
 // Unmaps the coroutine stacks this thread keeps for reuse; called when the thread stops.
 + fn stack_cache_release() void
 // Takes the calling thread's alternate signal stack down; the runtime calls it at thread end.
@@ -6288,14 +6290,20 @@ type Loader (fn(String)(?String))
 ```js
 // Calls `handler` once for every index in `0 .. count`, spread over `threads` OS threads, and returns when all calls finished.
 + fn parallel_for(count: uint, handler: atomic fn(uint)(), threads: uint (0)) void
+// Runs `handler` on the background task thread pool, parks the current coroutine until it finishes, and returns its result.
++ fn run[T](handler: atomic fn()(T)) T !InitError
+// Sets the maximum number of background threads used by `task` and `run`.
++ fn set_task_limit(limit: uint) void
 // Starts an OS thread that runs `handler`; the same as `Thread[void].start`.
 + fn start(handler: atomic fn()()) Thread[void] !InitError
 // Blocks the whole OS thread, with every coroutine on it, for `ms` milliseconds.
 + fn suspend_ms(ms: uint) void
 // Blocks the whole OS thread, with every coroutine on it, for `ns` nanoseconds.
 + fn suspend_ns(ns: uint) void
-// Runs `handler` on a pool of up to 8 reused task threads; await the returned `Task` for it.
+// Runs `handler` on a pool of reused background task threads; await the returned `Task` for it.
 + fn task(handler: atomic fn()()) Task !InitError
+// Returns the maximum number of background threads the task runner pool may keep alive.
++ fn task_limit() uint
 ```
 
 ## Classes for 'thread'
