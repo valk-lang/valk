@@ -152,7 +152,8 @@ fn value_from_class_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error 
             return value_try_convert(built, scope, ctx, suggested) !>
         }
         // `.{ a, b }` for a `local &[T]` destination (an argument, usually): the
-        // elements fill an inline `[T x N]` that the frame lends for the call
+        // elements fill an inline `[T x N]` that the frame lends for the call.
+        // Empty `.{}` yields a zero-length empty slice with no allocation.
         if suggested_nn.kind == TYPE.ref_slice && suggested_nn.is_local {
             let element = suggested_nn.get_sub_type()
             if isset(element) {
@@ -166,8 +167,90 @@ fn value_from_class_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error 
                     }
                     count++
                 }
-                if count == 0 : exp.error("An empty '.{}' has no storage to borrow; pass an empty array or a '[T x 0]' value")
+                if count == 0 {
+                    let slice_cls = bare_slice_class(ctx.build, element, exp) !>
+                    let slice_type = slice_cls.get_type() !>
+                    let fvals = HashMap[Prop, Value]{}
+                    let p_owner = slice_cls.get_prop_by_name("owner") ! exp.bug("Bare slice class is missing 'owner'")
+                    let p_data = slice_cls.get_prop_by_name("data") ! exp.bug("Bare slice class is missing 'data'")
+                    let p_length = slice_cls.get_prop_by_name("length") ! exp.bug("Bare slice class is missing 'length'")
+                    fvals.set(p_owner, vgen_null(p_owner.type))
+                    fvals.set(p_data, vgen_null(p_data.type))
+                    fvals.set(p_length, vgen_int(0, p_length.type))
+                    let empty_v = vgen_class_init(ctx, slice_cls, fvals, slice_type, exp) !>
+                    return value_retype_bare_slice(empty_v, suggested_nn, exp)
+                }
                 return value_from_array_init_body(exp, body, element.fixed_array(count), scope, ctx) !>
+            }
+        }
+        // `.{ a, b }` (or direct `{ a, b }`) for an owned bare `&[T]` / `mut &[T]` allocates a slice `[T]{ ... }`
+        if suggested_nn.kind == TYPE.ref_slice && !suggested_nn.is_local && suggested_nn.is_bare_borrow() {
+            let element = suggested_nn.get_sub_type()
+            if isset(element) {
+                if !exp.bool1 && !ctx.is_direct_init {
+                    exp.error("A bare '{ ... }' initializer requires direct destination storage; use '.{ ... }' in expression contexts")
+                }
+                let built = value_from_slice_init_for_element(exp, body, element, exp, scope, ctx) !>
+                return value_try_convert(built, scope, ctx, suggested) !>
+            }
+        }
+        // `.{ ... }` for a type union: pick the unique member that accepts this initializer
+        if suggested_nn.kind == TYPE.union {
+            let members = suggested_nn.get_members()
+            if isset(members) {
+                let preview_items, _ = parse_body_as_slice_init(body) !>
+                let preview = ClassInitItems {}
+                append_class_init_item_range(preview, preview_items, 0, 4294967295, scope, ctx) !>
+                let want_fields = preview.fields.length > 0
+                let want_elems = preview.elems.length > 0
+                let want_pairs = preview.pairs.length > 0
+                let matched: ?Type = null
+                let match_count: uint = 0
+                each members as m {
+                    let mn = m.get_non_nullable()
+                    let ok = false
+                    if mn.is_fixed_array_type() || mn.kind == TYPE.ref_slice {
+                        ok = !want_fields && !want_pairs
+                    } else {
+                        let mc = mn.get_class_or_null()
+                        if isset(mc) && mc.kind != CLASS_KIND.interface {
+                            if want_pairs {
+                                ok = isset(mc.get_set_key_hook())
+                            } else if want_fields {
+                                ok = true
+                                each preview.fields as pf {
+                                    let p = mc.get_prop_by_name(pf.str1) !? null
+                                    if !isset(p) : ok = false
+                                }
+                            } else if want_elems {
+                                ok = isset(mc.get_append_hook())
+                                if !ok {
+                                    // Could be field shorthand on a struct/class
+                                    let all_props = true
+                                    each preview.elems as pe {
+                                        let pv = pe.get(VALUE_EXP.left)
+                                        let pid = isset(pv) && pv.type == EXP.value && pv.value_kind == VALUE_KIND.id ? pv.get(VALUE_EXP.left) : null
+                                        if !isset(pid) || isset(pid.str2) || !isset(mc.get_prop_by_name(pid.str1) !? null) {
+                                            all_props = false
+                                            break
+                                        }
+                                    }
+                                    ok = all_props
+                                }
+                            } else {
+                                ok = true
+                            }
+                        }
+                    }
+                    if ok {
+                        matched = mn
+                        match_count++
+                    }
+                }
+                if match_count == 1 && isset(matched) {
+                    let built = value_from_class_init_exp(exp, scope, ctx.with_suggested_type(matched)) !>
+                    return value_try_convert(built, scope, ctx, suggested) !>
+                }
             }
         }
         if suggested_nn.kind == TYPE.adr_of || suggested_nn.is_bare_borrow() {
@@ -251,6 +334,64 @@ fn value_from_class_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error 
     let elem_exps = expanded.elems
     let pair_exps = expanded.pairs
     let field_exps = expanded.fields
+
+    // Field shorthand: `Point { x, y }`, `.{ x, y }`, `Point { x, y: 10 }`, `Pair { first, second }`
+    if elem_exps.length > 0 && pair_exps.length == 0 && !isset(count_exp) {
+        let can_shorthand = field_exps.length > 0
+        if !can_shorthand {
+            let has_append = target_class.is_generic_base
+                ? isset(class_find_raw_hook_func(target_class, "$append") !>)
+                : isset(target_class.get_append_hook())
+            if !has_append {
+                can_shorthand = true
+                each elem_exps as eexp {
+                    let vexp = eexp.get(VALUE_EXP.left)
+                    let id = isset(vexp) && vexp.type == EXP.value && vexp.value_kind == VALUE_KIND.id ? vexp.get(VALUE_EXP.left) : null
+                    if !isset(id) || isset(id.str2) {
+                        can_shorthand = false
+                        break
+                    }
+                    let has_prop = target_class.is_generic_base
+                        ? isset(class_find_raw_prop_type(target_class, id.str1) !>)
+                        : isset(target_class.get_prop_by_name(id.str1) !? null)
+                    if !has_prop {
+                        can_shorthand = false
+                        break
+                    }
+                }
+            }
+        }
+        if can_shorthand {
+            let all_ids = true
+            each elem_exps as eexp {
+                let vexp = eexp.get(VALUE_EXP.left)
+                let id = isset(vexp) && vexp.type == EXP.value && vexp.value_kind == VALUE_KIND.id ? vexp.get(VALUE_EXP.left) : null
+                if !isset(id) || isset(id.str2) {
+                    all_ids = false
+                    break
+                }
+            }
+            if all_ids {
+                each elem_exps as eexp {
+                    let vexp = eexp.get(VALUE_EXP.left) ?! continue
+                    let id = vexp.get(VALUE_EXP.left) ?! continue
+                    let f = Exp {
+                        type: EXP.value
+                        kind: VALUE_KIND.id
+                        number: CLASS_INIT_ITEM.field
+                        str1: id.str1
+                        src: eexp.src
+                        i: eexp.i
+                        len: eexp.len
+                    }
+                    f.set(VALUE_EXP.left, vexp)
+                    field_exps.append(f)
+                    expanded.field_scopes.append(scope)
+                }
+                elem_exps.clear()
+            }
+        }
+    }
 
     let has_fields = field_exps.length > 0
     let has_elems = elem_exps.length > 0
@@ -662,11 +803,15 @@ fn type_zero_is_valid(type: Type) bool {
 // `[T]{ null x n }` leaves the storage zeroed and `[T]{ owner:, data:, length: }`
 // describes existing storage. Every form is a fresh `mut &[T]`.
 fn value_from_slice_init_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
-    let b = ctx.build
     let type_exp = exp.get(VALUE_EXP.left) ?! exp.bug("slice_init is missing its element type")
     let body = exp.get(VALUE_EXP.right) ?! exp.bug("slice_init is missing its body")
     let element = type_from_exp(type_exp, scope) !>
-    type_validate_sequence_element(element, type_exp) !>
+    return value_from_slice_init_for_element(exp, body, element, type_exp, scope, ctx) !>
+}
+
+fn value_from_slice_init_for_element(exp: Exp, body: Exp, element: Type, type_at: Exp, scope: Scope, ctx: Context) Value !Error {
+    let b = ctx.build
+    type_validate_sequence_element(element, type_at) !>
     let class = bare_slice_class(b, element, exp) !>
     let class_type = class.get_type() !>
     let rett = element.ref_slice().mut_type()
