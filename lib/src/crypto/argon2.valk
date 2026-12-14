@@ -7,6 +7,41 @@ value ARGON2_VERSION (0x13)
 value ARGON2_DEFAULT_SALT_LEN (16)
 value ARGON2_DEFAULT_TAG_LEN (32)
 
+#if OS != "wasm"
+class Argon2KdfHolder {
+    kdf: ?EVP_KDF (null)
+    probed: bool (false)
+
+    fn gc_free() {
+        @unsafe
+        let k = this.kdf
+        if isset(k) {
+            this.kdf = null
+            EVP_KDF_free(k)
+        }
+    }
+}
+
+global thread_argon2_kdf: ?Argon2KdfHolder (null)
+
+fn get_thread_argon2_kdf() ?EVP_KDF {
+    @unsafe
+    let holder = thread_argon2_kdf
+    if !isset(holder) {
+        let made = Argon2KdfHolder {}
+        thread_argon2_kdf = made
+        holder = made
+    }
+    if !holder.probed {
+        holder.probed = true
+        let fetched = EVP_KDF_fetch(null, "ARGON2ID".@cast(cstring), null)
+        if !isset(fetched) : ERR_clear_error()
+        holder.kdf = fetched
+    }
+    return holder.kdf
+}
+#end
+
 /// Derives `length` raw bytes using Argon2id (RFC 9106 v1.3).
 ///
 /// `memory_kib` is the memory cost in KiB (at least `8 * parallelism`), `iterations` is the
@@ -53,15 +88,13 @@ value ARGON2_DEFAULT_TAG_LEN (32)
     mem.copy(derived, out.view(0, length))
     return length
     #else
-    let kdf = EVP_KDF_fetch(null, "ARGON2ID".@cast(cstring), null) ?! {
-        ERR_clear_error()
+    let kdf = get_thread_argon2_kdf() ?! {
         // Host OpenSSL < 3.2 lacks ARGON2ID: fall back to pure-Valk RFC 9106 implementation
         let derived = argon2id_pure(password, salt, memory_kib, iterations, parallelism, length) !>
         mem.copy(derived, out.view(0, length))
         return length
     }
     let ctx = EVP_KDF_CTX_new(kdf) ?! {
-        EVP_KDF_free(kdf)
         ERR_clear_error()
         throw .invalid_input
     }
@@ -90,7 +123,6 @@ value ARGON2_DEFAULT_TAG_LEN (32)
 
     let ok = EVP_KDF_derive(ctx, out.data, length, @ref(params[0])) == 1
     EVP_KDF_CTX_free(ctx)
-    EVP_KDF_free(kdf)
     if !ok {
         ERR_clear_error()
         throw .invalid_input
@@ -122,13 +154,6 @@ value ARGON2_DEFAULT_TAG_LEN (32)
     return length
 }
 
-fn base64_nopad_encode(data: local &[u8]) String {
-    let encoded = base64_encode(data)
-    let end = encoded.bytes
-    while end > 0 && encoded[end - 1] == '=' : end--
-    return end == encoded.bytes ? encoded : encoded.range(0, end)
-}
-
 /// Hashes `password` with Argon2id and a fresh 16-byte random salt in PHC string format.
 ///
 /// Defaults follow OWASP recommendations (`memory_kib: 19456` = 19 MiB, `iterations: 2`,
@@ -145,6 +170,25 @@ fn base64_nopad_encode(data: local &[u8]) String {
     return out.into_string()
 }
 
+fn write_argon2_phc(buf: ByteBuffer, memory_kib: uint, iterations: uint, parallelism: uint, salt: local &[u8], tag: local &[u8]) {
+    let salt_b64: [u8 x 24] = @undefined
+    let salt_len = base64_encode_in(salt, &salt_b64)
+    while salt_len > 0 && salt_b64[salt_len - 1] == '=' : salt_len--
+    let tag_b64: [u8 x 44] = @undefined
+    let tag_len = base64_encode_in(tag, &tag_b64)
+    while tag_len > 0 && tag_b64[tag_len - 1] == '=' : tag_len--
+    buf.write("$argon2id$v=19$m=")
+    buf.write_uint_ascii(memory_kib)
+    buf.write(",t=")
+    buf.write_uint_ascii(iterations)
+    buf.write(",p=")
+    buf.write_uint_ascii(parallelism)
+    buf.write_byte('$')
+    buf.write(&salt_b64[0 .. salt_len])
+    buf.write_byte('$')
+    buf.write(&tag_b64[0 .. tag_len])
+}
+
 /// Hashes `password` with Argon2id in PHC string format to `out` and returns the bytes written.
 ///
 /// Throws `invalid_input` on invalid parameters and `write` when `out` fails.
@@ -159,19 +203,19 @@ fn base64_nopad_encode(data: local &[u8]) String {
     random_bytes_in(&salt)
     let tag: [u8 x ARGON2_DEFAULT_TAG_LEN] = @undefined
     argon2id_in(password, &salt, &tag, memory_kib, iterations, parallelism, ARGON2_DEFAULT_TAG_LEN) !>
-    let buf = ByteBuffer.new(128)
-    buf.write("$argon2id$v=19$m=")
-    buf.write_uint_ascii(memory_kib)
-    buf.write(",t=")
-    buf.write_uint_ascii(iterations)
-    buf.write(",p=")
-    buf.write_uint_ascii(parallelism)
-    buf.write("$")
-    buf.write(base64_nopad_encode(&salt))
-    buf.write("$")
-    buf.write(base64_nopad_encode(&tag))
-    io.write_all(out, buf) ! throw .write
-    return buf.length
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            write_argon2_phc(buf, memory_kib, iterations, parallelism, &salt, &tag)
+            return buf.length - before
+        }
+        default => {
+            let buf = ByteBuffer.new(128)
+            write_argon2_phc(buf, memory_kib, iterations, parallelism, &salt, &tag)
+            io.write_all(out, buf) ! throw .write
+            return buf.length
+        }
+    }
 }
 
 /// Returns whether `password` matches an Argon2id PHC string (`$argon2id$v=19$...`).
