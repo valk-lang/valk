@@ -836,7 +836,23 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
     let on = value_from_exp(on_exp, scope, ctx.without_suggested_type()) !>
     let result_type_exp = exp.get(MATCH_EXP.type)
     let result_type: ?Type = null
-    if isset(result_type_exp) : result_type = type_from_exp(result_type_exp, scope) !>
+    let is_value_match = false
+    let infer_result = false
+    if isset(result_type_exp) {
+        result_type = type_from_exp(result_type_exp, scope) !>
+        is_value_match = true
+    } else if !ctx.in_stmt {
+        is_value_match = true
+        let suggested = ctx.suggested_type
+        if isset(suggested) && !suggested.is_void_type() {
+            result_type = suggested
+        } else {
+            infer_result = true
+        }
+    }
+    let result_from_literal = false
+    let pending_null_cases = Array[Value]{}
+    let pending_null_exps = Array[Exp]{}
 
     let pos = body.pos
     if !isset(pos) : body.bug("match body is missing a position")
@@ -1242,21 +1258,92 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
         let arm_tok = p.tok(true, true, false) !>
         let arm_exits = arm_tok == TOK.word && (p.word_is("throw") || p.word_is("return") || p.word_is("break") || p.word_is("continue"))
         let arm_block = arm_tok == TOK.sign && p.word_is("{")
-        if isset(result_type) && !arm_exits {
+        if is_value_match && !arm_exits {
             let value_exp = read_value_exp(p, true, true) !>
             if arm_block {
                 value_exp.error("A case of a value 'match' gives an expression: write a block as '<{ ... return value }', or an object as '.{ ... }'")
             }
-            let value = value_from_exp(value_exp, case_scope, ctx.with_suggested_type(result_type)) !>
-            if case_scope.did_return {
-                // An arm that never yields, like `panic(...)`
-                case_prefix.append(value)
-            } else {
-                // A match used as a value produces one; it does not end the path.
+            if !isset(result_type) && exp_is_bare_null(value_exp) {
                 all_cases_return = false
-                value = value_try_convert(value, case_scope, ctx, result_type) !>
-                result_type.compat_check(value.rett, value_exp) !>
-                casev.value2 = value
+                pending_null_cases.append(casev)
+                pending_null_exps.append(value_exp)
+            } else {
+                let arm_is_num_lit = exp_is_untyped_number(value_exp)
+                let arm_ctx = ctx.without_suggested_type()
+                if isset(result_type) && !(infer_result && result_from_literal && !arm_is_num_lit && !exp_is_bare_null(value_exp)) {
+                    arm_ctx = ctx.with_suggested_type(result_type)
+                }
+                let value = value_from_exp(value_exp, case_scope, arm_ctx) !>
+                if case_scope.did_return {
+                    // An arm that never yields, like `panic(...)`
+                    case_prefix.append(value)
+                } else {
+                    // A match used as a value produces one; it does not end the path.
+                    all_cases_return = false
+                    value.require_result() !>
+                    let known = result_type
+                    if !isset(known) {
+                        value = value_try_remove_nullable(value, case_scope, ctx) !>
+                        let base_t = value.rett
+                        if pending_null_cases.length > 0 {
+                            let target = base_t.is_nullable_type() ? base_t : base_t.nullable()
+                            result_type = target
+                            value = value_make_nullable(value)
+                            each pending_null_cases as nc, ni {
+                                let nv = vgen_null(target)
+                                nv.exp = pending_null_exps.get(ni) !? exp
+                                nc.value2 = nv
+                            }
+                            pending_null_cases.clear()
+                            pending_null_exps.clear()
+                        } else {
+                            result_type = base_t
+                        }
+                        result_from_literal = arm_is_num_lit
+                        casev.value2 = value
+                    } else {
+                        if infer_result && !known.is_void_type() && !value.rett.is_void_type() {
+                            if result_from_literal && !arm_is_num_lit && value.rett.get_non_nullable().is_number_type() {
+                                let target: ?Type = value.rett.get_non_nullable()
+                                each cases as prev {
+                                    let pv = prev.value2
+                                    if isset(pv) && pv.type != VAL.null && isset(target) {
+                                        target = type_holding_literal(pv, target, ctx.build)
+                                    }
+                                }
+                                if isset(target) {
+                                    let new_t = (known.is_nullable_type() || value.rett.is_nullable_type()) ? target.nullable() : target
+                                    known = new_t
+                                    result_type = new_t
+                                    each cases as prev {
+                                        let pv = prev.value2
+                                        if isset(pv) {
+                                            if pv.type == VAL.null {
+                                                let nv = vgen_null(new_t)
+                                                nv.exp = pv.exp
+                                                prev.value2 = nv
+                                            } else {
+                                                prev.value2 = value_try_convert(pv, case_scope, ctx, new_t) !>
+                                            }
+                                        }
+                                    }
+                                    result_from_literal = false
+                                }
+                            }
+                            if value.rett.is_nullable_type() && !known.is_nullable_type() {
+                                known = known.nullable()
+                                result_type = known
+                                each cases as prev {
+                                    let pv = prev.value2
+                                    if isset(pv) : prev.value2 = value_make_nullable(pv)
+                                }
+                            }
+                        }
+                        value = value_try_convert(value, case_scope, ctx, known) !>
+                        known.compat_check(value.rett, value_exp) !>
+                        casev.value2 = value
+                    }
+                }
             }
         } else {
             let stmt_exp = read_func_stmt_exp(p) !>
@@ -1268,6 +1355,12 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
         scope.absorb_removed(case_scope)
         cases.append(casev)
     }
+
+    if pending_null_cases.length > 0 {
+        exp.error("Cannot infer the result type of 'match' from 'null' alone; add ': ?Type' or a type annotation")
+    }
+    let final_rett = result_type ?? type_void(ctx.build)
+    each cases as c : c.rett = final_rett
 
     if cases.length == 0 {
         exp.error("The match statement must have atleast 1 case")
@@ -1347,8 +1440,9 @@ fn value_from_match_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
         type: VAL.match
         value1: on
         values: cases
-        rett: result_type ?? type_void(ctx.build)
+        rett: final_rett
         exp: exp
+        never_returns: all_cases_return
     }
     each cases as c {
         let arm_val = c.value2
