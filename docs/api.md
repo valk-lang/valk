@@ -105,6 +105,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn close() void !io:IoError
     // Returns a compressor writing `format` data to `out` at `level` (0 stores, 9 is smallest).
     + static fn new(out: Writer, format: Format, level: ?uint (null)) Compressor
+    // Resets the compressor to write a new stream to `out`, reusing its internal buffers.
+    + fn reset(out: Writer) void
     // Compresses `data` and returns its length, the number of input bytes accepted.
     + fn write(data: local &[u8]) uint !io:IoError
 }
@@ -119,6 +121,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + static fn new(source: Reader, format: Format) Decompressor
     // Fills `buf` with decompressed bytes and returns how many were written; 0 means the end.
     + fn read(buf: local mut &[u8]) uint !io:IoError
+    // Resets the decompressor to read a new stream from `source`, reusing its internal buffers.
+    + fn reset(source: Reader) void
 }
 ```
 
@@ -377,9 +381,9 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Returns a raw pointer to the first element.
     + fn items() *[T]
     // Converts each element to a `String` and joins them with `divider` between each pair.
-    + fn join(divider: String) String
+    + fn join(divider: local &[u8] ("")) String
     // Writes each element converted to `String` separated by `divider` to `out` and returns the bytes written.
-    + fn join_into(divider: String, out: Writer) uint !io:IoError
+    + fn join_into(divider: local &[u8], out: Writer) uint !io:IoError
     // Returns the last element without removing it.
     + fn last() T !LookupError
     // Returns a new array holding `func` applied to each element, in order.
@@ -645,6 +649,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn clear_until(index: uint) void
     // Returns an independent copy with the same contents and capacity.
     + fn clone() ByteBuffer
+    // Returns whether the contents end with `part`.
+    + fn ends_with(part: local &[u8]) bool
     // Grows the capacity to at least `minimum_capacity` bytes.
     + fn ensure_capacity(minimum_capacity: uint) void
     // Returns whether the contents equal the bytes of `str`; backs `buffer == str` (`$eq`).
@@ -681,8 +687,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn shrink_capacity(size: uint) void
     // Grows the length by `amount` bytes without writing them.
     + fn skip(amount: uint) void
-    // Returns whether the contents at byte `offset` begin with `str`.
-    + fn starts_with(str: String, offset: uint (0)) bool
+    // Returns whether the contents at byte `offset` begin with `part`.
+    + fn starts_with(part: local &[u8], offset: uint (0)) bool
     // Exchanges the contents and storage with `other`, without copying.
     + fn swap(other: ByteBuffer) void
     // Returns a copy of the contents as a new `String`.
@@ -937,7 +943,6 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn clone() HashMap[K, T]
     // Returns a shallow copy: a new map holding the same keys and values.
     + fn copy() HashMap[K, T]
-    // Returns the value stored under `key`; backs `map[key]`.
     + fn get(key: K) T !LookupError
     // Looks up `key`; when it is absent, removes `remove_key` and stores `replacement` under `key` instead, without probing for `key` twice.
     + fn get_or_replace(key: K, remove_key: K, replacement: T) (T, bool) !LookupError
@@ -1266,23 +1271,25 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Returns a copy of the string in new storage.
     + fn clone() String
     // Returns whether `part` occurs at or after byte offset `start_index`.
-    + fn contains(part: String, start_index: uint (0)) bool
+    + fn contains(part: local &[u8], start_index: uint (0)) bool
     // Returns whether `byte` occurs at or after byte offset `start_index`.
     + fn contains_byte(byte: u8, start_index: uint (0)) bool
     // Returns a new string holding a copy of the `length` bytes at `data`.
     + static fn copy_from_ptr(data: ptr, length: uint) String
     // Returns how many times `part` occurs, without overlaps; 0 for an empty `part`.
-    + fn count(part: String) uint
+    + fn count(part: local &[u8]) uint
     // The bytes as a zero-terminated C string, in a buffer that belongs to the thread.
     + get data_cstring: cstring @unsafe
     // Returns whether the string ends with the bytes of `part`; an empty `part` always matches.
-    + fn ends_with(part: String) bool
+    + fn ends_with(part: local &[u8]) bool
     // Returns whether both strings hold the same bytes; backs `==`.
     + fn equals(cmp: String) bool
     // Returns whether both strings are equal when ASCII letters are compared case-insensitively.
-    + fn equals_ignore_ascii_case(other: String) bool
+    + fn equals_ignore_ascii_case(other: local &[u8]) bool
     // Returns a copy with special characters written as backslash escapes, as in a string literal.
     + fn escape() String
+    // Writes `escape()` to `out` and returns the bytes written.
+    + fn escape_into(out: Writer) uint !io:IoError
     // Returns the byte at byte offset `index`; backs `str[i]`.
     + fn get(index: uint) u8
     // Returns whether the string sorts after `cmp` in byte order; backs `>`.
@@ -1296,13 +1303,13 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Parses the string as a hexadecimal unsigned integer: optional `+`, optional `0x`, digits.
     + fn hex_to_uint() uint !SyntaxError
     // Returns the byte offset of the first occurrence of `part` at or after `start_index`.
-    + fn index_of(part: String, start_index: uint (0)) uint !LookupError
+    + fn index_of(part: local &[u8], start_index: uint (0)) uint !LookupError
     // Returns the byte offset of the first `byte` at or after `start_index`.
     + fn index_of_byte(byte: u8, start_index: uint (0)) uint !LookupError
     // Returns whether every character is a Unicode letter or a byte in `allow_extra_bytes`.
-    + fn is_alpha(allow_extra_bytes: String ("")) bool
+    + fn is_alpha(allow_extra_bytes: ?local &[u8] (null)) bool
     // Returns whether every character is a Unicode letter, a number, or a byte in `allow_extra_bytes`.
-    + fn is_alpha_numeric(allow_extra_bytes: String ("")) bool
+    + fn is_alpha_numeric(allow_extra_bytes: ?local &[u8] (null)) bool
     // Returns whether the string has no bytes.
     + fn is_empty() bool
     // Returns whether the string is non-empty and holds only the digits `0`-`9`.
@@ -1312,45 +1319,55 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Returns whether the string holds only digits `0`-`9` and at most one `.`, with at least one digit.
     + fn is_number() bool
     // Returns whether every byte is allowed by `mask`, or with `mask_is_exclude`, whether none is.
-    + fn is_syntax(mask: String, mask_is_exclude: bool (false)) bool
+    + fn is_syntax(mask: local &[u8], mask_is_exclude: bool (false)) bool
     // Returns whether no character in the string has an upper-case mapping.
     + fn is_upper() bool
     // Returns the byte offset of the last occurrence of `part`.
-    + fn last_index_of(part: String) uint !LookupError
+    + fn last_index_of(part: local &[u8]) uint !LookupError
     // Splits the string into lines at `\n` and `\r\n`, without the line breaks.
     + fn lines() Array[String]
     // Returns the string with every character mapped to lower case by the Unicode case mappings.
     + fn lower() String
+    // Writes `lower()` to `out` and returns the bytes written.
+    + fn lower_into(out: Writer) uint !io:IoError
     // Returns whether the string sorts before `cmp`; backs `<`.
     + fn lt(cmp: String) bool
     // Returns whether the string equals `cmp` or sorts before it in byte order; backs `<=`.
     + fn lte(cmp: String) bool
     // Removes whitespace, or repeated copies of `part`, from the start of the string.
-    + fn ltrim(part: ?String (null), limit: uint (0)) String
+    + fn ltrim(part: ?local &[u8] (null), limit: uint (0)) String
     // Parses the string as an octal signed integer: optional `-` or `+`, optional `0c`, digits.
     + fn octal_to_int() int !SyntaxError
     // Parses the string as an octal unsigned integer: optional `+`, optional `0c`, digits.
     + fn octal_to_uint() uint !SyntaxError
     // Returns the string prefixed with the byte `char` (space by default) until it is `length` bytes long.
     + fn pad_left(length: uint, char: u8 (' ')) String
+    // Writes `pad_left(length, char)` to `out` and returns the bytes written.
+    + fn pad_left_into(length: uint, out: Writer, char: u8 (' ')) uint !io:IoError
     // Returns the string followed by the byte `char` (space by default) until it is `length` bytes long.
     + fn pad_right(length: uint, char: u8 (' ')) String
+    // Writes `pad_right(length, char)` to `out` and returns the bytes written.
+    + fn pad_right_into(length: uint, out: Writer, char: u8 (' ')) uint !io:IoError
     // Returns `len` random bytes, each drawn uniformly from the bytes of `characters`.
-    + static fn random(len: uint, characters: String ("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")) String
+    + static fn random(len: uint, characters: local &[u8] ("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")) String
     // Returns a substring of `length` bytes from `offset`; backs `str[offset .. length]`.
     + fn range(offset: uint, length: uint) String
     // Returns a `ByteReader` that reads the string's bytes from the start without copying them.
     + fn reader() ByteReader
     // Returns the string `count` times in a row; an empty string for 0.
     + fn repeat(count: uint) String
+    // Writes the string `count` times in a row to `out` and returns the bytes written.
+    + fn repeat_into(count: uint, out: Writer) uint !io:IoError
     // Returns a copy with every occurrence of `part` replaced by `with`.
-    + fn replace(part: String, with: String) String
+    + fn replace(part: local &[u8], with: local &[u8]) String
+    // Writes `replace(part, with)` to `out` and returns the bytes written.
+    + fn replace_into(part: local &[u8], with: local &[u8], out: Writer) uint !io:IoError
     // Removes whitespace, or repeated copies of `part`, from the end of the string.
-    + fn rtrim(part: ?String (null), limit: uint (0)) String
+    + fn rtrim(part: ?local &[u8] (null), limit: uint (0)) String
     // Splits the string on every occurrence of `on` and returns the parts, empty ones included.
-    + fn split(on: String, limit: uint (0)) Array[String]
+    + fn split(on: local &[u8], limit: uint (0)) Array[String]
     // Returns whether the string begins with the bytes of `part`; an empty `part` always matches.
-    + fn starts_with(part: String) bool
+    + fn starts_with(part: local &[u8]) bool
     // Parses the string as a decimal floating-point number.
     + fn to_float() f64 !SyntaxError
     // Parses the string as a decimal signed integer with an optional `-` or `+` sign.
@@ -1362,25 +1379,29 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Parses the string as a decimal unsigned integer, with an optional leading `+`.
     + fn to_uint() uint !SyntaxError
     // Removes whitespace, or repeated copies of `part`, from both ends of the string.
-    + fn trim(part: ?String (null), limit: uint (0)) String
+    + fn trim(part: ?local &[u8] (null), limit: uint (0)) String
     // Returns a copy with backslash escapes turned back into the bytes they stand for.
     + fn unescape() String
+    // Writes `unescape()` to `out` and returns the bytes written.
+    + fn unescape_into(out: Writer) uint !io:IoError
     // Returns the string with every character mapped to upper case by the Unicode case mappings.
     + fn upper() String
+    // Writes `upper()` to `out` and returns the bytes written.
+    + fn upper_into(out: Writer) uint !io:IoError
     // Returns an iterator that yields each UTF-8 character as its own `String`, for `each`.
     + fn utf8.chars() StringChars
     // Returns whether `part` occurs in the string starting on a character boundary.
-    + fn utf8.contains(part: String) bool
+    + fn utf8.contains(part: local &[u8]) bool
     // Returns the character at character index `index` as a `String`, or `""` past the end.
     + fn utf8.get(index: uint) String
     // Returns the character index of the first `part` at or after character `start_index`.
-    + fn utf8.index_of(part: String, start_index: uint (0)) uint !LookupError
+    + fn utf8.index_of(part: local &[u8], start_index: uint (0)) uint !LookupError
     // The number of UTF-8 characters, counted by walking the string from the start.
     + get utf8.length: uint
     // Returns a substring of `length` characters starting at character index `offset`.
     + fn utf8.range(offset: uint, length: uint) String
     // Splits the string on every occurrence of `on` that starts on a character boundary.
-    + fn utf8.split(on: String, limit: uint (0)) Array[String]
+    + fn utf8.split(on: local &[u8], limit: uint (0)) Array[String]
     // Returns a read-only view of `length` bytes from `offset`, sharing the storage.
     + fn view(offset: uint (0), length: uint (uint.$max)) &[u8]
     // Returns an iterator over the words, for `each`: the parts between ASCII whitespace, empty ones skipped. Unlike `split`, nothing is allocated.
@@ -1444,6 +1465,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 ```js
 // A character: a `u8` that renders as the character instead of its decimal code.
 + mode char for u8 {
+    // Returns a read-only one-byte view holding this character.
+    + fn to_bytes() &[u8]
     // Returns a one-byte `String` holding this character.
     + fn to_string() String
 }
@@ -1628,10 +1651,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: i16, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: i16, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -1678,10 +1709,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: i32, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: i32, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -1728,10 +1767,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: i64, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: i64, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -1778,10 +1825,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: i8, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: i8, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -1828,10 +1883,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: int, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: int, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -2002,10 +2065,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: u16, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: u16, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -2052,10 +2123,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: u32, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: u32, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -2104,10 +2183,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: u64, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: u64, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -2184,10 +2271,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: u8, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: u8, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Returns the byte an escape letter stands for, e.g. `n` gives `\n`.
@@ -2242,10 +2337,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_base_in(base: uint, buf: local mut &[u8], lowercase: bool (false)) uint
     // Writes the value as text in `base` to `out` and returns the bytes written.
     + fn to_base_into(base: uint, out: Writer, lowercase: bool (false)) uint !io:IoError
-    // Returns the value in uppercase hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
-    + fn to_hex() String
+    // Returns the value in hexadecimal without a `0x` prefix, e.g. `FF` or `-FF`.
+    + fn to_hex(lowercase: bool (false)) String
+    // Writes the hexadecimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_hex_in(out: local mut &[u8], lowercase: bool (false)) uint
+    // Writes the hexadecimal text to `out` and returns the bytes written.
+    + fn to_hex_into(out: Writer, lowercase: bool (false)) uint !io:IoError
     // Returns the value in decimal, with a leading `-` when negative.
     + fn to_string() String
+    // Writes the decimal text into `out` (at least `INT_TEXT_SIZE` bytes) and returns the byte count.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes the decimal text to `out` and returns the bytes written.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns how many zero bits come after the lowest one bit; the bit width for 0.
     + fn trailing_zeros() uint
     // Writes `value` to the first `size_of(SELF)` bytes of `to`, most significant first. Panics when `to` is shorter.
@@ -2300,6 +2403,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 ## Aliases for 'crypto'
 
 ```js
+// Buffer size required by `argon2id_hash_in` for PHC-formatted Argon2id hashes.
++ value ARGON2_HASH_TEXT_SIZE (128)
 // Length in bytes of a bcrypt hash string (`$2a$...`, 60 bytes).
 + value BCRYPT_HASH_SIZE (60)
 // The nonce size in bytes of every `Cipher`.
@@ -2331,6 +2436,8 @@ type c_long (int)
 + fn argon2id(password: local &[u8], salt: local &[u8], memory_kib: uint (65536), iterations: uint (3), parallelism: uint (1), length: uint (32)) String !CryptoError
 // Hashes `password` with Argon2id and a fresh 16-byte random salt in PHC string format.
 + fn argon2id_hash(password: local &[u8], memory_kib: uint (19456), iterations: uint (2), parallelism: uint (1)) String !CryptoError
+// Hashes `password` with Argon2id in PHC string format into `out` and returns the bytes written.
++ fn argon2id_hash_in(password: local &[u8], out: local mut &[u8], memory_kib: uint (19456), iterations: uint (2), parallelism: uint (1)) uint !CryptoError
 // Hashes `password` with Argon2id in PHC string format to `out` and returns the bytes written.
 + fn argon2id_hash_into(password: local &[u8], out: Writer, memory_kib: uint (19456), iterations: uint (2), parallelism: uint (1)) uint !CryptoError
 // Derives `length` raw bytes using Argon2id into `out` and returns `length`.
@@ -2551,17 +2658,27 @@ type c_long (int)
 
 ```js
 // A streaming BLAKE2b hash with a digest of 1 to 64 bytes and an optional key.
-+ class Blake2b {
++ class Blake2b is Hasher {
+    // Returns the BLAKE2b block size in bytes (128).
+    + fn block_size() uint
+    // Returns the configured digest size in bytes (1 to 64).
+    + fn digest_size() uint
     // Writes the `hash_size`-byte digest to the start of `out` and returns `hash_size`.
     + fn finish(out: local mut &[u8]) uint
+    // Returns the raw `hash_size`-byte BLAKE2b digest of `data` (64 bytes by default).
+    + static fn hash(data: local &[u8], hash_size: uint (64), key: ?local &[u8] (null)) String !CryptoError
     // Returns the 64-byte BLAKE2b digest of `data` as 128 hex characters.
-    + static fn hash_hex(data: local &[u8], key: ?String (null), lowercase: bool (true)) String !CryptoError
+    + static fn hash_hex(data: local &[u8], key: ?local &[u8] (null), lowercase: bool (true)) String !CryptoError
     // Writes the 64-byte BLAKE2b digest of `data` as 128 hex characters into `out` and returns 128.
-    + static fn hash_hex_in(data: local &[u8], out: local mut &[u8], key: ?String (null), lowercase: bool (true)) uint !CryptoError
+    + static fn hash_hex_in(data: local &[u8], out: local mut &[u8], key: ?local &[u8] (null), lowercase: bool (true)) uint !CryptoError
     // Writes the 64-byte BLAKE2b digest of `data` as 128 hex characters to `out` and returns 128.
-    + static fn hash_hex_into(data: local &[u8], out: Writer, key: ?String (null), lowercase: bool (true)) uint !CryptoError
+    + static fn hash_hex_into(data: local &[u8], out: Writer, key: ?local &[u8] (null), lowercase: bool (true)) uint !CryptoError
+    // Writes the raw `hash_size`-byte BLAKE2b digest of `data` into `out` and returns `hash_size`.
+    + static fn hash_in(data: local &[u8], out: local mut &[u8], hash_size: uint (64), key: ?local &[u8] (null)) uint !CryptoError
+    // Writes the raw `hash_size`-byte BLAKE2b digest of `data` to `out` and returns `hash_size`.
+    + static fn hash_into(data: local &[u8], out: Writer, hash_size: uint (64), key: ?local &[u8] (null)) uint !CryptoError
     // Returns a BLAKE2b hasher producing `hash_size` bytes, keyed with `key` when given.
-    + static fn new(hash_size: uint, key: ?String (null)) Blake2b !CryptoError
+    + static fn new(hash_size: uint (64), key: ?local &[u8] (null)) Blake2b !CryptoError
     // Resets the hasher to its initial state (preserving its digest size and key).
     + fn reset() void
     // Feeds more input into the hash.
@@ -2676,7 +2793,7 @@ type c_long (int)
     // Returns the Ed25519 key whose 32-byte private seed is `seed`.
     + static fn from_ed25519_seed(seed: local &[u8]) PrivateKey !KeyError
     // Reads a PEM private key: PKCS#8 (`BEGIN PRIVATE KEY`, or `ENCRYPTED PRIVATE KEY` with `password`) or the older RSA and EC forms.
-    + static fn from_pem(pem: String, password: ?String (null)) PrivateKey !KeyError
+    + static fn from_pem(pem: local &[u8], password: ?String (null)) PrivateKey !KeyError
     // Generates an ECDSA key on `curve`.
     + static fn generate_ec(curve: Curve (Curve.p256)) PrivateKey !KeyError
     // Generates an Ed25519 key.
@@ -2704,9 +2821,9 @@ type c_long (int)
     // Returns the Ed25519 public key with the 32 bytes `raw`.
     + static fn from_ed25519(raw: local &[u8]) PublicKey !KeyError
     // Reads a public key in JSON Web Key form (RFC 7517), as found in the JWKS documents of OAuth and OpenID providers.
-    + static fn from_jwk(jwk: String) PublicKey !KeyError
+    + static fn from_jwk(jwk: local &[u8]) PublicKey !KeyError
     // Reads a PEM public key (`BEGIN PUBLIC KEY`) or the key of a certificate (`BEGIN CERTIFICATE`).
-    + static fn from_pem(pem: String) PublicKey !KeyError
+    + static fn from_pem(pem: local &[u8]) PublicKey !KeyError
     // Returns the kind of key.
     + fn key_type() KeyType
     // Returns the key as PEM text (`BEGIN PUBLIC KEY`).
@@ -3209,9 +3326,9 @@ alias pid_t for i32
 // Creates the directory `path` and every missing parent, like `mkdir -p`.
 + fn create_dir_all(path: String, permissions: u32 (0c755)) void !io:IoError
 // Creates a new, empty directory with a unique name and returns its path.
-+ fn create_temp_dir(prefix: String ("tmp-"), dir: ?String (null)) String !io:IoError
++ fn create_temp_dir(prefix: local &[u8] ("tmp-"), dir: ?local &[u8] (null)) String !io:IoError
 // Creates a new, empty file with a unique name and returns its path.
-+ fn create_temp_file(prefix: String ("tmp-"), suffix: String (""), dir: ?String (null)) String !io:IoError
++ fn create_temp_file(prefix: local &[u8] ("tmp-"), suffix: ?local &[u8] (null), dir: ?local &[u8] (null)) String !io:IoError
 // Returns the current working directory.
 + fn cwd() String !io:IoError
 // Deletes `path` and, when it is a directory, everything inside it.
@@ -3245,7 +3362,7 @@ alias pid_t for i32
 // Takes a lock on the file at `path`, creating the file when it is missing, and returns it; also `FileLock.new`.
 + fn lock(path: String, exclusive: bool (true), timeout_ms: uint (0)) FileLock !io:IoError
 // Returns the MIME type for a file extension given without the dot, such as `png`.
-+ fn mime_type(ext_without_dot: String) String
++ fn mime_type(ext_without_dot: local &[u8]) String
 // Returns the last modification time of `path` in nanoseconds since the Unix epoch.
 + fn modified_time(path: String) uint !io:IoError
 // Moves or renames `from_path` to `to_path`.
@@ -3740,7 +3857,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // The message body, with chunked encoding removed; empty until the message is complete.
     + get body: String
     // Returns the value of one cookie; throws `LookupError` when the request has no cookie of that name.
-    + fn cookie(name: String) String !LookupError
+    + fn cookie(name: local &[u8]) String !LookupError
     // Returns the cookies of the request, by name.
     + fn cookies() Map[String]
     // Returns the uploaded files of a `multipart/form-data` body, by field name.
@@ -3748,7 +3865,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Returns the form fields of the request body.
     + fn form() Map[String]
     // Returns the value of the first header called `name`, compared without case, like `headers().get(name)` but without parsing the other headers.
-    + fn header(name: String) String !LookupError
+    + fn header(name: local &[u8]) String !LookupError
     // Returns the request headers, with names lowercased.
     + fn headers() Headers
     // Returns the request body as JSON.
@@ -3762,7 +3879,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Returns every value of each query string parameter, in order.
     + fn query_grouped() Map[Array[String]]
     // Returns the value of the query parameter `name`, like `query().get(name)` without parsing the other parameters.
-    + fn query_param(name: String) String !LookupError
+    + fn query_param(name: local &[u8]) String !LookupError
 }
 ```
 
@@ -3812,6 +3929,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + fn cookies_for(url: String) Array[Cookie]
     // Returns the `Cookie` header value for a request to `url`; empty when none matches.
     + fn header_for(url: String) String
+    // Writes the `Cookie` header value for a request to `url` to `out` and returns the bytes written.
+    + fn header_for_into(url: String, out: Writer) uint !io:IoError
     // The number of cookies that have not expired.
     + get length: uint
     // Stores `cookie` as if a response from `url` had set it.
@@ -3861,17 +3980,17 @@ type RequestHandler (atomic fn(Request)(Response))
     // Returns an independent copy with the same headers.
     + fn clone() Headers
     // Returns the value of the first field named `name`; also backs `headers[name]`.
-    + fn get(name: String) String !LookupError
+    + fn get(name: local &[u8]) String !LookupError
     // Returns the values of every field named `name` in order; empty when there is none.
-    + fn get_all(name: String) Array[String]
+    + fn get_all(name: local &[u8]) Array[String]
     // Returns whether a field named `name` exists.
-    + fn has(name: String) bool
+    + fn has(name: local &[u8]) bool
     // The number of fields, repeated names counted separately.
     + get length: uint
     // Creates an empty header list; also backs `Headers{}` and default construction.
     + static fn new() Headers
     // Removes every field named `name`.
-    + fn remove(name: String) void
+    + fn remove(name: local &[u8]) void
     // Replaces every field named `name` with one field holding `value`.
     + fn set(name: String, value: String) void
 }
@@ -3948,9 +4067,9 @@ type RequestHandler (atomic fn(Request)(Response))
     ~ boundary: String
 
     // Adds a text field.
-    + fn add_field(name: String, value: String) void
+    + fn add_field(name: local &[u8], value: local &[u8]) void
     // Adds a file with its file name, contents and media type.
-    + fn add_file(name: String, filename: String, data: local &[u8], content_type: String ("application/octet-stream")) void
+    + fn add_file(name: local &[u8], filename: local &[u8], data: local &[u8], content_type: local &[u8] ("application/octet-stream")) void
     // Sets `options.body` to this form and its `Content-Type` header.
     + fn apply(options: Options) void
     // Returns the complete body.
@@ -4035,7 +4154,7 @@ type RequestHandler (atomic fn(Request)(Response))
     + write_timeout_ms: uint
 
     // Sets an `Authorization: Basic` header with `user` and `password`.
-    + fn basic_auth(user: String, password: String) void
+    + fn basic_auth(user: local &[u8], password: local &[u8]) void
     // Removes every header set so far.
     + fn clear_headers() void
     // Returns `headers`, creating an empty set first when it is `null`.
@@ -4076,7 +4195,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // The request body; empty when there is none.
     + get body: String
     // Returns the value of one cookie; throws `LookupError` when the request has no cookie of that name.
-    + fn cookie(name: String) String !LookupError
+    + fn cookie(name: local &[u8]) String !LookupError
     // Returns the cookies of the request, by name.
     + fn cookies() Map[String]
     // Returns the uploaded files of a `multipart/form-data` body, by field name.
@@ -4084,7 +4203,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Returns the form fields of the request body.
     + fn form() Map[String]
     // Returns the value of the first header called `name`, compared without case, like `headers().get(name)` but without parsing the other headers.
-    + fn header(name: String) String !LookupError
+    + fn header(name: local &[u8]) String !LookupError
     // Returns the request headers, with names lowercased.
     + fn headers() Headers
     // Returns the request body as JSON.
@@ -4096,7 +4215,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Returns every value of each query string parameter, in order.
     + fn query_grouped() Map[Array[String]]
     // Returns the value of the query parameter `name`, like `query().get(name)` without parsing the other parameters.
-    + fn query_param(name: String) String !LookupError
+    + fn query_param(name: local &[u8]) String !LookupError
 }
 ```
 
@@ -4176,7 +4295,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Creates a Server-Sent Events response (`text/event-stream`): each value received from `channel` is sent as one event, its lines as `data:` lines.
     + static fn events(channel: Channel[String], headers: ?Headers (null)) Response
     // Creates a response that sends the file at `path`.
-    + static fn file(path: String, filename: ?String (null)) Response
+    + static fn file(path: String, filename: ?String (null), code: u16 (200), headers: ?Headers (null)) Response
     // The extra response headers, created empty on first access.
     + get headers: Headers
     // Creates a `text/html; charset=utf-8` response.
@@ -4196,7 +4315,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Sets the trailing header `name` to `value`, replacing earlier values for that name.
     + fn set_trailer(name: String, value: String) void
     // Creates a response whose body is streamed from `reader`.
-    + static fn stream(reader: Reader, content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null)) Response
+    + static fn stream(reader: Reader, content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null), code: u16 (200), headers: ?Headers (null)) Response
     // Creates a `text/plain; charset=utf-8` response.
     + static fn text(body: String, code: u16 (200), headers: ?Headers (null)) Response
     // Trailing headers sent after the response body over HTTP/2 and HTTP/3, created empty on first access.
@@ -4644,6 +4763,8 @@ alias Fd for i32
     + fn read_until(delimiter: u8) ?String !IoError
     // Writes the bytes up to, not including, the next `delimiter` to `out` and returns the bytes written, or `null` at the end of the input.
     + fn read_until_into(delimiter: u8, out: Writer) ?uint !IoError
+    // Switches to `reader` and discards any unread buffered bytes, reusing the buffer.
+    + fn reset(reader: Reader) void
 }
 ```
 
@@ -5023,15 +5144,15 @@ alias Fd for i32
 
 ```js
 // Writes a debug record with this thread's logger; see `Logger.write`.
-+ fn debug(message: String, fields: ?Map[Field] (null)) void
++ fn debug(message: local &[u8], fields: ?Map[Field] (null)) void
 // Returns this thread's logger, which the functions of this namespace write with.
 + fn default() Logger
 // Returns whether a record of `level` would be written.
 + fn enabled(level: Level) bool
 // Writes an error record with this thread's logger; see `Logger.write`.
-+ fn error(message: String, fields: ?Map[Field] (null)) void
++ fn error(message: local &[u8], fields: ?Map[Field] (null)) void
 // Writes an info record with this thread's logger; see `Logger.write`.
-+ fn info(message: String, fields: ?Map[Field] (null)) void
++ fn info(message: local &[u8], fields: ?Map[Field] (null)) void
 // Returns the lowest level that is written.
 + fn level() Level
 // Returns the level named `name`: `debug`, `info`, `warn` (or `warning`) or `error`, in any case, such as from an environment variable.
@@ -5049,7 +5170,7 @@ alias Fd for i32
 // Writes records to standard output, for every thread.
 + fn to_stdout() void
 // Writes a warning record with this thread's logger; see `Logger.write`.
-+ fn warn(message: String, fields: ?Map[Field] (null)) void
++ fn warn(message: local &[u8], fields: ?Map[Field] (null)) void
 // Returns this thread's logger with `fields` added to every record; see `Logger.with`.
 + fn with(fields: Map[Field]) Logger
 ```
@@ -5073,21 +5194,21 @@ alias Fd for i32
     + local_time: bool
 
     // Writes a debug record.
-    + fn debug(message: String, fields: ?Map[Field] (null)) void
+    + fn debug(message: local &[u8], fields: ?Map[Field] (null)) void
     // Returns whether a record of `level` would be written; use it to skip preparing expensive fields.
     + fn enabled(level: Level) bool
     // Writes an error record.
-    + fn error(message: String, fields: ?Map[Field] (null)) void
+    + fn error(message: local &[u8], fields: ?Map[Field] (null)) void
     // Writes an info record.
-    + fn info(message: String, fields: ?Map[Field] (null)) void
+    + fn info(message: local &[u8], fields: ?Map[Field] (null)) void
     // Returns a logger that writes to `out`, standard error when it is null.
     + static fn new(out: ?Writer (null), level: Level (Level.info), format: Format (Format.text)) Logger
     // Writes a warning record.
-    + fn warn(message: String, fields: ?Map[Field] (null)) void
+    + fn warn(message: local &[u8], fields: ?Map[Field] (null)) void
     // Returns a logger that writes where this one does and adds `fields` to every record, after the fields this logger already adds.
     + fn with(fields: Map[Field]) Logger
     // Writes a record of `level` with `message` and `fields`, when the level is enabled.
-    + fn write(level: Level, message: String, fields: ?Map[Field] (null)) void
+    + fn write(level: Level, message: local &[u8], fields: ?Map[Field] (null)) void
 }
 ```
 
@@ -5242,6 +5363,8 @@ alias Fd for i32
 ```js
 // The buffer size `SocketAddress.ip_in` and `to_string_in` require.
 + value ADDRESS_TEXT_SIZE (64)
+// The buffer size `Ssl.peer_certificate_sha256_in` requires (64 lowercase hex bytes).
++ value CERT_SHA256_TEXT_SIZE (64)
 type c_long (int)
 ```
 
@@ -5258,25 +5381,25 @@ type c_long (int)
 
 ```js
 // Queries DNS records of `record_type` for `name`.
-+ fn dns_lookup(name: String, record_type: DnsType, server: ?String (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
++ fn dns_lookup(name: local &[u8], record_type: DnsType, server: ?local &[u8] (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
 // Looks up `CNAME` targets for `name`.
-+ fn lookup_cname(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[String] !NetError
++ fn lookup_cname(name: local &[u8], server: ?local &[u8] (null), timeout_ms: uint (5000)) Array[String] !NetError
 // Looks up `MX` records for `name`, sorted by ascending `priority`.
-+ fn lookup_mx(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
++ fn lookup_mx(name: local &[u8], server: ?local &[u8] (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
 // Looks up `SRV` records for `name`, sorted by ascending `priority`.
-+ fn lookup_srv(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
++ fn lookup_srv(name: local &[u8], server: ?local &[u8] (null), timeout_ms: uint (5000)) Array[DnsRecord] !NetError
 // Looks up `TXT` records for `name` and returns each record's text value.
-+ fn lookup_txt(name: String, server: ?String (null), timeout_ms: uint (5000)) Array[String] !NetError
++ fn lookup_txt(name: local &[u8], server: ?local &[u8] (null), timeout_ms: uint (5000)) Array[String] !NetError
 // Receives once from the socket `fd` into `buf` and returns the number of bytes read.
 + fn recv(fd: i32, buf: local mut &[u8], timeout_ms: uint (5000)) uint !io:IoError
 // Connects to a TCP server; the same as `TcpConnection.new`.
-+ fn tcp_client(host: String, port: u16, timeout_ms: uint (5000), local_host: ?String (null), local_port: u16 (0)) TcpConnection !NetError
++ fn tcp_client(host: String, port: u16, timeout_ms: uint (5000), local_host: ?local &[u8] (null), local_port: u16 (0)) TcpConnection !NetError
 // Opens a listening TCP socket; the same as `TcpServer.new`.
 + fn tcp_server(host: String, port: u16, reuse_port: bool (false), timeout_ms: uint (5000)) atomic TcpServer !NetError
 // Opens a UDP socket that talks to one server; the same as `UdpClient.new`.
-+ fn udp_client(host: String, port: u16, timeout_ms: uint (5000), local_host: ?String (null), local_port: u16 (0)) UdpClient !NetError
++ fn udp_client(host: local &[u8], port: u16, timeout_ms: uint (5000), local_host: ?local &[u8] (null), local_port: u16 (0)) UdpClient !NetError
 // Binds a UDP socket to your own address; the same as `UdpServer.new`.
-+ fn udp_server(host: String, port: u16, reuse_address: bool (false), timeout_ms: uint (5000)) UdpServer !NetError
++ fn udp_server(host: local &[u8], port: u16, reuse_address: bool (false), timeout_ms: uint (5000)) UdpServer !NetError
 // Connects to a Unix domain stream socket at `path`.
 + fn unix_client(path: String, timeout_ms: uint (5000)) TcpConnection !NetError
 // Opens a listening Unix domain stream socket at `path`; the same as `UnixServer.new`.
@@ -5302,7 +5425,7 @@ type c_long (int)
     // Returns true when the chosen entry is an IPv6 address.
     + fn is_ipv6() bool
     // Resolves `host` and `port` for a stream socket, or a datagram socket when `datagram` is set.
-    + static fn new(host: String, port: u16, timeout_ms: uint (5000), datagram: bool (false), numeric_only: bool (false)) AddrInfo !NetError
+    + static fn new(host: local &[u8], port: u16, timeout_ms: uint (5000), datagram: bool (false), numeric_only: bool (false)) AddrInfo !NetError
     // Returns a pointer to the C `sockaddr` of the chosen entry; valid while this object lives.
     + fn sock_addr() *libc_gen_sockaddr
 }
@@ -5318,8 +5441,8 @@ type c_long (int)
 
     // Returns whether `ip` belongs to this CIDR prefix.
     + fn contains(ip: IpAddr) bool
-    // Creates a CIDR prefix from `addr` and `prefix`, masking off host bits.
-    + static fn new(addr: IpAddr, prefix: u8) Cidr !NetError
+    // Creates a CIDR prefix from `addr` and `prefix_bits`, masking off host bits.
+    + static fn new(addr: IpAddr, prefix_bits: u8) Cidr !NetError
     // Returns whether this prefix and `other` share at least one address.
     + fn overlaps(other: Cidr) bool
     // Parses a CIDR string such as `"192.168.1.0/24"` or `"2001:db8::/32"`.
@@ -5431,7 +5554,7 @@ type c_long (int)
     // Parses a numeric host such as `"127.0.0.1"`, `"::1"` or `"[::1]"`; never does a DNS lookup.
     + static fn parse(host: local &[u8], port: u16 (0)) SocketAddress !NetError
     // Resolves a host name or numeric host to one address, preferring IPv4 when both exist.
-    + static fn resolve(host: String, port: u16, timeout_ms: uint (5000)) SocketAddress !NetError
+    + static fn resolve(host: local &[u8], port: u16, timeout_ms: uint (5000)) SocketAddress !NetError
     // Returns the address with its port, as `"127.0.0.1:80"` or `"[::1]:80"`.
     + fn to_string() String
     // Writes `to_string()` into `buf` and returns the byte count.
@@ -5467,8 +5590,6 @@ type c_long (int)
     + fn close(timeout_ms: uint (5000)) void !NetError
     // Runs the client handshake on the socket `fd`.
     + fn connect(fd: i32, timeout_ms: uint (5000)) void !NetError
-    // Records `msg` as the error message and throws `ssl`.
-    + fn custom_error(msg: String) void !NetError
     // Returns the CA bundle files `new` tries, in order.
     + static fn default_ca_cert_paths() Array[String]
     // Returns the OpenSSL error code of the last failure; 0 when there was none.
@@ -5479,6 +5600,10 @@ type c_long (int)
     + static fn new() Ssl
     // Returns the SHA-256 fingerprint of the peer certificate as 64 lowercase hex characters.
     + fn peer_certificate_sha256() String !NetError
+    // Writes `peer_certificate_sha256()` (64 lowercase hex bytes) into `out` and returns 64.
+    + fn peer_certificate_sha256_in(out: local mut &[u8]) uint !NetError
+    // Writes `peer_certificate_sha256()` to `out` and returns 64.
+    + fn peer_certificate_sha256_into(out: Writer) uint !NetError
     // Returns the subject of the peer certificate in RFC 2253 form, such as `CN=alice,O=Example`.
     + fn peer_certificate_subject() String !NetError
     // Reads up to `buf.length` decrypted bytes into `buf` and returns the count.
@@ -5494,11 +5619,11 @@ type c_long (int)
     // Presents a certificate to the server during the handshake, for servers that ask clients to prove who they are (mutual TLS).
     + fn set_certificate(certificate_file: String, private_key_file: String, password: ?String (null)) void !NetError
     // Sets the TLS 1.2 and older ciphers as an OpenSSL cipher string.
-    + fn set_cipher_list(ciphers: String) void !NetError
+    + fn set_cipher_list(ciphers: local &[u8]) void !NetError
     // Sets the TLS 1.3 cipher suites as colon-separated names.
-    + fn set_cipher_suites(ciphers: String) void !NetError
+    + fn set_cipher_suites(ciphers: local &[u8]) void !NetError
     // Sets `host` as the server name (SNI) and as the name the peer certificate must match.
-    + fn set_host(host: String) void !NetError
+    + fn set_host(host: local &[u8]) void !NetError
     // Sets the highest TLS version this session accepts; throws `ssl` when OpenSSL rejects it.
     + fn set_max_version(version: TlsVersion) void !NetError
     // Sets the lowest TLS version this session accepts; throws `ssl` when OpenSSL rejects it.
@@ -5548,7 +5673,7 @@ type c_long (int)
     // Returns the address of this end of the connection.
     + fn local_address() SocketAddress !NetError
     // Resolves `host` and connects to it and `port` over TCP; also `net.tcp_client`.
-    + static fn new(host: String, port: u16, timeout_ms: uint (5000), local_host: ?String (null), local_port: u16 (0)) TcpConnection !NetError
+    + static fn new(host: String, port: u16, timeout_ms: uint (5000), local_host: ?local &[u8] (null), local_port: u16 (0)) TcpConnection !NetError
     // Returns the address of the peer.
     + fn peer_address() SocketAddress !NetError
     // Reads up to `buf.length` bytes into `buf` and returns the count.
@@ -5612,7 +5737,7 @@ type c_long (int)
     // Returns the local address the system bound this socket to.
     + fn local_address() SocketAddress !NetError
     // Opens a socket to the server at `host` and `port`; also `net.udp_client`.
-    + static fn new(host: String, port: u16, timeout_ms: uint (5000), local_host: ?String (null), local_port: u16 (0)) UdpClient !NetError
+    + static fn new(host: local &[u8], port: u16, timeout_ms: uint (5000), local_host: ?local &[u8] (null), local_port: u16 (0)) UdpClient !NetError
     // Returns the server's address.
     + fn peer_address() SocketAddress !NetError
     // Receives one datagram from the server into `buf` and returns its byte count.
@@ -5622,7 +5747,7 @@ type c_long (int)
     // Makes pending and later reads and writes throw `cancelled` once `token` is cancelled.
     + fn set_cancel(token: CancelToken) void
     // Sends multicast datagrams through the interface with the IPv4 address `interface_ip` (IPv4 sockets) instead of the default route.
-    + fn set_multicast_interface_v4(interface_ip: String) void !NetError
+    + fn set_multicast_interface_v4(interface_ip: local &[u8]) void !NetError
     // Sends multicast datagrams through interface `interface_index` (IPv6 sockets); 0 is the default route.
     + fn set_multicast_interface_v6(interface_index: u32) void !NetError
     // Whether multicast datagrams this socket sends are also delivered to receivers on this machine; on by default.
@@ -5703,17 +5828,17 @@ type c_long (int)
     // Closes the socket; does nothing when already closed. Throws `os` when closing fails.
     + fn close() void !io:IoError
     // Starts receiving datagrams sent to the IPv4 multicast `group` (`224.0.0.0/4`) on the interface with address `interface_ip`; `"0.0.0.0"` (the default) lets the system pick.
-    + fn join_multicast_v4(group: String, interface_ip: String ("0.0.0.0")) void !NetError
+    + fn join_multicast_v4(group: local &[u8], interface_ip: local &[u8] ("0.0.0.0")) void !NetError
     // Starts receiving datagrams sent to the IPv6 multicast `group` (`ff00::/8`) on interface `interface_index`; 0 (the default) lets the system pick.
-    + fn join_multicast_v6(group: String, interface_index: u32 (0)) void !NetError
+    + fn join_multicast_v6(group: local &[u8], interface_index: u32 (0)) void !NetError
     // Stops receiving the IPv4 multicast `group` joined on `interface_ip`.
-    + fn leave_multicast_v4(group: String, interface_ip: String ("0.0.0.0")) void !NetError
+    + fn leave_multicast_v4(group: local &[u8], interface_ip: local &[u8] ("0.0.0.0")) void !NetError
     // Stops receiving the IPv6 multicast `group` joined on `interface_index`.
-    + fn leave_multicast_v6(group: String, interface_index: u32 (0)) void !NetError
+    + fn leave_multicast_v6(group: local &[u8], interface_index: u32 (0)) void !NetError
     // Returns the address this socket is bound to.
     + fn local_address() SocketAddress !NetError
     // Binds a socket to your own `host` and `port`; also `net.udp_server`.
-    + static fn new(host: String, port: u16, reuse_address: bool (false), timeout_ms: uint (5000)) UdpServer !NetError
+    + static fn new(host: local &[u8], port: u16, reuse_address: bool (false), timeout_ms: uint (5000)) UdpServer !NetError
     // Receives up to `batch.capacity` datagrams into `batch`, waiting up to `read_timeout_ms`.
     + fn recv_batch(batch: UdpRecvBatch) uint !io:IoError
     // Receives one datagram into `buf` and returns its byte count and its sender.
@@ -5733,7 +5858,7 @@ type c_long (int)
     // Sets the IPv4 Don't-Fragment option (`IP_PMTUDISC_DO` on Linux; no-op on IPv6 and other OSes).
     + fn set_dont_fragment(enabled: bool) void !NetError
     // Sends multicast datagrams through the interface with the IPv4 address `interface_ip` (IPv4 sockets) instead of the default route.
-    + fn set_multicast_interface_v4(interface_ip: String) void !NetError
+    + fn set_multicast_interface_v4(interface_ip: local &[u8]) void !NetError
     // Sends multicast datagrams through interface `interface_index` (IPv6 sockets); 0 is the default route.
     + fn set_multicast_interface_v6(interface_index: u32) void !NetError
     // Whether multicast datagrams this socket sends are also delivered to receivers on this machine; on by default.
@@ -5845,7 +5970,7 @@ type c_long (int)
     // Returns the text of group `index`.
     + fn get(index: uint) ?String
     // Returns the text of the group called `name`.
-    + fn named(name: String) ?String
+    + fn named(name: local &[u8]) ?String
     // Returns the start and end byte offsets of group `index`.
     + fn range(index: uint) (uint, uint) !LookupError
     // Byte offset in `text` where the whole match starts.
@@ -5870,7 +5995,7 @@ type c_long (int)
     // Returns the number of capture groups, not counting the whole match.
     + fn group_count() uint
     // Returns the group index of the group called `name`.
-    + fn group_index(name: String) uint !LookupError
+    + fn group_index(name: local &[u8]) uint !LookupError
     // Returns the name of each group by group index, `null` for unnamed groups.
     + fn group_names() Array[?String]
     // Returns whether the pattern matches anywhere in `text`.
@@ -5878,7 +6003,7 @@ type c_long (int)
     // Returns the match that begins exactly at byte offset `start`, or `null`.
     + fn match_at(text: String, start: uint (0)) ?Match
     // Compiles `pattern` with the given `flags`.
-    + static fn new(pattern: String, flags: String ("")) Regex !RegexError
+    + static fn new(pattern: String, flags: ?local &[u8] (null)) Regex !RegexError
     // Returns `text` with the matches replaced by `replacement`, at most `limit` (0 means all).
     + fn replace(text: local &[u8], replacement: local &[u8], limit: uint (0)) String
     // Writes `text` with matches replaced by `replacement` to `out` and returns the bytes written.
@@ -6231,19 +6356,19 @@ type Loader (fn(String)(?String))
     // Clears all cached compiled templates so they recompile (or reload via `loader`) on next render.
     + fn clear_cache() void
     // Whether a template named `name` is registered.
-    + fn has(name: String) bool
+    + fn has(name: local &[u8]) bool
     // Creates an empty engine.
     + static fn new() Engine
     // Removes the registered template `name` and any cached compiled form of it.
-    + fn remove(name: String) void
+    + fn remove(name: local &[u8]) void
     // Renders the registered template `name` with `data` and returns the output.
-    + fn render(name: String, data: $T, options: ?RenderOptions (null)) String !ParseError
+    + fn render(name: local &[u8], data: $T, options: ?RenderOptions (null)) String !ParseError
     // Renders the template text `content` with `data` and returns the output.
     + fn render_content(content: String, data: $T, options: ?RenderOptions (null)) String !ParseError
     // Writes `render_content(content, data, options)` to `out` and returns the bytes written.
     + fn render_content_into(content: String, data: $T, out: Writer, options: ?RenderOptions (null)) uint !ParseError
     // Writes `render(name, data, options)` to `out` and returns the bytes written.
-    + fn render_into(name: String, data: $T, out: Writer, options: ?RenderOptions (null)) uint !ParseError
+    + fn render_into(name: local &[u8], data: $T, out: Writer, options: ?RenderOptions (null)) uint !ParseError
     // Registers `content` as the template named `name`, replacing any earlier one.
     + fn set(name: String, content: String) void
     // Registers `filter` for `{{ value | name }}` and `{{ value | name(args) }}`.
@@ -6395,11 +6520,11 @@ type Loader (fn(String)(?String))
 // Returns the UTC zone: offset 0, no daylight saving time.
 + fn utc() Zone
 // Returns the time zone called `name` in the IANA time zone database, such as `Europe/Amsterdam` or `America/New_York`.
-+ fn zone(name: String) Zone !ZoneError
++ fn zone(name: local &[u8]) Zone !ZoneError
 // Returns a zone following the POSIX TZ rule `rule`, such as `CET-1CEST,M3.5.0,M10.5.0/3`, and named after it.
 + fn zone_from_posix(rule: String) Zone !ZoneError
 // Returns a zone read from `data`, the contents of a TZif zone file, and named `name`.
-+ fn zone_from_tzif(data: String, name: String) Zone !ZoneError
++ fn zone_from_tzif(data: local &[u8], name: String) Zone !ZoneError
 ```
 
 ## Classes for 'time'
@@ -6433,17 +6558,17 @@ type Loader (fn(String)(?String))
     // Returns whether both values name the same instant; backs the `==` operator (`$eq`).
     + fn equals(other: DateTime) bool
     // Returns the value as text laid out by `pattern`.
-    + fn format(pattern: String) String
+    + fn format(pattern: local &[u8]) String
     // Writes `format(pattern)` into `buf` and returns the byte count.
-    + fn format_in(pattern: String, buf: local mut &[u8]) uint
+    + fn format_in(pattern: local &[u8], buf: local mut &[u8]) uint
     // Writes `format(pattern)` to `out` and returns the bytes written.
-    + fn format_into(pattern: String, out: Writer) uint !io:IoError
+    + fn format_into(pattern: local &[u8], out: Writer) uint !io:IoError
     // Returns the most bytes `format(pattern)` can write for any date.
-    + static fn format_size(pattern: String) uint
+    + static fn format_size(pattern: local &[u8]) uint
     // Parses `value` laid out by `pattern`, using the tokens of `format`.
-    + static fn from_format(value: local &[u8], pattern: String) DateTime !SyntaxError
-    // Parses `value` laid out by `pattern` as wall-clock time in `zone`; see `from_format` and, for times around a daylight saving change, `new_in`. An offset in the value wins over `zone`.
-    + static fn from_format_in(value: local &[u8], pattern: String, zone: Zone) DateTime !SyntaxError
+    + static fn from_format(value: local &[u8], pattern: local &[u8]) DateTime !SyntaxError
+    // Parses `value` laid out by `pattern` as wall-clock time in `zone`; see `from_format` and, for times around a daylight saving change, `new_in_zone`. An offset in the value wins over `zone`.
+    + static fn from_format_in_zone(value: local &[u8], pattern: local &[u8], zone: Zone) DateTime !SyntaxError
     // Parses ISO 8601 text as written by `to_iso8601`, such as `2024-03-05T14:07:09Z`, `2024-03-05 15:07:09.25+01:00` or `2024-03-05`.
     + static fn from_iso8601(value: local &[u8]) DateTime !SyntaxError
     // Reads a DateTime from a JSON string in ISO 8601 form (see `from_iso8601`).
@@ -6505,11 +6630,11 @@ type Loader (fn(String)(?String))
     // Creates a date and time from its components.
     + static fn new(year: ?int (null), month: ?uint (null), day: ?uint (null), hour: ?uint (null), minute: ?uint (null), second: ?uint (null), microsecond: ?uint (null)) DateTime !LookupError
     // Creates a date and time from its components as wall-clock time in `zone`.
-    + static fn new_in(zone: Zone, year: ?int (null), month: ?uint (null), day: ?uint (null), hour: ?uint (null), minute: ?uint (null), second: ?uint (null), microsecond: ?uint (null)) DateTime !LookupError
+    + static fn new_in_zone(zone: Zone, year: ?int (null), month: ?uint (null), day: ?uint (null), hour: ?uint (null), minute: ?uint (null), second: ?uint (null), microsecond: ?uint (null)) DateTime !LookupError
     // Returns the current UTC date and time.
     + static fn now() DateTime
     // Returns the current date and time in `zone`, such as `time.local_zone()`.
-    + static fn now_in(zone: Zone) DateTime
+    + static fn now_in_zone(zone: Zone) DateTime
     // Returns the second, 0 to 59.
     + fn second() uint
     // Returns the time from `earlier` to this value, negative when `earlier` is later.
@@ -6526,6 +6651,10 @@ type Loader (fn(String)(?String))
     + fn to_json_string() String
     // Returns `to_iso8601()`; `$auto` lets a `DateTime` convert to `String` implicitly.
     + fn to_string() String
+    // Writes `to_string()` into `out` and returns the byte count; see `to_iso8601_in`.
+    + fn to_string_in(out: local mut &[u8]) uint
+    // Writes `to_string()` to `out` and returns the bytes written; see `to_iso8601_into`.
+    + fn to_string_into(out: Writer) uint !io:IoError
     // Returns the whole seconds since the Unix epoch, rounded down (towards the past).
     + fn unix_seconds() int
     // Returns the microseconds since the Unix epoch.
@@ -6680,6 +6809,8 @@ type Loader (fn(String)(?String))
 + fn parse_query_grouped(query: local &[u8]) Map[Array[String]]
 // Removes the `.` and `..` segments from a URL path, as RFC 3986 section 5.2.4 describes.
 + fn remove_dot_segments(path: String) String
+// Writes `remove_dot_segments(path)` to `out` and returns the bytes written.
++ fn remove_dot_segments_into(path: local &[u8], out: Writer) uint !io:IoError
 ```
 
 ## Classes for 'url'
@@ -6706,6 +6837,8 @@ type Loader (fn(String)(?String))
 
     // Returns `host` or `host:port`, the form used in a `Host` header.
     + fn host_with_port() String
+    // Writes `host_with_port()` to `out` and returns the bytes written.
+    + fn host_with_port_into(out: Writer) uint !io:IoError
     // Resolves `reference`, a link found in the page at this URL, into an absolute `Url`.
     + fn resolve(reference: String) Url
     // Returns the URL as text: `scheme://user:password@host:port/path?query#fragment`.
@@ -6721,7 +6854,7 @@ type Loader (fn(String)(?String))
 
 ```js
 // Returns whether `email` looks like a valid email address, by a simple ASCII syntax check.
-+ fn email(email: String) bool
++ fn email(email: local &[u8]) bool
 ```
 
 ## Classes for 'validate'

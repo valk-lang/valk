@@ -4,7 +4,20 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.10.16
+- Release 0.11.0
++ Language ergonomics:
+  + Inferred `match` expression result types (`match x { ... }` without `: Type`), including `null` arm widening to `?T` and untyped numeric literal reconciliation, plus `<{ ... }>` value-scope `null` first-return widening
+  + Arrow closures (`fn(x) => expr`), standalone closure return-type inference, error-type inheritance (`!Err`), callable-union arity disambiguation, and improved closure parameter inference in `[T]` and `$T` generic calls
+  + Broad generic type inference: return-type-only generic calls (`let u: User = json.decode_to(text)`), generic static constructors (`let a: Array[int] = Array.new()`, `Weak.new(u)`, `Array.fill(42, 3)`), generic struct/class/container initializers (`Pair { first: 10, second: "hi" }`, `Array { 1, 2, 3 }`, `Map { "k" => 5 }`), generic function values specialized from expected callables, and fixed-array `const` size inference
+  + Struct/class field shorthand (`Point { x, y }`, `.{ x, y }`), bare `return { x, y }`, zero-alloc empty `.{}` for `local &[T]`, owned slice `.{ ... }` initializers, and union `.{ ... }` inference
+  + Dot shorthand everywhere context knows the type: LHS of `==`/`!=` (`.green == col`), ternary `then`-branches, chained `.new().add(5)`, `is .variant`, type unions, multi-variable typed `let`, and flow-narrowed nullable tuple destructuring
+  + Null-comparison narrowing (`x != null` / `x == null` narrow identically to `isset(x)`), duplicate `_` wildcards in `each`, and automatic temporary-to-read-only `local &T` borrowing
++ Standard library API & performance (`docs/guidelines.md`):
+  + Accepted `local &[u8]` across read-only text/byte APIs (`core`, `log`, `time`, `crypto`, `fs`, `regex`, `template`, `validate`, `http`, `net`, and `HashMap[String, T].get`) with zero-allocation `char.to_bytes() $auto` and `u8.to_ascii_string()`
+  + Replaced `""` optional defaults with `?local &[u8] (null)` in `String.{is_alpha, is_alpha_numeric}`, `fs.create_temp_file`, and `regex.Regex.new`; renamed `DateTime.{new_in, now_in, from_format_in}` to `*_in_zone` (freeing `_in` for buffer writers), renamed `Cidr.new(addr, prefix_bits)` and `ByteBuffer.starts_with(part)`, and made `net.Ssl.custom_error` private
+  + Added `_in`/`_into` variants across `String` (`lower_into`, `upper_into`, `replace_into`, `repeat_into`, `pad_left_into`, `pad_right_into`, `escape_into`, `unescape_into`), `Number` (`to_string_in/into`, `to_hex_in/into`), `DateTime` (`to_string_in/into`), `crypto.Blake2b` (`is Hasher` + `hash/hash_in/hash_into`), `crypto.argon2id_hash_in`, `url` (`host_with_port_into`, `remove_dot_segments_into`), `http.CookieJar.header_for_into`, and `net.Ssl.peer_certificate_sha256_in/into`
+  + Added `reset()` to `io.LineReader`, `compress.Compressor`, and `compress.Decompressor`; added `code`/`headers` to `http.Response.{file, stream}`, `ByteBuffer.ends_with`, `Array.join()` default divider, and `$to` on `net.SocketAddress.to_string()`
+  + Fixed `coro.temp_buffer()` aliasing and short-write bugs across `crypto`, `json`, `time`, `net`, `core`, `fs`, `html`, and `template`; made `DateTime.format_in` allocation-free; eliminated hot-path and loop allocations, switched queues to `Deque`, and added `ByteBuffer` fast paths across the standard library
 
 + Release 0.10.15
 + Standard library (`json`, `crypto`): added reusable `json.Document`, in-place `json.View` array mutations (`swap`, `reverse_range`), and direct `View` encoding; added reusable keyed `crypto.Aead`, zero-allocation `crypto.{encrypt_in, decrypt_in, seal_in, unseal_in}`, and `crypto.Blake2b.reset`
