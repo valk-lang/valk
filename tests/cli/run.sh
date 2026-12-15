@@ -1965,5 +1965,129 @@ if [ "$watch_ok" -ne 1 ]; then
     exit 1
 fi
 
+echo "> Build fingerprint cache skips unchanged rebuilds and invalidates on edits, missing outputs, or --clean"
+fp_dir="$workdir/fp-cache"
+mkdir -p "$fp_dir"
+fp_src="$fp_dir/main.valk"
+fp_out="$fp_dir/app"
+cat > "$fp_src" <<'EOF'
+fn main() {
+    println("fp-v1")
+}
+EOF
+fp_build1=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build1"; exit 1; }
+if [ "$($TIMEOUT "$fp_out$EXE_SUFFIX")" != "fp-v1" ]; then
+    echo "# Fingerprint build 1 produced wrong output"
+    exit 1
+fi
+fp_build2=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build2"; exit 1; }
+if ! printf '%s\n' "$fp_build2" | grep -q "Build fingerprint cache hit"; then
+    echo "# Unchanged rebuild did not hit the build fingerprint cache:"
+    echo "$fp_build2"
+    exit 1
+fi
+if [ "$($TIMEOUT "$fp_out$EXE_SUFFIX")" != "fp-v1" ]; then
+    echo "# Fingerprint cached binary produced wrong output"
+    exit 1
+fi
+# Edit source with identical byte length (defeats coarse-clock checks via content hash)
+cat > "$fp_src" <<'EOF'
+fn main() {
+    println("fp-v2")
+}
+EOF
+fp_build3=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build3"; exit 1; }
+if printf '%s\n' "$fp_build3" | grep -q "Build fingerprint cache hit"; then
+    echo "# Edited source unexpectedly hit the build fingerprint cache"
+    exit 1
+fi
+if [ "$($TIMEOUT "$fp_out$EXE_SUFFIX")" != "fp-v2" ]; then
+    echo "# Rebuild after edit produced wrong output"
+    exit 1
+fi
+# Deleting the output binary must invalidate the fingerprint cache
+rm -f "$fp_out" "$fp_out$EXE_SUFFIX"
+fp_build4=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build4"; exit 1; }
+if printf '%s\n' "$fp_build4" | grep -q "Build fingerprint cache hit" || [ ! -x "$fp_out$EXE_SUFFIX" ]; then
+    echo "# Missing output did not trigger rebuild"
+    exit 1
+fi
+# --clean must bypass the fingerprint cache
+fp_build5=$("$VALK" build "$fp_src" --no-warn -c -vvv -o "$fp_out" 2>&1) || { echo "$fp_build5"; exit 1; }
+if printf '%s\n' "$fp_build5" | grep -q "Build fingerprint cache hit"; then
+    echo "# Clean build unexpectedly hit the build fingerprint cache"
+    exit 1
+fi
+
+echo "> Sharded --release build links interfaces, generics, and shard-local globals"
+rs_dir="$workdir/release-shard"
+mkdir -p "$rs_dir"
+rs_out="$rs_dir/app"
+cat > "$rs_dir/worker.valk" <<'EOF'
+global local_bias: int (7)
+
+fn helper_step(x: int) int {
+    return x + local_bias
+}
+
+class Adder is Job {
+    base: int
+    fn run(v: int) int {
+        let arr = Array[int]{ this.base, v }
+        arr.sort()
+        return helper_step(arr[0] + arr[1])
+    }
+}
+EOF
+cat > "$rs_dir/main.valk" <<'EOF'
+use valk.json
+use valk.regex
+
+interface Job {
+    fn run(v: int) int;
+    fn run_twice(v: int) int {
+        return this.run(v) + this.run(v + 1)
+    }
+}
+
+fn make_job() Job {
+    return Adder { base: 10 }
+}
+
+fn main() {
+    let doc = json.decode("{\"n\": 5}") ! panic("bad json")
+    let re = regex.Regex.new("[0-9]+") ! panic("bad regex")
+    let replaced = re.replace_with("v42", fn(m: regex.Match) String {
+        return "[" + (m.get(0) ?? "") + "]"
+    })
+    let job = make_job()
+    let total = job.run_twice(doc.get("n").int)
+    println(replaced + ":" + total)
+}
+EOF
+rs_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --no-warn -c -vvv -o "$rs_out" 2>&1) || { echo "$rs_build"; exit 1; }
+rs_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# Sharded release binary failed"; exit 1; }
+if [ "$rs_run" != "v[42]:45" ]; then
+    echo "# Sharded release binary printed unexpected output: $rs_run"
+    exit 1
+fi
+rs_lto_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --lto --no-warn -vvv -o "$rs_out" 2>&1) || { echo "$rs_lto_build"; exit 1; }
+if printf '%s\n' "$rs_lto_build" | grep -q "Build fingerprint cache hit"; then
+    echo "# Toggling --lto unexpectedly hit the build fingerprint cache"
+    echo "$rs_lto_build"
+    exit 1
+fi
+rs_lto_cache=$(cache_dir "$rs_lto_build")
+if ls "$rs_lto_cache"/valk-release_s*.o > /dev/null 2>&1; then
+    echo "# --release --lto should optimize a single whole-program module without pre-opt sharding"
+    ls -la "$rs_lto_cache"
+    exit 1
+fi
+rs_lto_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# LTO release binary failed"; exit 1; }
+if [ "$rs_lto_run" != "v[42]:45" ]; then
+    echo "# LTO release binary printed unexpected output: $rs_lto_run"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 94"
+echo "# Test count: 97"

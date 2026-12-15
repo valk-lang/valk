@@ -9,6 +9,7 @@ use llvm
 class ObjectTask {
     unit_name: String
     ir_code: String
+    ir_key: String ("")
     path_o: String
     path_ir: String
     path_shared_o: String
@@ -25,10 +26,10 @@ class ObjectTask {
     parts: uint (1)
     optimize_us: uint (0)
     emit_us: uint (0)
-    // The IR cache could not be updated; the next build redoes this unit.
-    cache_skipped: bool (false)
+    ok: bool (false)
 
-    fn run() ?String {
+    fn run(machine: ?llvm.LLVMTargetMachineRef, llvm_ctx: ?llvm.LLVMContextRef, data_layout: String) ?String {
+        @unsafe
         let start = time.mono_us()
         if this.clang_args.length > 0 {
             let args = Array[String]{}
@@ -38,12 +39,12 @@ class ObjectTask {
                 return this.finish(start, this.failure("clang failed while emitting unit '" + this.unit_name + "':\n# Exit code: " + code + "\n# Output: " + output))
             }
         } else {
-            let error = llvm_emit_object(this)
+            let error = llvm_emit_object(this, machine, llvm_ctx, data_layout)
             if isset(error) : return this.finish(start, this.failure(error))
         }
 
         this.store_shared_object()
-        this.write_cached_ir()
+        this.ok = true
         return this.finish(start, null)
     }
 
@@ -52,26 +53,6 @@ class ObjectTask {
         if fs.exists(this.path_shared_o) : return
         let tmp = this.path_shared_o + "." + String.random(12)
         copy_into_cache_file(this.path_o, tmp, this.path_shared_o, false)
-    }
-
-    // A failed cache write never fails the build. The content lands in a
-    // private file first, so concurrent builds never see a partial file.
-    fn write_cached_ir() {
-        let path = this.path_ir + "-prev"
-        let tmp = path + "." + String.random(12)
-        if !this.replace_cached_ir(tmp, path) {
-            fs.delete_file(tmp) _
-            this.cache_skipped = true
-        }
-    }
-
-    fn replace_cached_ir(tmp: String, path: String) bool {
-        fs.write(tmp, this.ir_code) ! return false
-        #if OS == "win"
-        fs.delete_file(path) _
-        #end
-        fs.move(tmp, path) ! return false
-        return true
     }
 
     fn finish(start: uint, error: ?String) ?String {
@@ -85,132 +66,304 @@ class ObjectTask {
     }
 }
 
-class ObjectThreadCompletionQueue {
+class CachedUnitEntry {
+    key: String
+    parts: uint
+}
+
+class ObjectWorkerPool {
+    tasks: Array[atomic ObjectTask]
     mutex: atomic core.SyncMutex (.new())
-    gate: atomic thread.ThreadSuspendGate (.new())
-    completed: Array[uint] (.new())
+    next_index: uint (0)
+    stopped: bool (false)
+    all_pushed: bool (false)
 
-    fn push(index: uint) @threadsafe {
+    fn push(task: atomic ObjectTask) @threadsafe {
         this.mutex.lock()
-        this.completed.append(index)
+        this.tasks.append(task)
         this.mutex.unlock()
-        this.gate.signal()
     }
 
-    fn pop() ?uint @threadsafe {
+    fn mark_all_pushed() @threadsafe {
         this.mutex.lock()
-        let index: ?uint = this.completed.pop_first() !? null
+        this.all_pushed = true
         this.mutex.unlock()
-        return index
     }
 
-    fn is_empty() bool @threadsafe {
+    fn claim_next() (?atomic ObjectTask, bool) @threadsafe {
         this.mutex.lock()
-        let empty = this.completed.length == 0
+        let task: ?atomic ObjectTask = null
+        let done = false
+        if this.stopped {
+            done = true
+        } else if this.next_index < this.tasks.length {
+            task = this.tasks.get(this.next_index) !? null
+            this.next_index++
+        } else if this.all_pushed {
+            done = true
+        }
         this.mutex.unlock()
-        return empty
+        return (task, done)
     }
 
-    fn await_next() uint @threadsafe {
-        while true {
-            let index = this.pop()
-            if isset(index) : return index
-            this.gate.wait(fn() bool { return this.is_empty() })
+    fn mark_stopped() @threadsafe {
+        this.mutex.lock()
+        this.stopped = true
+        this.mutex.unlock()
+    }
+}
+
+fn object_worker_run(pool: atomic ObjectWorkerPool, use_clang: bool) ?String {
+    @unsafe
+    let machine: ?llvm.LLVMTargetMachineRef = null
+    let llvm_ctx: ?llvm.LLVMContextRef = null
+    let data_layout = ""
+    let worker_error: ?String = null
+
+    while true {
+        let task, done = pool.claim_next()
+        if done : break
+        if !isset(task) {
+            time.sleep_ns(100_000)
+            continue
+        }
+        if !use_clang && !isset(machine) {
+            let created, machine_error = llvm_create_machine(task)
+            if !isset(created) {
+                worker_error = machine_error ?? "LLVM failed to create a target machine"
+                pool.mark_stopped()
+                break
+            }
+            machine = created
+            llvm_ctx = llvm.LLVMContextCreate()
+            data_layout = llvm_machine_data_layout(created)
+        }
+        let err = task.run(machine, llvm_ctx, data_layout)
+        if isset(err) {
+            worker_error = err
+            pool.mark_stopped()
+            break
         }
     }
+
+    if isset(llvm_ctx) : llvm.LLVMContextDispose(llvm_ctx)
+    if isset(machine) : llvm.LLVMDisposeTargetMachine(machine)
+    return worker_error
 }
 
-class ObjectThreadGroup {
-    state: atomic ObjectThreadCompletionQueue (.{})
-    workers: Array[thread.Thread[?String]] (.new())
-    pending: uint (0)
-
-    static fn new() SELF {
-        return SELF {}
+fn make_object_task(build: Build, unit: Unit, ir_key: String, shared_o: String, parts_wanted: uint) atomic ObjectTask {
+    let clang_args = Array[String]{}
+    if build.options.use_clang {
+        clang_args = clang_object_args(build, unit)
+        build.print_verbose(3, "# clang " + clang_args.join(" "))
     }
-
-    fn start(index: uint, task: atomic ObjectTask) bool {
-        let state = this.state
-        let worker = thread.Thread[?String].start(fn() ?String {
-            let result = task.run()
-            state.push(index)
-            return result
-        }) ! { return false }
-        this.workers.append(worker)
-        this.pending++
-        return true
-    }
-
-    fn has_pending() bool {
-        return this.pending > 0
-    }
-
-    fn await_next() (uint, ?String) {
-        let index = this.state.await_next()
-        let worker = this.workers.get(index) ! { panic("Object thread group received an invalid completion index") }
-        let result = worker.await()
-        this.pending--
-        return (index, result)
+    return ObjectTask {
+        unit_name: unit.name
+        ir_code: unit.ir_code
+        ir_key: ir_key
+        path_o: unit.path_o
+        path_ir: unit.path_ir
+        path_shared_o: shared_o
+        llvm_triple: ir_target_triple(build.options.target)
+        cpu: build.options.cpu
+        clang_args: clang_args
+        optimize: build.options.optimize
+        debug: build.options.debug
+        parts_wanted: parts_wanted
     }
 }
 
-fn emit_unit_objects(build: Build) !Error {
-    let tasks = Array[atomic ObjectTask]{}
-    let units = Array[Unit]{}
+fn spawn_object_worker(
+    pool: atomic ObjectWorkerPool,
+    use_clang: bool,
+    workers: Array[thread.Thread[?String]],
+    errors: Array[String]
+) {
+    let worker = thread.Thread[?String].start(fn() ?String {
+        return object_worker_run(pool, use_clang)
+    }) ! {
+        errors.append("Failed to start object generation thread")
+        pool.mark_stopped()
+        return
+    }
+    workers.append(worker)
+}
+
+fn finish_object_tasks(
+    build: Build,
+    tasks: Array[atomic ObjectTask],
+    units: Array[Unit],
+    cache: Map[CachedUnitEntry],
+    errors: Array[String]
+) !Error {
+    each tasks as task, index {
+        if !task.ok : continue
+        let duration_ms = task.duration_us.to(float) / 1000
+        build.print_verbose(3, "> Object task: " + duration_ms.to_string(2, false) + "ms: " + task.path_ir)
+        let unit = units.get(index) ! build.error("Missing object generation unit (bug)")
+        unit.ir_code = ""
+        unit.object_parts = task.parts
+        object_parts_cleanup_stale(unit, task.parts)
+        cache.set(unit.name, CachedUnitEntry { key: task.ir_key, parts: task.parts })
+        if task.parts > 1 : build.print_verbose(3, "> Unit '" + unit.name + "' emitted as " + task.parts + " objects; optimize " + (task.optimize_us / 1000) + "ms, emit " + (task.emit_us / 1000) + "ms")
+    }
+
+    if errors.length > 0 : build.error(errors.join("\n\n"))
+}
+
+fn unit_est_ir_bytes(unit: Unit) uint {
+    let total: uint = 0
+    each unit.functions as func {
+        if !func.info_used : continue
+        total += func.get_ir_code().bytes
+    }
+    return total
+}
+
+fn sort_units_by_est_size(units: Array[Unit]) {
+    let sizes = Array[uint]{ 0 x units.length }
+    each units as unit, i : sizes[i] = unit_est_ir_bytes(unit)
+    let i: uint = 1
+    while i < units.length {
+        let cur_u = units[i]
+        let cur_s = sizes[i]
+        let j = i
+        while j > 0 && sizes[j - 1] < cur_s {
+            units.set(j, units[j - 1]) _
+            sizes.set(j, sizes[j - 1]) _
+            j--
+        }
+        units.set(j, cur_u) _
+        sizes.set(j, cur_s) _
+        i++
+    }
+}
+
+// Pipeline IR module assembly directly into LLVM worker threads so the first units
+// start optimizing and emitting machine code while later units are still being assembled.
+fn emit_modules_and_objects(build: Build) !Error {
+    mark_reachable(build) !>
 
     if !build.options.use_clang {
         llvm_init_object_target(build.options.target)
         llvm_check_cpu(build) !>
     }
 
+    let dir = object_output_dir(build) !>
+    let cache = build.options.is_clean_build ? Map[CachedUnitEntry]{} : load_units_cache(dir)
+    let cache_dirty = build.options.is_clean_build
+    let use_clang = build.options.use_clang
+    let limit = object_worker_limit()
+
+    // Sharded release path: generate each shard and push it to workers immediately
+    if build.lists.units.length == 1 && can_shard_release(build) {
+        let base_unit = build.lists.units.get(0) ! build.bug("Missing release unit")
+        if base_unit.is_used {
+            let plan = prepare_release_shard_plan(build, base_unit) !>
+            if isset(plan) {
+                let target_workers = plan.shards.length < limit ? plan.shards.length : limit
+                let pool: atomic ObjectWorkerPool = ObjectWorkerPool { tasks: Array[atomic ObjectTask].new(plan.shards.length) }
+                let workers = Array[thread.Thread[?String]]{}
+                let errors = Array[String]{}
+                let emitted_tasks = Array[atomic ObjectTask]{}
+                let emitted_units = Array[Unit]{}
+
+                each plan.shards as shard, idx {
+                    shard.ir_code = generate_release_shard_module(build, plan, shard, idx) !>
+                    let cached, ir_key, shared_o = prepare_unit_object(build, shard, dir, cache) !>
+                    if cached {
+                        if ir_key.length > 0 {
+                            cache.set(shard.name, CachedUnitEntry { key: ir_key, parts: shard.object_parts })
+                            cache_dirty = true
+                        }
+                        continue
+                    }
+                    let task = make_object_task(build, shard, ir_key, shared_o, 1)
+                    pool.push(task)
+                    emitted_tasks.append(task)
+                    emitted_units.append(shard)
+                    if workers.length + 1 < target_workers {
+                        spawn_object_worker(pool, use_clang, workers, errors)
+                    }
+                }
+
+                build.print_verbose(3, "> Unit '" + plan.base.name + "' emitted as " + plan.shards.length + " objects")
+                finish_release_shard_plan(build, plan)
+                pool.mark_all_pushed()
+
+                if emitted_tasks.length > 0 {
+                    let main_err = object_worker_run(pool, use_clang)
+                    if isset(main_err) : errors.append(main_err)
+                    each workers as worker {
+                        let err = worker.await()
+                        if isset(err) : errors.append(err)
+                    }
+                    finish_object_tasks(build, emitted_tasks, emitted_units, cache, errors) !>
+                    cache_dirty = true
+                }
+                if cache_dirty : save_units_cache(dir, build, cache)
+                return
+            }
+        }
+    }
+
+    // Standard multi-unit (or unsharded single-unit) path
+    let used_units = Array[Unit]{}
     each build.lists.units as unit {
-        let cached, shared_o = prepare_unit_object(build, unit) !>
-        if cached : continue
-        let clang_args = Array[String]{}
-        if build.options.use_clang {
-            clang_args = clang_object_args(build, unit)
-            build.print_verbose(3, "# clang " + clang_args.join(" "))
+        each unit.functions as func {
+            func.functions_used.clear()
+            func.globals_used.clear()
+            func.strings_used.clear()
         }
-        tasks.append(ObjectTask {
-            unit_name: unit.name
-            ir_code: unit.ir_code
-            path_o: unit.path_o
-            path_ir: unit.path_ir
-            path_shared_o: shared_o
-            llvm_triple: ir_target_triple(build.options.target)
-            cpu: build.options.cpu
-            clang_args: clang_args
-            optimize: build.options.optimize
-            debug: build.options.debug
-            parts_wanted: object_parts_wanted(build)
-        })
-        units.append(unit)
+        if unit.is_used : used_units.append(unit)
     }
 
-    sort_object_tasks_by_size(tasks, units)
-    run_object_tasks(build, tasks, units) !>
-}
+    if used_units.length > 1 : sort_units_by_est_size(used_units)
 
-// Schedule largest IR modules first so heavy units do not sit on the tail alone
-fn sort_object_tasks_by_size(tasks: Array[atomic ObjectTask], units: Array[Unit]) {
-    let i: uint = 1
-    while i < tasks.length {
-        let task = tasks.get(i) ! return
-        let unit = units.get(i) ! return
-        let size = task.ir_code.bytes
-        let j = i
-        while j > 0 {
-            let prev = tasks.get(j - 1) ! break
-            if prev.ir_code.bytes >= size : break
-            let prev_unit = units.get(j - 1) ! break
-            tasks.set(j, prev) _
-            units.set(j, prev_unit) _
-            j--
+    let target_workers = used_units.length < limit ? used_units.length : limit
+    let pool: atomic ObjectWorkerPool = ObjectWorkerPool { tasks: Array[atomic ObjectTask].new(used_units.length) }
+    let workers = Array[thread.Thread[?String]]{}
+    let errors = Array[String]{}
+    let emitted_tasks = Array[atomic ObjectTask]{}
+    let emitted_units = Array[Unit]{}
+    let parts_wanted = object_parts_wanted(build)
+
+    each used_units as unit {
+        unit.ir_code = generate_unit_module(build, unit) !>
+        each unit.functions as func {
+            if func.get_ir_code().length > 0 : func.set_ir_code("")
         }
-        tasks.set(j, task) _
-        units.set(j, unit) _
-        i++
+        let cached, ir_key, shared_o = prepare_unit_object(build, unit, dir, cache) !>
+        if cached {
+            if ir_key.length > 0 {
+                cache.set(unit.name, CachedUnitEntry { key: ir_key, parts: unit.object_parts })
+                cache_dirty = true
+            }
+            continue
+        }
+        let task = make_object_task(build, unit, ir_key, shared_o, parts_wanted)
+        pool.push(task)
+        emitted_tasks.append(task)
+        emitted_units.append(unit)
+        if workers.length + 1 < target_workers {
+            spawn_object_worker(pool, use_clang, workers, errors)
+        }
     }
+
+    pool.mark_all_pushed()
+
+    if emitted_tasks.length > 0 {
+        let main_err = object_worker_run(pool, use_clang)
+        if isset(main_err) : errors.append(main_err)
+        each workers as worker {
+            let err = worker.await()
+            if isset(err) : errors.append(err)
+        }
+        finish_object_tasks(build, emitted_tasks, emitted_units, cache, errors) !>
+        cache_dirty = true
+    }
+
+    if cache_dirty : save_units_cache(dir, build, cache)
 }
 
 fn object_worker_limit() uint {
@@ -222,58 +375,10 @@ fn object_worker_limit() uint {
 // A release unit is one module, optimized once as a whole; its machine code is then generated
 // in parallel, one object per part. Debug builds keep one object per unit
 fn object_parts_wanted(build: Build) uint {
-    if !build.options.optimize || build.options.debug || build.options.use_clang || build.options.target.os == "wasm" : return 1
+    if !build.options.optimize || build.options.debug || build.options.use_clang || build.options.target.os == "wasm" || build.lists.units.length > 1 : return 1
     let threads = core.cpu_thread_count()
     if threads < 2 : return 1
     return threads > 16 ? 16 : threads
-}
-
-fn run_object_tasks(build: Build, tasks: Array[atomic ObjectTask], units: Array[Unit]) !Error {
-    let group = ObjectThreadGroup.new()
-    let errors = Array[String]{}
-    let next: uint = 0
-    let limit = object_worker_limit()
-    let stopped = false
-
-    while next < tasks.length && next < limit {
-        let task = tasks.get(next) ! build.error("Missing object generation task (bug)")
-        if !group.start(next, task) {
-            errors.append("Failed to start object generation thread")
-            stopped = true
-            break
-        }
-        next++
-    }
-
-    while group.has_pending() {
-        let index, error = group.await_next()
-        let task = tasks.get(index) ! build.error("Missing completed object generation task (bug)")
-        let duration_ms = task.duration_us.to(float) / 1000
-        build.print_verbose(3, "> Object task: " + duration_ms.to_string(2, false) + "ms: " + task.path_ir)
-        if task.cache_skipped : build.print_verbose(2, "# IR cache not updated for unit: " + task.unit_name)
-        if isset(error) {
-            errors.append(error)
-            stopped = true
-        } else {
-            let unit = units.get(index) ! build.error("Missing object generation unit (bug)")
-            unit.ir_code = ""
-            unit.object_parts = task.parts
-            object_parts_record(unit, task.parts)
-            if task.parts > 1 : build.print_verbose(3, "> Unit '" + unit.name + "' emitted as " + task.parts + " objects; optimize " + (task.optimize_us / 1000) + "ms, emit " + (task.emit_us / 1000) + "ms")
-        }
-
-        if !stopped && next < tasks.length {
-            let next_task = tasks.get(next) ! build.error("Missing object generation task (bug)")
-            if group.start(next, next_task) {
-                next++
-            } else {
-                errors.append("Failed to start object generation thread")
-                stopped = true
-            }
-        }
-    }
-
-    if errors.length > 0 : build.error(errors.join("\n\n"))
 }
 
 fn clang_object_args(build: Build, unit: Unit) Array[String] {
@@ -296,38 +401,37 @@ fn clang_object_args(build: Build, unit: Unit) Array[String] {
     return args
 }
 
-fn prepare_unit_object(build: Build, unit: Unit) (bool, String) !Error {
-    if unit.ir_code.length == 0 : return (true, "")
-    let dir = object_output_dir(build) !>
+fn prepare_unit_object(build: Build, unit: Unit, dir: String, cache: Map[CachedUnitEntry]) (bool, String, String) !Error {
+    if unit.ir_code.length == 0 : return (true, "", "")
     unit.path_o = helper.add(dir, unit.name + ".o")
     unit.path_ir = helper.add(dir, unit.name + ".ir")
 
-    let path_prev = unit.path_ir + "-prev"
-    let unchanged = !build.options.is_clean_build
-        && fs.exists(unit.path_o)
-        && helper.file_has_same_content(path_prev, unit.ir_code)
-        && object_parts_cached(unit)
-    if unchanged {
-        unit.ir_code = ""
-        return (true, "")
+    let ir_hash = helper.ctxhash(unit.ir_code)
+    let ir_key = unit.ir_code.bytes.to_string() + ":" + ir_hash
+
+    if !build.options.is_clean_build {
+        let entry = cache.get(unit.name) !? null
+        if isset(entry) && entry.key == ir_key && fs.exists(unit.path_o) && object_parts_exist(unit, entry.parts) {
+            unit.ir_code = ""
+            return (true, "", "")
+        }
     }
 
-    let shared_o = shared_object_path(build, unit.ir_code)
+    let shared_o = shared_object_path(build, unit.ir_code.bytes, ir_hash)
     if !build.options.is_clean_build && shared_o.length > 0 && fs.exists(shared_o) {
         let copied = copy_into_cache_file(shared_o, unit.path_o + "." + String.random(12), unit.path_o, true)
         if copied {
-            write_ir_prev_file(path_prev, unit.ir_code)
             unit.object_parts = 1
-            object_parts_record(unit, 1)
+            object_parts_cleanup_stale(unit, 1)
             unit.ir_code = ""
             build.print_verbose(3, "> Shared object cache hit: " + unit.name)
-            return (true, "")
+            return (true, ir_key, "")
         }
     }
 
     // clang reads the IR from disk; the LLVM backend only writes it when emitting fails
     if build.options.use_clang : fs.write(unit.path_ir, unit.ir_code) ! build.error("Failed to write IR: " + unit.path_ir)
-    return (false, shared_o)
+    return (false, ir_key, shared_o)
 }
 
 fn copy_into_cache_file(src: String, tmp: String, dst: String, overwrite: bool) bool {
@@ -349,32 +453,14 @@ fn copy_into_cache_file(src: String, tmp: String, dst: String, overwrite: bool) 
     return true
 }
 
-fn write_ir_prev_file(path: String, ir_code: String) {
-    let tmp = path + "." + String.random(12)
-    fs.write(tmp, ir_code) ! {
-        fs.delete_file(tmp) _
-        return
-    }
-    #if OS == "win"
-    fs.delete_file(path) _
-    #end
-    fs.move(tmp, path) ! {
-        fs.delete_file(tmp) _
-    }
-}
-
-fn shared_object_path(build: Build, ir_code: String) String {
+fn shared_object_path(build: Build, ir_bytes: uint, ir_hash: String) String {
     let dir = build.cache.shared_object_dir
     if dir.length == 0 : return ""
-    let key = build.cache.shared_object_identity + "|" + ir_code.bytes + "|" + helper.ctxhash(ir_code)
+    let key = build.cache.shared_object_identity + "|" + ir_bytes + "|" + ir_hash
     return helper.add(dir, helper.ctxhash(key) + ".o")
 }
 
-// The number of objects a cached unit was emitted as lives next to it in `unit.o-parts`;
-// without it the object may be an incomplete part of an interrupted build
-fn object_parts_cached(unit: Unit) bool {
-    let text = fs.read(unit.path_o + "-parts") ! return false
-    let parts = text.trim().to_uint() ! return false
+fn object_parts_exist(unit: Unit, parts: uint) bool {
     if parts == 0 : return false
     let i: uint = 1
     while i < parts {
@@ -385,14 +471,55 @@ fn object_parts_cached(unit: Unit) bool {
     return true
 }
 
-fn object_parts_record(unit: Unit, parts: uint) {
-    let manifest = unit.path_o + "-parts"
-    fs.write(manifest, parts.to_string()) _
+fn object_parts_cleanup_stale(unit: Unit, parts: uint) {
     // Objects of an earlier build with more parts would be stale
     let i = parts > 1 ? parts : 1
     while fs.exists(object_part_path(unit.path_o, i)) {
         fs.delete_file(object_part_path(unit.path_o, i)) _
         i++
+    }
+}
+
+value UNITS_CACHE_FILE ("units.cache")
+
+fn load_units_cache(dir: String) Map[CachedUnitEntry] {
+    let entries = Map[CachedUnitEntry]{}
+    let text = fs.read(helper.add(dir, UNITS_CACHE_FILE)) ! return entries
+    let lines = text.split("\n")
+    each lines as line {
+        if line.bytes == 0 : continue
+        let cols = line.split("\t")
+        if cols.length < 3 : continue
+        let name = cols.get(0) ! continue
+        let key = cols.get(1) ! continue
+        let parts = (cols.get(2) ! continue).to_uint() ! continue
+        if parts > 0 : entries.set(name, CachedUnitEntry { key: key, parts: parts })
+    }
+    return entries
+}
+
+fn save_units_cache(dir: String, build: Build, entries: Map[CachedUnitEntry]) {
+    let buf = ByteBuffer.new(4096)
+    each build.lists.units as unit {
+        let entry = entries.get(unit.name) ! continue
+        buf.append_text(unit.name)
+        buf.write_byte('\t')
+        buf.append_text(entry.key)
+        buf.write_byte('\t')
+        buf.write_uint_ascii(entry.parts)
+        buf.write_byte('\n')
+    }
+    let path = helper.add(dir, UNITS_CACHE_FILE)
+    let tmp = path + "." + String.random(12)
+    fs.write(tmp, buf.to_string()) ! {
+        fs.delete_file(tmp) _
+        return
+    }
+    #if OS == "win"
+    fs.delete_file(path) _
+    #end
+    fs.move(tmp, path) ! {
+        fs.delete_file(tmp) _
     }
 }
 
@@ -413,6 +540,7 @@ fn object_output_dir(build: Build) String !Error {
     identity += "|"
     identity += build.options.target.target
     identity += build.options.optimize ? "|opt" : "|no-opt"
+    if build.options.lto : identity += "|lto"
     if build.options.cpu != "generic" : identity += "|cpu:" + build.options.cpu
     if build.options.io != "uring" : identity += "|io:" + build.options.io
     if build.options.debug : identity += "|debug"
@@ -474,18 +602,21 @@ fn prune_unit_cache(build: Build) {
     let keep = HashSet[String]{}
     keep.add("cache.lock")
     keep.add(CACHE_USED_STAMP)
+    keep.add(UNITS_CACHE_FILE)
+    keep.add(BUILD_FINGERPRINT_FILE)
     each build.lists.units as unit {
         keep.add(unit.name + ".o")
-        keep.add(unit.name + ".ir-prev")
         if build.options.use_clang : keep.add(unit.name + ".ir")
-        // The parts of a unit emitted in parallel, and their count
-        keep.add(unit.name + ".o-parts")
         let i: uint = 1
         while i < unit.object_parts {
             keep.add(unit.name + "." + i + ".o")
             i++
         }
     }
+    prune_unit_cache_keep(dir, keep)
+}
+
+fn prune_unit_cache_keep(dir: String, keep: HashSet[String]) {
     let names = fs.files_in(dir, false, true, false, true) ! return
     each names as name {
         if !keep.has(name) : fs.delete_file(helper.add(dir, name)) _
@@ -593,97 +724,187 @@ fn llvm_create_machine(task: atomic ObjectTask) (?llvm.LLVMTargetMachineRef, ?St
         llvm.LLVMDisposeMessage(host_cpu)
         llvm.LLVMDisposeMessage(host_features)
     }
-    let level: i32 = task.optimize ? llvm.LLVMCodeGenLevelAggressive : (task.debug ? llvm.LLVMCodeGenLevelNone : llvm.LLVMCodeGenLevelDefault)
+    // Non-optimized builds use `LLVMCodeGenLevelLess` (-O1 backend: SelectionDAG + stack slot
+    // coloring) rather than `None` (-O0 FastISel/GlobalISel, which bloats frames on Windows
+    // and miscompiles multi-word struct arguments under AArch64 GlobalISel on macOS).
+    let level: i32 = task.optimize ? llvm.LLVMCodeGenLevelDefault : llvm.LLVMCodeGenLevelLess
     let reloc: i32 = is_wasm ? llvm.LLVMRelocDefault : llvm.LLVMRelocPIC
     let machine = llvm.LLVMCreateTargetMachine(target, task.llvm_triple.data_cstring, cpu.data_cstring, features.data_cstring, level, reloc, llvm.LLVMCodeModelDefault)
     if !isset(machine) : return (null, "LLVM failed to create a target machine for: " + task.llvm_triple)
     return (machine, null)
 }
 
-fn llvm_emit_object(task: atomic ObjectTask) ?String {
+fn llvm_machine_data_layout(machine: llvm.LLVMTargetMachineRef) String {
     @unsafe
-    let machine, machine_error = llvm_create_machine(task)
-    if !isset(machine) : return machine_error ?? "LLVM failed to create a target machine"
-    let message: ?cstring = null
+    let layout = llvm.LLVMCreateTargetDataLayout(machine)
+    let text = llvm.LLVMCopyStringRepOfTargetData(layout)
+    let result: String = text
+    llvm.LLVMDisposeMessage(text)
+    llvm.LLVMDisposeTargetData(layout)
+    return result
+}
 
-    let context = llvm.LLVMContextCreate()
+fn llvm_emit_object(task: atomic ObjectTask, shared_machine: ?llvm.LLVMTargetMachineRef, shared_ctx: ?llvm.LLVMContextRef, shared_layout: String) ?String {
+    @unsafe
+    let owned_machine: ?llvm.LLVMTargetMachineRef = null
+    let machine = shared_machine
+    let data_layout = shared_layout
+    if !isset(machine) {
+        let created, machine_error = llvm_create_machine(task)
+        if !isset(created) : return machine_error ?? "LLVM failed to create a target machine"
+        machine = created
+        owned_machine = created
+        data_layout = llvm_machine_data_layout(created)
+    }
+
     let name = task.unit_name + ".ll"
-    let buffer = llvm.LLVMCreateMemoryBufferWithMemoryRangeCopy(task.ir_code.data, task.ir_code.bytes, name.data_cstring)
-    let module: ?llvm.LLVMModuleRef = null
-    message = null
+    let ir_data = task.ir_code.data
+    let ir_bytes = task.ir_code.bytes
+    let name_cstr = name.data_cstring
+    let triple_cstr = task.llvm_triple.data_cstring
+    let layout_cstr = data_layout.data_cstring
+    let path_o_cstr = task.path_o.data_cstring
+    let passes = task.optimize ? "default<O3>" : (task.debug ? "always-inline" : "always-inline,function(mem2reg,dce)")
+    let passes_cstr = passes.data_cstring
+    let do_passes = true
+    let do_optimize = task.optimize
+    let wants_parts = task.parts_wanted > 1
 
-    if llvm.LLVMParseIRInContext(context, buffer, @ref(module), @ref(message)) != 0 {
+    let owned_context: ?llvm.LLVMContextRef = null
+    let module: ?llvm.LLVMModuleRef = null
+    let message: ?cstring = null
+    let pass_error: ?llvm.LLVMErrorRef = null
+    let parse_failed = false
+    let emit_failed = false
+    let done = false
+    let optimize_us: uint = 0
+    let emit_us: uint = 0
+
+    gc.unlock()
+    let ctx = shared_ctx ?? <{
+        let c = llvm.LLVMContextCreate()
+        owned_context = c
+        return c
+    }
+    llvm.LLVMContextSetDiscardValueNames(ctx, 0)
+    let buffer = llvm.LLVMCreateMemoryBufferWithMemoryRangeCopy(ir_data, ir_bytes, name_cstr)
+    if llvm.LLVMParseIRInContext(ctx, buffer, @ref(module), @ref(message)) != 0 {
+        parse_failed = true
+    } else if isset(module) {
+        llvm.LLVMContextSetDiscardValueNames(ctx, 1)
+        llvm.LLVMSetTarget(module, triple_cstr)
+        llvm.LLVMSetDataLayout(module, layout_cstr)
+
+        if do_passes {
+            let opt_start = time.mono_us()
+            let options = llvm.LLVMCreatePassBuilderOptions()
+            if do_optimize : llvm.LLVMPassBuilderOptionsSetSLPVectorization(options, 1)
+            pass_error = llvm.LLVMRunPasses(module, passes_cstr, machine, options)
+            llvm.LLVMDisposePassBuilderOptions(options)
+            optimize_us = time.mono_us() - opt_start
+        }
+
+        if !isset(pass_error) && !wants_parts {
+            let emit_start = time.mono_us()
+            if llvm.LLVMTargetMachineEmitToFile(machine, module, path_o_cstr, llvm.LLVMObjectFile, @ref(message)) != 0 {
+                emit_failed = true
+            }
+            emit_us = time.mono_us() - emit_start
+            if !emit_failed {
+                if isset(message) {
+                    llvm.LLVMDisposeMessage(message)
+                    message = null
+                }
+                llvm.LLVMDisposeModule(module)
+                module = null
+                if isset(owned_context) {
+                    llvm.LLVMContextDispose(owned_context)
+                    owned_context = null
+                }
+                done = true
+            }
+        }
+    }
+    gc.lock()
+
+    task.optimize_us = optimize_us
+    task.emit_us = emit_us
+
+    if done {
+        if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
+        return null
+    }
+    if parse_failed {
         let detail = llvm_message_text(message)
         if isset(message) : llvm.LLVMDisposeMessage(message)
-        llvm.LLVMContextDispose(context)
-        llvm.LLVMDisposeTargetMachine(machine)
+        if isset(owned_context) : llvm.LLVMContextDispose(owned_context)
+        if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
         return "LLVM IR parse failed while emitting unit '" + task.unit_name + "':\n" + detail
     }
+    if isset(pass_error) {
+        let msg = llvm.LLVMGetErrorMessage(pass_error)
+        let detail: String = msg
+        llvm.LLVMDisposeErrorMessage(msg)
+        if isset(module) : llvm.LLVMDisposeModule(module)
+        if isset(owned_context) : llvm.LLVMContextDispose(owned_context)
+        if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
+        return "LLVM optimization failed for unit '" + task.unit_name + "':\n" + detail
+    }
+    if emit_failed {
+        let detail = llvm_message_text(message)
+        if isset(message) : llvm.LLVMDisposeMessage(message)
+        if isset(module) : llvm.LLVMDisposeModule(module)
+        if isset(owned_context) : llvm.LLVMContextDispose(owned_context)
+        if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
+        return "LLVM failed to emit object for unit '" + task.unit_name + "':\n" + detail
+    }
     if !isset(module) {
-        llvm.LLVMContextDispose(context)
-        llvm.LLVMDisposeTargetMachine(machine)
+        if isset(owned_context) : llvm.LLVMContextDispose(owned_context)
+        if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
         return "LLVM IR parser did not create a module while emitting unit: " + task.unit_name
     }
 
-    message = null
-    if llvm.LLVMVerifyModule(module, llvm.LLVMReturnStatusAction, @ref(message)) != 0 {
-        let detail = llvm_message_text(message)
-        if isset(message) : llvm.LLVMDisposeMessage(message)
-        llvm.LLVMDisposeModule(module)
-        llvm.LLVMContextDispose(context)
-        llvm.LLVMDisposeTargetMachine(machine)
-        return "LLVM IR verification failed while emitting unit '" + task.unit_name + "':\n" + detail
-    }
-    if isset(message) {
-        llvm.LLVMDisposeMessage(message)
-        message = null
-    }
-
-    llvm_configure_object_module(module, machine, task.llvm_triple)
-    let optimize_start = time.mono_us()
-    let opt_error = llvm_optimize_object_module(module, machine, task.optimize, task.debug)
-    if isset(opt_error) {
-        llvm.LLVMDisposeModule(module)
-        llvm.LLVMContextDispose(context)
-        llvm.LLVMDisposeTargetMachine(machine)
-        return "LLVM optimization failed for unit '" + task.unit_name + "':\n" + opt_error
-    }
-    task.optimize_us = time.mono_us() - optimize_start
-
+    // Partitioned multi-part emission for large single-unit release modules
     let emit_start = time.mono_us()
-    if task.parts_wanted > 1 {
-        let assignment = llvm_partition_module(module, task.parts_wanted, task.unit_name)
-        if assignment.parts > 1 {
-            // The optimized module as bitcode, which every part's thread reads on its own
-            let bitcode_buffer = llvm.LLVMWriteBitcodeToMemoryBuffer(module)
-            let bitcode = [u8]{ owner: null, data: llvm.LLVMGetBufferStart(bitcode_buffer).@cast(*[u8]), length: llvm.LLVMGetBufferSize(bitcode_buffer) }.to_string()
-            llvm.LLVMDisposeMemoryBuffer(bitcode_buffer)
-            llvm.LLVMDisposeModule(module)
-            llvm.LLVMContextDispose(context)
-            llvm.LLVMDisposeTargetMachine(machine)
-            // What the optimizer used goes back to the system before the parts ask for theirs
-            gc.release_memory()
-            let error = llvm_emit_partitions(task, bitcode, assignment)
-            task.emit_us = time.mono_us() - emit_start
-            if isset(error) : return error
-            task.parts = assignment.parts
-            return null
-        }
+    let assignment = llvm_partition_module(module, task.parts_wanted, task.unit_name)
+    if assignment.parts > 1 {
+        let bitcode_buffer = llvm.LLVMWriteBitcodeToMemoryBuffer(module)
+        let bitcode = [u8]{ owner: null, data: llvm.LLVMGetBufferStart(bitcode_buffer).@cast(*[u8]), length: llvm.LLVMGetBufferSize(bitcode_buffer) }.to_string()
+        llvm.LLVMDisposeMemoryBuffer(bitcode_buffer)
+        llvm.LLVMDisposeModule(module)
+        if isset(owned_context) : llvm.LLVMContextDispose(owned_context)
+        if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
+        gc.release_memory()
+        let error = llvm_emit_partitions(task, bitcode, assignment)
+        task.emit_us = time.mono_us() - emit_start
+        if isset(error) : return error
+        task.parts = assignment.parts
+        return null
     }
 
-    if llvm.LLVMTargetMachineEmitToFile(machine, module, task.path_o.data_cstring, llvm.LLVMObjectFile, @ref(message)) != 0 {
+    gc.unlock()
+    if llvm.LLVMTargetMachineEmitToFile(machine, module, path_o_cstr, llvm.LLVMObjectFile, @ref(message)) != 0 {
+        emit_failed = true
+    }
+    if !emit_failed {
+        if isset(message) {
+            llvm.LLVMDisposeMessage(message)
+            message = null
+        }
+        llvm.LLVMDisposeModule(module)
+        if isset(owned_context) : llvm.LLVMContextDispose(owned_context)
+    }
+    gc.lock()
+
+    if emit_failed {
         let detail = llvm_message_text(message)
         if isset(message) : llvm.LLVMDisposeMessage(message)
         llvm.LLVMDisposeModule(module)
-        llvm.LLVMContextDispose(context)
-        llvm.LLVMDisposeTargetMachine(machine)
+        if isset(owned_context) : llvm.LLVMContextDispose(owned_context)
+        if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
         return "LLVM failed to emit object for unit '" + task.unit_name + "':\n" + detail
     }
-
-    if isset(message) : llvm.LLVMDisposeMessage(message)
-    llvm.LLVMDisposeModule(module)
-    llvm.LLVMContextDispose(context)
-    llvm.LLVMDisposeTargetMachine(machine)
+    if isset(owned_machine) : llvm.LLVMDisposeTargetMachine(owned_machine)
     task.emit_us = time.mono_us() - emit_start
     return null
 }
@@ -899,12 +1120,13 @@ fn llvm_check_cpu(build: Build) !Error {
         ir_code: "define void @valk_cpu_probe() {\n  ret void\n}\n"
         path_o: helper.add(dir, "cpu-probe.o")
         path_ir: ""
+        path_shared_o: ""
         llvm_triple: ir_target_triple(build.options.target)
         cpu: cpu
         optimize: false
         debug: false
     }
-    let error = llvm_emit_object(probe)
+    let error = llvm_emit_object(probe, null, null, "")
     fs.delete_file(probe.path_o) _
     fatal_cpu_hint = ""
     if isset(error) : build.error("LLVM cannot compile for CPU '" + cpu + "': " + error)
@@ -923,34 +1145,6 @@ fn llvm_fatal_error(reason: cstring) {
 fn llvm_message_text(message: ?cstring) String {
     if !isset(message) : return "<no LLVM diagnostic>"
     return message
-}
-
-fn llvm_configure_object_module(module: llvm.LLVMModuleRef, machine: llvm.LLVMTargetMachineRef, triple: String) {
-    @unsafe
-    llvm.LLVMSetTarget(module, triple.data_cstring)
-    let layout = llvm.LLVMCreateTargetDataLayout(machine)
-    let text = llvm.LLVMCopyStringRepOfTargetData(layout)
-    llvm.LLVMSetDataLayout(module, text)
-    llvm.LLVMDisposeMessage(text)
-    llvm.LLVMDisposeTargetData(layout)
-}
-
-// Unoptimized builds still run two passes: `always-inline` is what makes the
-// `$inline` flag mean anything, and `mem2reg` promotes the alloca-per-local.
-// A debug build keeps the locals in memory for the debugger.
-fn llvm_optimize_object_module(module: llvm.LLVMModuleRef, machine: llvm.LLVMTargetMachineRef, optimize: bool, debug: bool) ?String {
-    @unsafe
-    let options = llvm.LLVMCreatePassBuilderOptions()
-    // Off by default in the C API, on in clang and opt from -O2
-    if optimize : llvm.LLVMPassBuilderOptionsSetSLPVectorization(options, 1)
-    let passes = optimize ? "default<O3>" : (debug ? "always-inline" : "always-inline,function(mem2reg)")
-    let error = llvm.LLVMRunPasses(module, passes.data_cstring, machine, options)
-    llvm.LLVMDisposePassBuilderOptions(options)
-    if !isset(error) : return null
-    let message = llvm.LLVMGetErrorMessage(error)
-    let detail: String = message
-    llvm.LLVMDisposeErrorMessage(message)
-    return detail
 }
 
 global llvm_options_set: bool (false)

@@ -41,6 +41,7 @@ fn parse_func_ast(func: Func) !Error {
     if func.is_test {
         test_init_scope(func, scope, ctx) !>
     }
+    let cached_body = false
     let init_global = func.global_init
     let exps = Array[Exp]{}
     if isset(init_global) {
@@ -67,7 +68,24 @@ fn parse_func_ast(func: Func) !Error {
             exps = Array[Exp]{ stmt }
         }
     } else {
-        exps = read_func_body_exps(body) !>
+        let cls = func.class
+        let shareable = isset(func.generic_from) || (isset(cls) && isset(cls.generic_from)) || func_is_view_variant(func)
+        if shareable {
+            let key = (body.src.id << 32) | body.i.to(uint)
+            let hit = b.cache.parsed_body_exps.get(key) !? null
+            if isset(hit) {
+                exps = hit.exps
+                b.stats.parse_LOC += hit.lines
+                cached_body = true
+            } else {
+                let loc_before = b.stats.parse_LOC
+                exps = read_func_body_exps(body) !>
+                b.cache.parsed_body_exps.set(key, CachedBodyExps { exps: exps, lines: b.stats.parse_LOC - loc_before })
+                cached_body = true
+            }
+        } else {
+            exps = read_func_body_exps(body) !>
+        }
     }
     let state = ParseState.new()
     append_body_exp_range(ctx, scope, state, exps, 0, exps.length) !>
@@ -114,18 +132,18 @@ fn parse_func_ast(func: Func) !Error {
         return
     }
 
-    func_release_ast(func, exps)
+    func_release_ast(func, exps, cached_body)
 }
 
-fn func_release_ast(func: Func, exps: Array[Exp]) {
-    func_release_exps(func, exps)
+fn func_release_ast(func: Func, exps: Array[Exp], keep_exps: bool (false)) {
+    func_release_exps(func, exps, keep_exps)
     func.body_scope = null
     func.alloca_scope = null
     func.defer_scope = null
     func.user_defer_stack = null
-    func.all_decls = .{}
-    func.buffer_pool = .{}
-    func.buffers_used = .{}
+    func.all_decls.clear()
+    func.buffer_pool = null
+    func.buffers_used = null
     func.local_returns = null
     func.literal_returns = null
     func.local_assign_decls = null
@@ -134,16 +152,13 @@ fn func_release_ast(func: Func, exps: Array[Exp]) {
     func.test_submit = null
 }
 
-fn func_release_exps(func: Func, exps: Array[Exp]) {
+fn func_release_exps(func: Func, exps: Array[Exp], keep_exps: bool (false)) {
     // A class's functions keep their source for view variants, also static ones: they can be
     // passed as callbacks over locked elements
     let retain = isset(func.class) && !func_is_view_variant(func) && !func.threadsafe
     func.pending_exps = null
-    if !retain {
-        each exps as exp : exp.release_children()
-    }
-    if !retain {
-        func.exp.clear_subs()
+    if !retain && !keep_exps {
+        if !func.is_literal : func.exp.clear_subs()
         func.generics = null
         func.args_exp = null
         func.rett_exp = null
@@ -152,13 +167,11 @@ fn func_release_exps(func: Func, exps: Array[Exp]) {
     }
 
     func.arg_scope.identifiers = null
-    func.arg_scope.decls.clear()
-    func.arg_scope.not_null.clear()
+    func.arg_scope.not_null = null
     let scope = func.body_scope
     if isset(scope) {
         scope.identifiers = null
-        scope.decls.clear()
-        scope.not_null.clear()
+        scope.not_null = null
     }
 }
 
@@ -425,7 +438,14 @@ fn append_globals_loop(ctx: Context, scope: Scope, exps: Array[Exp], start: uint
         ctx.build.pipeline.globals_loop_funcs.append(owner, true)
     }
 
-    each (global_init_order(ctx.build) !>) as global {
+    let cached = ctx.build.cached_global_init_order
+    let order = isset(cached) ? cached : (global_init_order(ctx.build) !>)
+    if !isset(cached) {
+        let prev = ctx.build.last_globals_loop_order
+        if !isset(prev) : ctx.build.last_globals_loop_order = order
+        else if !global_order_equals(prev, order) : ctx.build.globals_loop_dirty = true
+    }
+    each order as global {
         let iter_scope = scope.sub_scope()
         iter_scope.set_idf(global_name, Idf.for_global(global))
         iter_scope.set_idf(type_name, Idf.for_type(global.get_type() !>))
@@ -513,7 +533,8 @@ fn append_properties_loop(ctx: Context, scope: Scope, exps: Array[Exp], start: u
 // Convert one body-level EXP into a Value. Returns null for comments / skipped #if.
 fn body_value_from_exp(ctx: Context, scope: Scope, state: ParseState, exp: Exp) ?Value !Error {
     let func = ctx.get_func() !>
-    let first = func.buffers_used.length
+    let used_bufs = func.buffers_used
+    let first = isset(used_bufs) ? used_bufs.length : 0
     let value = body_value_from_exp_inner(ctx, scope, state, exp) !>
     return finish_body_value_buffers(func, first, value)
 }
@@ -1061,7 +1082,8 @@ fn make_defer_closure(owner: Func, scope: Scope, deferred_exp: Exp, at: Exp) Val
     let body_scope = arg_scope.sub_scope()
     body_scope.func = func
     let inner_ctx = Context.for_func(func).without_suggested_type()
-    let first_buffer = func.buffers_used.length
+    let used_bufs = func.buffers_used
+    let first_buffer = isset(used_bufs) ? used_bufs.length : 0
     let deferred_value: ?Value = null
     if deferred_exp.type == EXP.block {
         deferred_value = value_body_from_block_exp(inner_ctx, body_scope, deferred_exp) !>
@@ -1080,7 +1102,7 @@ fn make_defer_closure(owner: Func, scope: Scope, deferred_exp: Exp, at: Exp) Val
     func.alloca_scope = body_scope.sub_scope()
     func.defer_scope = body_scope.sub_scope()
     owner.unit.functions.append(func)
-    owner.effect_callees.append(func, true)
+    owner.add_effect_callee(func)
 
     func_finish_ast(func) !>
     func_prepare_closure(func) !>
@@ -1586,14 +1608,22 @@ fn value_from_if_exp(ctx: Context, scope: Scope, state: ParseState, exp: Exp) Va
     } else if es.did_return {
         scope.apply_issets(then_scope.not_null)
     } else {
-        let common = Array[Decl]{}
-        each then_scope.not_null as decl {
-            if es.not_null_check(decl) : common.append(decl, true)
+        let then_nn = then_scope.not_null
+        let else_nn = es.not_null
+        if isset(then_nn) || isset(else_nn) {
+            let common = Array[Decl]{}
+            if isset(then_nn) {
+                each then_nn as decl {
+                    if es.not_null_check(decl) : common.append(decl, true)
+                }
+            }
+            if isset(else_nn) {
+                each else_nn as decl {
+                    if then_scope.not_null_check(decl) : common.append(decl, true)
+                }
+            }
+            if common.length > 0 : scope.apply_issets(common)
         }
-        each es.not_null as decl {
-            if then_scope.not_null_check(decl) : common.append(decl, true)
-        }
-        scope.apply_issets(common)
     }
 
     return vgen_if(cond, then_vals, else_v, b, exp)

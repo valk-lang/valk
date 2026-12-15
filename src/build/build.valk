@@ -75,6 +75,10 @@ class Build {
     format_sources: Array[Source] (.{})
     formatted: Array[String] (.{})
     watch_files: Map[WatchFileStamp] (.{})
+    // Reused across `#loop globals` expansions within one settle round
+    cached_global_init_order: ?Array[Global] (null)
+    last_globals_loop_order: ?Array[Global] (null)
+    globals_loop_dirty: bool (false)
     //
     lsp_src: ?Source (null)
     lsp_cursor: u32 (0)
@@ -211,6 +215,11 @@ class Build {
             build_watch(options)
             return
         }
+        // Batch compiler builds allocate a large AST/IR graph and exit shortly after;
+        // a higher GC trigger avoids dozens of full collections mid-compile.
+        #if VALK_VERSION != "0.10.15"
+        if !isset(options.lsp) : gc.set_min_trigger(2048 * 1024 * 1024)
+        #end
         let b = Build.init(options)
         b.run() ! {}
         b.print_results()
@@ -231,6 +240,10 @@ class Build {
     }
 
     fn run_stages() !Error {
+        let build_start_unix_ns = time.unix_ns()
+        if this.tracks_fingerprint() : this.cache.fingerprint_key = build_fingerprint_key(this)
+        if this.can_use_fingerprint() && try_use_build_fingerprint(this) !> : return
+
         let func_ir_start = time.mono_us()
         let input_files = this.parse_inputs() !>
 
@@ -286,20 +299,21 @@ class Build {
 
         let object_start = time.mono_us()
         if this.options.needs_ir() {
-            generate_unit_modules(this) !>
             let mode = this.options.mode
             if mode == BUILDTYPE.exe || mode == BUILDTYPE.lib {
                 let lock_path = helper.add(object_output_dir(this) !>, "cache.lock")
                 let lock = helper.lock_acquire(lock_path) ! this.error("Failed to lock the object cache: " + lock_path)
                 defer helper.lock_release(lock)
 
-                emit_unit_objects(this) !>
+                emit_modules_and_objects(this) !>
                 prune_unit_cache(this)
                 this.stats.object_us = time.mono_us() - object_start
                 if this.options.static_library() : archive_unit_objects(this) !>
                 else : link_unit_objects(this) !>
+                if this.tracks_fingerprint() : save_build_fingerprint(this, build_start_unix_ns)
                 trim_object_cache(this)
             } else {
+                generate_unit_modules(this) !>
                 this.stats.object_us = time.mono_us() - object_start
                 if mode == BUILDTYPE.ir : this.write_ir_output() !>
             }
@@ -638,22 +652,36 @@ class Build {
         return unit
     }
 
-    // Spread monomorphized generics across deterministic shard units for parallel codegen & caching
-    fn get_generic_shard_unit(base: Unit, key: String) Unit {
+    // Spread heavily-monomorphized generic classes across deterministic shard units
+    fn get_generic_class_shard_unit(base: Unit, key: String) Unit {
         if this.options.single_unit || base.is_generic_shard : return base
-        let shard = (helper.ctxhash_u32(key) % 16).to(uint)
+        base.generic_class_count++
+        if base.generic_class_count <= 1 : return base
+        return this.get_generic_shard_slot(base, (helper.ctxhash_u32(key) % 8).to(uint), 8)
+    }
+
+    // Spread monomorphized generic functions across shards only for heavy generic files
+    fn get_generic_func_shard_unit(base: Unit, key: String) Unit {
+        if this.options.single_unit || base.is_generic_shard : return base
+        base.generic_func_count++
+        if base.generic_func_count <= 24 : return base
+        return this.get_generic_shard_slot(base, (helper.ctxhash_u32(key) % 4).to(uint), 4)
+    }
+
+    fn get_generic_shard_slot(base: Unit, shard: uint, max_shards: uint) Unit {
         if shard == 0 : return base
         let shards = base.generic_shards
         if !isset(shards) {
             let created = Array[?Unit]{}
             let i: uint = 0
-            while i < 16 {
+            while i < max_shards {
                 created.append(null)
                 i++
             }
             base.generic_shards = created
             shards = created
         }
+        while shards.length <= shard : shards.append(null)
         let existing = shards.get(shard) !? null
         if isset(existing) : return existing
         let unit = Unit {

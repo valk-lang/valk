@@ -1,13 +1,27 @@
+// Field order packs pointers first and the 8 bools together so a Scope fits a 128-byte GC slot.
 class Scope {
     parent: ?Scope
     identifiers: ?IdfMap
-    allow_unsafe: bool (false)
     unsafe_directive: ?UnsafeDirective (null)
     // Function-body AST: ordered list of Values (including if/while/let as void values)
     values: Array[Value] (.{})
     // Owning function when this is a func/body scope
     func: ?Func (null)
-    // Control-flow bookkeeping
+    // Set on the body scope of a `lock` block: the call that releases it
+    lock_release: ?Value (null)
+    // Created on first use; most scopes never touch them
+    loop_invalidated: ?Array[Decl] (null)
+    loop_trusted: ?Array[Decl] (null)
+    not_null_removed: ?Array[Decl] (null)
+    not_null: ?Array[Decl] (null)
+    vscope_returns: ?Array[Value] (null)
+    // Inside `value?.rest`: the checked value, which `rest` starts from
+    chain_receiver: ?Value (null)
+    vscope_rett: ?Type (null)
+    // Names declared by statements an editor build skipped; using one fails quietly
+    broken_names: ?Array[String] (null)
+    // Control-flow & safety flags (8 bools = 8 bytes)
+    allow_unsafe: bool (false)
     did_return: bool (false)
     reported_unreachable: bool (false)
     must_return: bool (false)
@@ -15,21 +29,6 @@ class Scope {
     must_throw: bool (false)
     is_loop: bool (false)
     did_break: bool (false)
-    // Set on the body scope of a `lock` block: the call that releases it
-    lock_release: ?Value (null)
-    // Created on first use; most scopes never touch them
-    loop_invalidated: ?Array[Decl] (null)
-    loop_trusted: ?Array[Decl] (null)
-    not_null_removed: ?Array[Decl] (null)
-    // Locals declared in this scope (order preserved for IR later)
-    decls: Array[Decl] (.{})
-    not_null: Array[Decl] (.{})
-    vscope_returns: ?Array[Value] (null)
-    // Inside `value?.rest`: the checked value, which `rest` starts from
-    chain_receiver: ?Value (null)
-    vscope_rett: ?Type (null)
-    // Names declared by statements an editor build skipped; using one fails quietly
-    broken_names: ?Array[String] (null)
 
     static fn new(parent: ?Scope (null)) SELF {
         return SELF {
@@ -86,29 +85,36 @@ class Scope {
 
     fn not_null_check(decl: Decl) bool {
         if this.is_not_null_removed(decl) : return false
-        if this.not_null.contains(decl) : return true
+        let nn = this.not_null
+        if isset(nn) && nn.contains(decl) : return true
         let p = this.parent
         if isset(p) : return p.not_null_check(decl)
         return false
     }
 
     fn not_null_check_relied(decl: Decl) bool {
-        let loops = Array[Scope]{}
-        return this.not_null_check_relied_from(decl, loops)
+        return this.not_null_check_relied_from(decl, null)
     }
 
     // Records the fact on every loop crossed between the use and the scope that
     // holds it: the check before a loop only covers the first iteration, so an
     // enclosing loop that invalidates the fact later must still be diagnosed.
-    fn not_null_check_relied_from(decl: Decl, loops: Array[Scope]) bool {
+    fn not_null_check_relied_from(decl: Decl, loops: ?Array[Scope]) bool {
         if this.is_not_null_removed(decl) : return false
-        if this.not_null.contains(decl) {
-            each loops as loop : loop.loop_trusted_list().append(decl, true)
+        let nn = this.not_null
+        if isset(nn) && nn.contains(decl) {
+            if isset(loops) {
+                each loops as loop : loop.loop_trusted_list().append(decl, true)
+            }
             return true
         }
         let p = this.parent
         if !isset(p) : return false
-        if this.is_loop : loops.append(this)
+        if this.is_loop {
+            let list = loops ?? Array[Scope]{}
+            list.append(this)
+            loops = list
+        }
         return p.not_null_check_relied_from(decl, loops)
     }
 
@@ -121,7 +127,13 @@ class Scope {
         if decl.mut_borrowed : return
         let removed = this.not_null_removed
         if isset(removed) : removed.remove_value(decl)
-        this.not_null.append(decl, true)
+        let nn = this.not_null
+        if !isset(nn) {
+            let a = Array[Decl]{}
+            this.not_null = a
+            nn = a
+        }
+        nn.append(decl, true)
     }
 
     // Facts a nested body dropped are dropped here too, unless the body never falls through
@@ -132,7 +144,8 @@ class Scope {
     }
 
     fn clear_not_null(decl: Decl) {
-        this.not_null.remove_value(decl)
+        let nn = this.not_null
+        if isset(nn) : nn.remove_value(decl)
         this.not_null_removed_list().append(decl, true)
         this.record_loop_invalidation(decl)
     }
@@ -167,9 +180,8 @@ class Scope {
         }
     }
 
-    // Every caller declares a new Decl, so neither list can already hold it.
+    // Every caller declares a new Decl, so the list cannot already hold it.
     fn add_decl(decl: Decl) {
-        this.decls.append(decl)
         let f = this.func
         if isset(f) : f.all_decls.append(decl)
     }
@@ -193,13 +205,15 @@ class Scope {
 
     // The name is hashed once for the whole parent chain
     fn get_idf_hashed(name: String, hash: uint) ?Idf {
-        let m = this.identifiers
-        if isset(m) {
-            let idf = m.get_hashed(name, hash)
-            if isset(idf) : return idf
+        let cur: ?Scope = this
+        while isset(cur) {
+            let m = cur.identifiers
+            if isset(m) {
+                let idf = m.get_hashed(name, hash)
+                if isset(idf) : return idf
+            }
+            cur = cur.parent
         }
-        let parent = this.parent
-        if isset(parent) : return parent.get_idf_hashed(name, hash)
         return null
     }
 
@@ -208,13 +222,15 @@ class Scope {
     }
 
     fn find_scope_idf_hashed(name: String, hash: uint) ?Idf {
-        let m = this.identifiers
-        if isset(m) {
-            let idf = m.get_hashed(name, hash)
-            if isset(idf) && idf.type == IDF.scope : return idf
+        let cur: ?Scope = this
+        while isset(cur) {
+            let m = cur.identifiers
+            if isset(m) {
+                let idf = m.get_hashed(name, hash)
+                if isset(idf) && idf.type == IDF.scope : return idf
+            }
+            cur = cur.parent
         }
-        let parent = this.parent
-        if isset(parent) : return parent.find_scope_idf_hashed(name, hash)
         return null
     }
 
@@ -273,11 +289,15 @@ class IdfMap {
         return this.names.length
     }
 
-    fn find(name: String, hash: uint) ?uint {
+    fn find(name: String, hash: uint) ?uint $inline {
         let index = this.index
         if isset(index) : return index.get(name) !? null
-        each this.hashes as h, i {
-            if h == hash && (this.names.get(i) !? "") == name : return i
+        let hashes = this.hashes
+        let len = hashes.length
+        let i: uint = 0
+        while i < len {
+            if hashes[i] == hash && this.names[i] == name : return i
+            i++
         }
         return null
     }
@@ -286,9 +306,9 @@ class IdfMap {
         return this.get_hashed(name, name.hash())
     }
 
-    fn get_hashed(name: String, hash: uint) ?Idf {
+    fn get_hashed(name: String, hash: uint) ?Idf $inline {
         let i = this.find(name, hash) ?! return null
-        return this.idfs.get(i) !? null
+        return this.idfs[i]
     }
 
     fn has(name: String) bool {
