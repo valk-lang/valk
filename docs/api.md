@@ -228,10 +228,20 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 
     // Returns a copy in its own storage holding a clone of every element.
     + fn clone() mut &[T]
+    // Returns whether an element equal to `value` is present (a linear scan using `==`).
+    + fn contains(value: T) bool
     // Returns a copy in its own storage holding the same elements; backs `copy s`.
     + fn copy() mut &[T]
+    // Returns the first element without removing it.
+    + fn first() T !LookupError
     // Returns the element at `index`.
     + fn get(index: uint) T !LookupError
+    // Returns the index of the first element equal to `item` (compared with `==`).
+    + fn index_of(item: T) uint !LookupError
+    // Returns whether the slice has no elements.
+    + fn is_empty() bool
+    // Returns the last element without removing it.
+    + fn last() T !LookupError
     // Returns a copy of `length` elements starting at `offset`; backs `s[offset .. length]`.
     + fn range(offset: uint, length: uint) mut &[T]
     // Stores `value` at `index`.
@@ -247,6 +257,10 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 + extend &[u8] {
     // Compares this byte slice with `cmp` in unsigned byte order; returns negative, 0, or positive.
     + fn compare(cmp: local &[u8]) int
+    // Returns whether `byte` occurs at or after `start_index`.
+    + fn contains_byte(byte: u8, start_index: uint (0)) bool
+    // Returns whether the slice ends with the bytes of `cmp`; an empty `cmp` always matches.
+    + fn ends_with(cmp: local &[u8]) bool
     // Returns whether the bytes are exactly the bytes of `cmp`.
     + fn equals(cmp: local &[u8]) bool
     // Returns whether the `length` bytes at `offset` are exactly the bytes of `cmp`.
@@ -259,8 +273,16 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn has_ascii_control(allow_tab: bool (false)) bool
     // Returns the index of the first `byte` at or after `start_index`.
     + fn index_of_byte(byte: u8, start_index: uint (0)) uint !LookupError
+    // Returns the index of the last occurrence of `part`.
+    + fn last_index_of(part: local &[u8]) uint !LookupError
+    // Returns the index of the last occurrence of `byte`.
+    + fn last_index_of_byte(byte: u8) uint !LookupError
+    // Returns a sub-view with leading whitespace, or repeated copies of `part`, removed without copying.
+    + fn ltrim(part: ?local &[u8] (null), limit: uint (0)) local &[u8]
     // Returns a `ByteReader` that reads these bytes from the start without copying them.
     + fn reader() ByteReader
+    // Returns a sub-view with trailing whitespace, or repeated copies of `part`, removed without copying.
+    + fn rtrim(part: ?local &[u8] (null), limit: uint (0)) local &[u8]
     // Returns whether the slice begins with the bytes of `cmp`; an empty `cmp` always matches.
     + fn starts_with(cmp: local &[u8]) bool
     // Returns a new `String` holding a copy of the bytes with `A`-`Z` lowered to `a`-`z`.
@@ -273,6 +295,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn to_string() String
     // Parses the bytes as a decimal unsigned integer, with an optional leading `+`.
     + fn to_uint() uint !SyntaxError
+    // Returns a sub-view with leading and trailing whitespace, or repeated copies of `part`, removed without copying.
+    + fn trim(part: ?local &[u8] (null), limit: uint (0)) local &[u8]
 }
 ```
 
@@ -337,7 +361,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Appends `item` to the end, growing the storage when it is full.
     + fn append(item: T, unique: bool (false)) void
     // Appends every element of `items` in order; with `unique`, each one is skipped when an equal item is already present (tracked in a set for integers and types with `hash`).
-    + fn append_many(items: Array[T], unique: bool (false)) void
+    + fn append_many(items: local &[T], unique: bool (false)) void
     // Searches this sorted array for `value` in O(log n).
     + fn binary_search(value: T, func: ?fn(T, T)(bool) (null)) (bool, uint)
     // Removes every element.
@@ -348,6 +372,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn contains(value: T) bool
     // Returns a shallow copy: a new array holding the same elements.
     + fn copy() Array[T]
+    // Returns how many elements satisfy `func`.
+    + fn count(func: fn(T)(bool)) uint
     // Returns whether both arrays have the same length and equal elements at each index.
     + fn equals(array: Array[T]) bool
     // Returns whether both arrays hold the same elements the same number of times, in any order.
@@ -360,10 +386,14 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn filter(func: ?fn(T)(bool) (null)) Array[T]
     // Returns the first element for which `func` returns true.
     + fn find(func: fn(T)(bool)) T !LookupError
+    // Returns the index of the first element for which `func` returns true.
+    + fn find_index(func: fn(T)(bool)) uint !LookupError
     // Returns the first element without removing it.
     + fn first() T !LookupError
     // Grows the storage, doubling its size, until `index` is a valid slot; the length does not change.
     + fn fit_index(index: uint) void
+    // Applies `func` to each element and flattens the returned arrays into a single array.
+    + fn flat_map[R](func: fn(T)(Array[R])) Array[R]
     // Builds an array from a JSON array, converting each item with `to_type`.
     + static fn from_json_value_auto[X](value: X) Array[T] !LookupError
     // Returns the element at `index`.
@@ -403,7 +433,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Inserts `item` at the front, shifting every element one slot up.
     + fn prepend(item: T, unique: bool (false)) void
     // Inserts the elements of `items` at the front, keeping their order.
-    + fn prepend_many(items: Array[T], unique: bool (false)) void
+    + fn prepend_many(items: local &[T], unique: bool (false)) void
     // Returns a new array with a copy of up to `amount` elements starting at `start`.
     + fn range(offset: uint, length: uint) Array[T]
     // Folds the elements left to right into one value, starting from `init`.
@@ -649,10 +679,14 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn clear_until(index: uint) void
     // Returns an independent copy with the same contents and capacity.
     + fn clone() ByteBuffer
+    // Returns whether `part` occurs at or after byte offset `start_index`.
+    + fn contains(part: local &[u8], start_index: uint (0)) bool
     // Returns whether the contents end with `part`.
     + fn ends_with(part: local &[u8]) bool
     // Grows the capacity to at least `minimum_capacity` bytes.
     + fn ensure_capacity(minimum_capacity: uint) void
+    // Returns whether the contents equal the bytes of `part`.
+    + fn equals(part: local &[u8]) bool
     // Returns whether the contents equal the bytes of `str`; backs `buffer == str` (`$eq`).
     + fn equals_string(str: String) bool
     // Appends `amount` copies of the byte `with`.
@@ -665,6 +699,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn index_where_byte_is_not(byte: u8, start_index: uint (0)) uint !LookupError
     // Hands the storage over as a `String` without copying, and leaves the buffer consumed.
     + fn into_string() String
+    // Returns whether the buffer has no bytes.
+    + fn is_empty() bool
     // Removes leading bytes for which `filter` returns true and moves the rest to the front.
     + fn ltrim(filter: fnptr(u8)(bool)) void
     // Creates an empty buffer with room for `capacity` bytes (at least 32). A `capacity` of 0 allocates nothing until the first write.
@@ -4172,7 +4208,9 @@ type RequestHandler (atomic fn(Request)(Response))
     // Cancels the deferred response if it has not been sent yet.
     + fn cancel() void
     // Sends the deferred response. Subsequent calls after the first are ignored.
-    + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+    + fn send(body: local &[u8], code: u16 (200), content_type: local &[u8] ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+    // Encodes `data` as JSON and sends the deferred response with `Content-Type: application/json`.
+    + fn send_json(data: $T, code: u16 (200), headers: ?Headers (null), trailers: ?Headers (null)) void
 }
 ```
 
@@ -4295,7 +4333,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Creates a Server-Sent Events response (`text/event-stream`): each value received from `channel` is sent as one event, its lines as `data:` lines.
     + static fn events(channel: Channel[String], headers: ?Headers (null)) Response
     // Creates a response that sends the file at `path`.
-    + static fn file(path: String, filename: ?String (null), code: u16 (200), headers: ?Headers (null)) Response
+    + static fn file(path: String, code: u16 (200), filename: ?String (null), headers: ?Headers (null)) Response
     // The extra response headers, created empty on first access.
     + get headers: Headers
     // Creates a `text/html; charset=utf-8` response.
@@ -4315,7 +4353,7 @@ type RequestHandler (atomic fn(Request)(Response))
     // Sets the trailing header `name` to `value`, replacing earlier values for that name.
     + fn set_trailer(name: String, value: String) void
     // Creates a response whose body is streamed from `reader`.
-    + static fn stream(reader: Reader, content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null), code: u16 (200), headers: ?Headers (null)) Response
+    + static fn stream(reader: Reader, code: u16 (200), content_type: String ("application/octet-stream"), size: ?uint (null), filename: ?String (null), headers: ?Headers (null)) Response
     // Creates a `text/plain; charset=utf-8` response.
     + static fn text(body: String, code: u16 (200), headers: ?Headers (null)) Response
     // Trailing headers sent after the response body over HTTP/2 and HTTP/3, created empty on first access.
@@ -4334,9 +4372,11 @@ type RequestHandler (atomic fn(Request)(Response))
     // Defers sending this response until the returned `PendingResponse` is completed, releasing the serving coroutine immediately (e.g. for `sync.delay` or async callbacks).
     + fn defer() PendingResponse
     // Responds with status `code`, `content_type` and `body`.
-    + fn send(body: local &[u8], code: u16 (200), content_type: String ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+    + fn send(body: local &[u8], code: u16 (200), content_type: local &[u8] ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
     // Responds with status `code` and the file at `path`; responds 404 when it cannot be opened.
     + fn send_file(path: String, code: u16 (200), filename: ?String (null), headers: ?Headers (null)) void
+    // Encodes `data` as JSON and sends it with `Content-Type: application/json`.
+    + fn send_json(data: $T, code: u16 (200), headers: ?Headers (null), trailers: ?Headers (null)) void
     // Responds with a pre-built `Response`, including headers, trailers, files, streams or WebSocket upgrades. Useful inside a direct handler when delegating a route to code that returns `Response`.
     + fn send_response(response: Response) void
     // Responds with `code` and an empty `text/plain` body.
