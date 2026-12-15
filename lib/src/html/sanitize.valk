@@ -51,72 +51,89 @@ value HTML_SPECIAL_MASK (0x500000C400000000.to(u64))
     }
 }
 
-fn write_html_entity(dst: ptr, out_len: uint, ch: u8) uint $inline {
-    let at = dst.@offset(out_len)
-    if ch == '<' {
-        @ptrv(at, u8, 0) = '&'
-        @ptrv(at, u8, 1) = 'l'
-        @ptrv(at, u8, 2) = 't'
-        @ptrv(at, u8, 3) = ';'
-        return out_len + 4
-    }
-    if ch == '>' {
-        @ptrv(at, u8, 0) = '&'
-        @ptrv(at, u8, 1) = 'g'
-        @ptrv(at, u8, 2) = 't'
-        @ptrv(at, u8, 3) = ';'
-        return out_len + 4
-    }
-    if ch == '"' {
-        @ptrv(at, u8, 0) = '&'
-        @ptrv(at, u8, 1) = 'q'
-        @ptrv(at, u8, 2) = 'u'
-        @ptrv(at, u8, 3) = 'o'
-        @ptrv(at, u8, 4) = 't'
-        @ptrv(at, u8, 5) = ';'
-        return out_len + 6
-    }
-    if ch == '\'' {
-        @ptrv(at, u8, 0) = '&'
-        @ptrv(at, u8, 1) = '#'
-        @ptrv(at, u8, 2) = '3'
-        @ptrv(at, u8, 3) = '9'
-        @ptrv(at, u8, 4) = ';'
-        return out_len + 5
-    }
-    // '&'
-    @ptrv(at, u8, 0) = '&'
-    @ptrv(at, u8, 1) = 'a'
-    @ptrv(at, u8, 2) = 'm'
-    @ptrv(at, u8, 3) = 'p'
-    @ptrv(at, u8, 4) = ';'
-    return out_len + 5
+// Branchless entity table stored in rodata string (no TLS access).
+// Indexed by `((ch & 7) | ((ch & 16) >> 1)) * 8`: 6 bytes entity + 1 pad + 1 length byte.
+value HTML_ENTITY_TABLE ("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00&quot;\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00&amp;\x00\x00\x05&#39;\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00&lt;\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00&gt;\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00")
+
+// Caller guarantees at least 8 bytes free at `dst + out_len`.
+fn write_html_entity_u64(dst: ptr, out_len: uint, ch: u8) uint $inline {
+    let idx = ((ch & 7) | ((ch & 16) >> 1)).to(uint)
+    let word = @ptrv(HTML_ENTITY_TABLE.data, u64, idx)
+    @ptrv(dst.@offset(out_len), u64, 0) = word
+    return out_len + (word >> 56).to(uint)
 }
 
-// `escape_into` for a ByteBuffer with the default options, without the writer dispatch.
-// Single-pass copy-while-scanning: maintains `out_len + (len - i) <= dst_cap` so every
-// speculative 16-byte SIMD store and tail byte fits directly in `buf.data`.
-fn escape_to_buffer(code: local &[u8], buf: ByteBuffer) {
+// Copies `n <= 16` bytes using overlapping register loads/stores without calling memcpy.
+fn html_copy_short(src: ptr, dst: ptr, n: uint) $inline {
+    if n >= 8 {
+        @ptrv(dst, u64, 0) = @ptrv(src, u64, 0)
+        @ptrv(dst.@offset(n - 8), u64, 0) = @ptrv(src.@offset(n - 8), u64, 0)
+        return
+    }
+    if n >= 4 {
+        @ptrv(dst, u32, 0) = @ptrv(src, u32, 0)
+        @ptrv(dst.@offset(n - 4), u32, 0) = @ptrv(src.@offset(n - 4), u32, 0)
+        return
+    }
+    if n >= 2 {
+        @ptrv(dst, u16, 0) = @ptrv(src, u16, 0)
+        @ptrv(dst.@offset(n - 2), u16, 0) = @ptrv(src.@offset(n - 2), u16, 0)
+        return
+    }
+    if n == 1 : @ptrv(dst, u8, 0) = @ptrv(src, u8, 0)
+}
+
+fn escape_grow_buffer(buf: ByteBuffer, out_len: uint, need: uint) $noinline {
+    let added = out_len - buf.length
+    if added > 0 : buf.skip(added)
+    buf.reserve(need)
+}
+
+// Escapes `len` bytes from `p` into `dst_base + out_len_in`, returning the new `out_len`.
+// Caller guarantees at least `len * 6 + 32` free bytes at `dst_base + out_len_in`.
+fn escape_chunk_raw(p: ptr, len: uint, dst_base: ptr, out_len_in: uint) uint $inline {
     @unsafe
-    let len = code.length
-    if len == 0 : return
-    buf.reserve(len)
-    let p = code.data
-    let dst_base = buf.data
-    let dst_cap = buf.size
-    let out_len = buf.length
+    let out_len = out_len_in
     let i: uint = 0
+    if len >= 32 {
+        let lt32 = $splat[u8x32]('<')
+        let gt32 = $splat[u8x32]('>')
+        let dq32 = $splat[u8x32]('"')
+        let sq32 = $splat[u8x32]('\'')
+        let amp32 = $splat[u8x32]('&')
+        let limit = len - 32
+        while i <= limit {
+            let src_chunk = [u8]{ owner: null, data: p.@offset(i), length: 32 }
+            let dst_chunk = [u8]{ owner: null, data: dst_base.@offset(out_len), length: 32 }
+            let block = $load[u8x32](src_chunk, 0)
+            $store(dst_chunk, 0, block)
+            let special = $eq(block, lt32) | $eq(block, gt32) | $eq(block, dq32) | $eq(block, sq32) | $eq(block, amp32)
+            let hits = $mask_bits(special)
+            if hits == 0 {
+                i += 32
+                out_len += 32
+                continue
+            }
+            let tz = hits.trailing_zeros()
+            i += tz
+            out_len += tz
+            out_len = write_html_entity_u64(dst_base, out_len, @ptrv(p, u8, i))
+            i++
+        }
+    }
     if len >= 16 {
-        let out_slice = [u8]{ owner: null, data: dst_base, length: dst_cap }
-        let lt = $splat[u8x16]('<')
-        let gt = $splat[u8x16]('>')
-        let dq = $splat[u8x16]('"')
-        let sq = $splat[u8x16]('\'')
-        let amp = $splat[u8x16]('&')
-        while len - i >= 16 {
-            let block = $load[u8x16](code, i)
-            $store(out_slice, out_len, block)
-            let special = $eq(block, lt) | $eq(block, gt) | $eq(block, dq) | $eq(block, sq) | $eq(block, amp)
+        let lt16 = $splat[u8x16]('<')
+        let gt16 = $splat[u8x16]('>')
+        let dq16 = $splat[u8x16]('"')
+        let sq16 = $splat[u8x16]('\'')
+        let amp16 = $splat[u8x16]('&')
+        let limit = len - 16
+        while i <= limit {
+            let src_chunk = [u8]{ owner: null, data: p.@offset(i), length: 16 }
+            let dst_chunk = [u8]{ owner: null, data: dst_base.@offset(out_len), length: 16 }
+            let block = $load[u8x16](src_chunk, 0)
+            $store(dst_chunk, 0, block)
+            let special = $eq(block, lt16) | $eq(block, gt16) | $eq(block, dq16) | $eq(block, sq16) | $eq(block, amp16)
             let hits = $mask_bits(special)
             if hits == 0 {
                 i += 16
@@ -126,16 +143,36 @@ fn escape_to_buffer(code: local &[u8], buf: ByteBuffer) {
             let tz = hits.trailing_zeros()
             i += tz
             out_len += tz
-            if dst_cap - out_len - (len - i) < 5 {
-                buf.skip(out_len - buf.length)
-                buf.reserve((len - i) + 64)
-                dst_base = buf.data
-                dst_cap = buf.size
-                out_slice = [u8]{ owner: null, data: dst_base, length: dst_cap }
-            }
-            out_len = write_html_entity(dst_base, out_len, @ptrv(p, u8, i))
+            out_len = write_html_entity_u64(dst_base, out_len, @ptrv(p, u8, i))
             i++
         }
+        let rem = len - i
+        if rem > 0 {
+            let tail_chunk = [u8]{ owner: null, data: p.@offset(len - 16), length: 16 }
+            let block = $load[u8x16](tail_chunk, 0)
+            let special = $eq(block, lt16) | $eq(block, gt16) | $eq(block, dq16) | $eq(block, sq16) | $eq(block, amp16)
+            let hits = $mask_bits(special) >> (16 - rem)
+            if hits == 0 {
+                html_copy_short(p.@offset(i), dst_base.@offset(out_len), rem)
+                return out_len + rem
+            }
+            let cur: uint = 0
+            while hits != 0 {
+                let tz = hits.trailing_zeros()
+                if tz > cur {
+                    html_copy_short(p.@offset(i + cur), dst_base.@offset(out_len), tz - cur)
+                    out_len += tz - cur
+                }
+                out_len = write_html_entity_u64(dst_base, out_len, @ptrv(p, u8, i + tz))
+                cur = tz + 1
+                hits = hits & (hits - 1)
+            }
+            if cur < rem {
+                html_copy_short(p.@offset(i + cur), dst_base.@offset(out_len), rem - cur)
+                out_len += rem - cur
+            }
+        }
+        return out_len
     }
     while i < len {
         let ch = @ptrv(p, u8, i)
@@ -144,16 +181,41 @@ fn escape_to_buffer(code: local &[u8], buf: ByteBuffer) {
             i++
             continue
         }
-        if dst_cap - out_len - (len - i) < 5 {
-            buf.skip(out_len - buf.length)
-            buf.reserve((len - i) + 64)
-            dst_base = buf.data
-            dst_cap = buf.size
-        }
-        out_len = write_html_entity(dst_base, out_len, ch)
+        out_len = write_html_entity_u64(dst_base, out_len, ch)
         i++
     }
-    buf.skip(out_len - buf.length)
+    return out_len
+}
+
+// Escapes `code` starting at `out_len_in` inside `buf` and returns the new `out_len`.
+fn escape_to_buffer_raw(code: local &[u8], buf: ByteBuffer, out_len_in: uint) uint {
+    @unsafe
+    let len = code.length
+    if len == 0 : return out_len_in
+    let out_len = out_len_in
+    if len <= 512 {
+        let need = len * 6 + 32
+        if buf.size - out_len < need : escape_grow_buffer(buf, out_len, need)
+        return escape_chunk_raw(code.data, len, buf.data, out_len)
+    }
+    let off: uint = 0
+    let p = code.data
+    while off < len {
+        let rem = len - off
+        let chunk = rem < 512 ? rem : 512
+        let need = chunk * 6 + 32
+        if buf.size - out_len < need : escape_grow_buffer(buf, out_len, need)
+        out_len = escape_chunk_raw(p.@offset(off), chunk, buf.data, out_len)
+        off += chunk
+    }
+    return out_len
+}
+
+// `escape_into` for a ByteBuffer with the default options, without the writer dispatch.
+fn escape_to_buffer(code: local &[u8], buf: ByteBuffer) {
+    let out_len = escape_to_buffer_raw(code, buf, buf.length)
+    let added = out_len - buf.length
+    if added > 0 : buf.skip(added)
 }
 
 fn escape_to(code: local &[u8], buf: ByteBuffer, options: ?EscapeOptions) {
