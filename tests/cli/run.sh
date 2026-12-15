@@ -1976,7 +1976,7 @@ fn main() {
 }
 EOF
 fp_build1=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build1"; exit 1; }
-if [ "$($TIMEOUT "$fp_out")" != "fp-v1" ]; then
+if [ "$($TIMEOUT "$fp_out$EXE_SUFFIX")" != "fp-v1" ]; then
     echo "# Fingerprint build 1 produced wrong output"
     exit 1
 fi
@@ -1986,7 +1986,7 @@ if ! printf '%s\n' "$fp_build2" | grep -q "Build fingerprint cache hit"; then
     echo "$fp_build2"
     exit 1
 fi
-if [ "$($TIMEOUT "$fp_out")" != "fp-v1" ]; then
+if [ "$($TIMEOUT "$fp_out$EXE_SUFFIX")" != "fp-v1" ]; then
     echo "# Fingerprint cached binary produced wrong output"
     exit 1
 fi
@@ -2001,14 +2001,14 @@ if printf '%s\n' "$fp_build3" | grep -q "Build fingerprint cache hit"; then
     echo "# Edited source unexpectedly hit the build fingerprint cache"
     exit 1
 fi
-if [ "$($TIMEOUT "$fp_out")" != "fp-v2" ]; then
+if [ "$($TIMEOUT "$fp_out$EXE_SUFFIX")" != "fp-v2" ]; then
     echo "# Rebuild after edit produced wrong output"
     exit 1
 fi
 # Deleting the output binary must invalidate the fingerprint cache
-rm -f "$fp_out"
+rm -f "$fp_out" "$fp_out$EXE_SUFFIX"
 fp_build4=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build4"; exit 1; }
-if printf '%s\n' "$fp_build4" | grep -q "Build fingerprint cache hit" || [ ! -x "$fp_out" ]; then
+if printf '%s\n' "$fp_build4" | grep -q "Build fingerprint cache hit" || [ ! -x "$fp_out$EXE_SUFFIX" ]; then
     echo "# Missing output did not trigger rebuild"
     exit 1
 fi
@@ -2066,7 +2066,7 @@ fn main() {
 }
 EOF
 rs_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --no-warn -c -vvv -o "$rs_out" 2>&1) || { echo "$rs_build"; exit 1; }
-rs_run=$($TIMEOUT "$rs_out") || { echo "# Sharded release binary failed"; exit 1; }
+rs_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# Sharded release binary failed"; exit 1; }
 if [ "$rs_run" != "v[42]:45" ]; then
     echo "# Sharded release binary printed unexpected output: $rs_run"
     exit 1
@@ -2083,7 +2083,7 @@ if ls "$rs_lto_cache"/valk-release_s*.o > /dev/null 2>&1; then
     ls -la "$rs_lto_cache"
     exit 1
 fi
-rs_lto_run=$($TIMEOUT "$rs_out") || { echo "# LTO release binary failed"; exit 1; }
+rs_lto_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# LTO release binary failed"; exit 1; }
 if [ "$rs_lto_run" != "v[42]:45" ]; then
     echo "# LTO release binary printed unexpected output: $rs_lto_run"
     exit 1
