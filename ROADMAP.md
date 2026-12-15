@@ -6,7 +6,7 @@
 ```
 - Release 0.11.0
 + Language ergonomics:
-  + Inferred `match` expression result types (`match x { ... }` without `: Type`), including `null` arm widening to `?T` and untyped numeric literal reconciliation, plus `<{ ... }>` value-scope `null` first-return widening
+  + Inferred `match` expression result types (`match x { ... }` without `: Type`), including `null` arm widening to `?T` and untyped numeric literal reconciliation, plus `<{ ... }` value-scope `null` first-return widening
   + Arrow closures (`fn(x) => expr`), standalone closure return-type inference, error-type inheritance (`!Err`), callable-union arity disambiguation, and improved closure parameter inference in `[T]` and `$T` generic calls
   + Broad generic type inference: return-type-only generic calls (`let u: User = json.decode_to(text)`), generic static constructors (`let a: Array[int] = Array.new()`, `Weak.new(u)`, `Array.fill(42, 3)`), generic struct/class/container initializers (`Pair { first: 10, second: "hi" }`, `Array { 1, 2, 3 }`, `Map { "k" => 5 }`), generic function values specialized from expected callables, and fixed-array `const` size inference
   + Struct/class field shorthand (`Point { x, y }`, `.{ x, y }`), bare `return { x, y }`, zero-alloc empty `.{}` for `local &[T]`, owned slice `.{ ... }` initializers, and union `.{ ... }` inference
