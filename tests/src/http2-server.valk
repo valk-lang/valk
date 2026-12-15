@@ -1273,3 +1273,163 @@ synctest "HTTP2: inline handler yield hands off reader, tracks stream for RST_ST
     assert(done15)
     assert(b15 == "fast-ok")
 }
+
+test "HTTP2: inline fast path handles headers, cookies, query edge cases, vary/gzip, and forbidden headers" {
+    let port: u16 = 9208
+    let server = http.Server.new("127.0.0.1", port, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        if req.path.equals("/q") {
+            let a = req.query_param("a") !? "missing"
+            let flag = req.query_param("flag") !? "missing"
+            let ab = req.query_param("ab") !? "missing"
+            let host = req.header("host") !? ""
+            res.send(a + "|" + flag + "|" + ab + "|" + host, 200, "text/plain")
+            return
+        }
+        if req.path.equals("/hdrs") {
+            let h1 = req.header("x-a") !? ""
+            let h3 = req.header_view("x-c") !? ""
+            let ck = req.cookie("sid") !? ""
+            let owned = req.to_request()
+            let count: uint = 0
+            let it = req.header_iter()
+            while true {
+                let _ = it.next() ?! break
+                count++
+            }
+            let all = req.headers()
+            res.send(h1 + "|" + h3.to_string() + "|" + ck + "|" + (owned.header("x-d") !? "") + "|" + count + "|" + (all.get("host") !? ""), 200, "text/plain")
+            return
+        }
+        if req.path.equals("/bigjson") {
+            let buf = ByteBuffer.new(2048)
+            buf.write("{\"msg\":\"")
+            each 0 .. 1500 as _ : buf.write_byte('a')
+            buf.write("\"}")
+            res.send(buf, 200, "application/json")
+            return
+        }
+        res.send("ok", 200, "text/plain")
+    })
+    server.http2 = true
+    server.compress = true
+    let running = co server.start(1)
+    defer {
+        server.shutdown(1000)
+        await running ! {}
+    }
+    time.sleep_ms(20)
+
+    let sock = net.tcp_client("127.0.0.1", port) !!
+    defer sock.close() ! {}
+    sock.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    sock.write((http.H2Frame { kind: 4, flags: 0, stream: 0, payload: "" }).encode() !!) !!
+
+    let input = ByteBuffer.new(4096)
+    let seen_settings = false
+    let tries: uint = 0
+    while !seen_settings && tries < 10 {
+        tries++
+        let f = h2_tls_frame(sock, input, "initial settings")
+        if f.kind == 4 && (f.flags & 1) == 0 {
+            seen_settings = true
+            sock.write((http.H2Frame { kind: 4, flags: 1, stream: 0, payload: "" }).encode() !!) !!
+        }
+    }
+    assert(seen_settings)
+
+    let enc = http.HpackEncoder {}
+    let dec = http.HpackDecoder {}
+    let send_req = fn(id: u32, path: String, extra: ?Array[http.HpackField] (null)) {
+        let fields = Array[http.HpackField] {
+            .{ name: ":method", value: "GET" },
+            .{ name: ":scheme", value: "http" },
+            .{ name: ":path", value: path },
+            .{ name: ":authority", value: "example.test" }
+        }
+        if isset(extra) {
+            each extra as f : fields.append(f)
+        }
+        let block = enc.encode(fields, 4096) !!
+        sock.write((http.H2Frame { kind: 1, flags: 5, stream: id, payload: block }).encode() !!) !!
+    }
+    let read_resp = fn(id: u32) (Array[http.HpackField], String) {
+        let hdrs = Array[http.HpackField].new()
+        let body = ""
+        let done = false
+        let t: uint = 0
+        while !done && t < 30 {
+            t++
+            let f = h2_tls_frame(sock, input, "resp frame")
+            if f.stream != id : continue
+            if f.kind == 1 {
+                hdrs = dec.decode(f.payload) !!
+                if (f.flags & 1) != 0 : done = true
+            } else if f.kind == 0 {
+                body = body + f.payload
+                if (f.flags & 1) != 0 : done = true
+            }
+        }
+        assert(done)
+        return (hdrs, body)
+    }
+
+    // 1. Query param edge cases (empty segment &&, prefix key ab vs a, last-wins a=3, valueless flag)
+    send_req(1, "/q?&&a=1&ab=2&flag&a=3", null)
+    let _, body1 = read_resp(1)
+    assert(body1 == "3||2|example.test")
+
+    // 2. 4+ regular headers (overflow path) + cookies + header_iter + to_request
+    send_req(3, "/hdrs", Array[http.HpackField] {
+        .{ name: "x-a", value: "alpha" },
+        .{ name: "cookie", value: "sid=xyz; other=1" },
+        .{ name: "x-c", value: "gamma" },
+        .{ name: "x-d", value: "delta" }
+    })
+    let _, body3 = read_resp(3)
+    assert(body3 == "alpha|gamma|xyz|delta|5|example.test")
+
+    // 3. Compressible JSON without accept-encoding -> Vary: Accept-Encoding, uncompressed
+    send_req(5, "/bigjson", null)
+    let h5, body5 = read_resp(5)
+    let has_vary5 = false
+    let has_ce5 = false
+    each h5 as f {
+        if f.name == "vary" && f.value == "Accept-Encoding" : has_vary5 = true
+        if f.name == "content-encoding" : has_ce5 = true
+    }
+    assert(has_vary5 && !has_ce5 && body5.bytes > 1500)
+
+    // 4. Compressible JSON with accept-encoding: gzip -> compressed response
+    send_req(7, "/bigjson", Array[http.HpackField] {
+        .{ name: "accept-encoding", value: "gzip" }
+    })
+    let h7, body7 = read_resp(7)
+    let has_gzip7 = false
+    each h7 as f {
+        if f.name == "content-encoding" && f.value == "gzip" : has_gzip7 = true
+    }
+    assert(has_gzip7 && body7.bytes < 200)
+
+    // 5. Forbidden static header (transfer-encoding, index 57) resets stream 9 only; stream 11 succeeds
+    let bad_block = ByteBuffer.new()
+    bad_block.write_byte(0x82)
+    bad_block.write_byte(0x86)
+    bad_block.write_byte(0x84)
+    bad_block.write_byte(0x41)
+    bad_block.write_byte(12)
+    bad_block.write("example.test")
+    bad_block.write_byte(0x80 | 57)
+    sock.write((http.H2Frame { kind: 1, flags: 5, stream: 9, payload: bad_block.into_string() }).encode() !!) !!
+    let got_rst = false
+    tries = 0
+    while !got_rst && tries < 10 {
+        tries++
+        let f = h2_tls_frame(sock, input, "rst frame")
+        if f.kind == 3 && f.stream == 9 : got_rst = true
+    }
+    assert(got_rst)
+
+    send_req(11, "/ok", null)
+    let _, body11 = read_resp(11)
+    assert(body11 == "ok")
+}

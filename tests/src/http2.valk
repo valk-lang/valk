@@ -425,3 +425,104 @@ test "HTTP2: HPACK 4-bit Huffman table handles padding, EOS, limits, and encode_
     assert(out.length == 5)
     assert((out.get(0) !!).value == "200" && (out.get(3) !!).value == "application/json" && (out.get(4) !!).value == "42")
 }
+
+test "HTTP2: HpackEncoder simple and static fast paths handle resizes and evictions" {
+    let enc = http.HpackEncoder {}
+    let dec = http.HpackDecoder {}
+    let buf = ByteBuffer.new()
+
+    // Warm up simple response cache (200 + ct + alt-svc + small cl), then hit steady-state fast path
+    enc.encode_simple_into(200, "text/plain", "h3=\":8443\"; ma=86400", false, 5, 4096, buf) !!
+    let f1 = dec.decode(buf.to_string()) !!
+    assert(f1.length == 4)
+    assert((f1.get(0) !!).value == "200" && (f1.get(1) !!).value == "text/plain")
+    assert((f1.get(2) !!).name == "alt-svc" && (f1.get(3) !!).value == "5")
+
+    buf.clear()
+    enc.encode_simple_into(200, "text/plain", "h3=\":8443\"; ma=86400", false, 5, 4096, buf) !!
+    assert(buf.length == 4) // 4 single-byte indexed headers
+    let f2 = dec.decode(buf.to_string()) !!
+    assert(f2.length == 4 && (f2.get(3) !!).value == "5")
+
+    // Vary + large content-length + non-standard status 418
+    buf.clear()
+    enc.encode_simple_into(418, "application/json", "", true, 12345, 4096, buf) !!
+    let f3 = dec.decode(buf.to_string()) !!
+    assert(f3.length == 4)
+    assert((f3.get(0) !!).value == "418" && (f3.get(1) !!).name == "vary" && (f3.get(2) !!).value == "application/json" && (f3.get(3) !!).value == "12345")
+
+    // Shrink dynamic table to 0 (evicts everything) then grow back: caches must never emit stale indices
+    enc.set_limit(0)
+    buf.clear()
+    enc.encode_simple_into(200, "text/plain", "h3=\":8443\"; ma=86400", false, 5, 4096, buf) !!
+    let f4 = dec.decode(buf.to_string()) !!
+    assert(f4.length == 4 && (f4.get(1) !!).value == "text/plain" && (f4.get(3) !!).value == "5")
+
+    enc.set_limit(4096)
+    let plan = http.FilePlan {
+        status: 200
+        etag: "\"abc\""
+        last_modified: "Wed, 21 Oct 2015 07:28:00 GMT"
+        vary: true
+        gzip: true
+    }
+    buf.clear()
+    enc.encode_static_file_into(200, plan, "text/css", "h3=\":8443\"", 999, 4096, buf) !!
+    let f5 = dec.decode(buf.to_string()) !!
+    assert(f5.length == 9)
+    assert((f5.get(0) !!).value == "200" && (f5.get(1) !!).name == "etag" && (f5.get(5) !!).value == "gzip" && (f5.get(7) !!).value == "999")
+
+    // Second static-file encode exercises cached accept-ranges/vary/content-encoding/content-type/alt-svc
+    buf.clear()
+    enc.encode_static_file_into(304, plan, "", "h3=\":8443\"", null, 4096, buf) !!
+    let f6 = dec.decode(buf.to_string()) !!
+    assert((f6.get(0) !!).value == "304")
+}
+
+test "HTTP2: decode_fast_request validates static forbidden headers and regular overflow" {
+    let dec = http.HpackDecoder {}
+    // Valid GET with 4 regular headers (exercises overflow past 2 inline slots)
+    let block = ByteBuffer.new()
+    block.write_byte(0x82) // :method GET
+    block.write_byte(0x86) // :scheme http
+    block.write_byte(0x84) // :path /
+    // :authority example.com (indexed in dynamic table)
+    block.write_byte(0x41)
+    block.write_byte(11)
+    block.write("example.com")
+    each 0 .. 4 as i {
+        let name = "x-h" + i
+        let val = "v" + i
+        block.write_byte(0x00)
+        block.write_byte(name.bytes.to(u8))
+        block.write(name)
+        block.write_byte(val.bytes.to(u8))
+        block.write(val)
+    }
+    let req = http.H2FastRequest {}
+    assert(dec.decode_fast_request(block, &req) !!)
+    assert(req.method == "GET" && req.target == "/" && req.authority == "example.com")
+    assert(req.reg_count == 3)
+    let fields = req.to_fields()
+    assert(fields.length == 4 && (fields.get(3) !!).name == "x-h3" && (fields.get(3) !!).value == "v3")
+
+    // Static index 57 (transfer-encoding) is forbidden in HTTP/2 requests
+    let bad_te = ByteBuffer.new()
+    bad_te.write_byte(0x82) // :method GET
+    bad_te.write_byte(0x86) // :scheme http
+    bad_te.write_byte(0x84) // :path /
+    bad_te.write_byte(0xbe) // dynamic :authority example.com
+    bad_te.write_byte(0x80 | 57) // static transfer-encoding
+    let req2 = http.H2FastRequest {}
+    assert(!(dec.decode_fast_request(bad_te, &req2) !!))
+
+    // Steady-state all-indexed request hits the tiny fast loop
+    let fast = ByteBuffer.new()
+    fast.write_byte(0x82)
+    fast.write_byte(0x86)
+    fast.write_byte(0x84)
+    fast.write_byte(0xbe)
+    let req3 = http.H2FastRequest {}
+    assert(dec.decode_fast_request(fast, &req3) !!)
+    assert(req3.method == "GET" && req3.target == "/" && req3.authority == "example.com" && req3.reg_count == 0)
+}

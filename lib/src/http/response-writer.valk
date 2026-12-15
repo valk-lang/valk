@@ -103,15 +103,27 @@ fn give_direct_rw(rw: ResponseWriter) {
     if direct_rw_pool.length < 32 : direct_rw_pool.append(rw)
 }
 
+// Returns a cached static string for common content types (plus whether it is already known safe),
+// dispatching by length so common types take a single comparison.
+fn response_content_type_string_safe(ct: local &[u8]) (String, bool) $inline {
+    let len = ct.length
+    if len == 10 && ct.equals("text/plain") : return ("text/plain", true)
+    if len == 16 {
+        if ct.equals("application/json") : return ("application/json", true)
+        if ct.equals("application/grpc") : return ("application/grpc", true)
+    }
+    if len == 25 && ct.equals("text/plain; charset=utf-8") : return ("text/plain; charset=utf-8", true)
+    if len == 24 {
+        if ct.equals("text/html; charset=utf-8") : return ("text/html; charset=utf-8", true)
+        if ct.equals("application/octet-stream") : return ("application/octet-stream", true)
+    }
+    return (ct.to_string(), response_header_value_is_safe(ct))
+}
+
 // Returns a cached static string for common content types, or allocates a String otherwise.
 fn response_content_type_string(ct: local &[u8]) String {
-    if ct.equals("text/plain; charset=utf-8") : return "text/plain; charset=utf-8"
-    if ct.equals("application/json") : return "application/json"
-    if ct.equals("application/grpc") : return "application/grpc"
-    if ct.equals("text/html; charset=utf-8") : return "text/html; charset=utf-8"
-    if ct.equals("application/octet-stream") : return "application/octet-stream"
-    if ct.equals("text/plain") : return "text/plain"
-    return ct.to_string()
+    let s, _ = response_content_type_string_safe(ct)
+    return s
 }
 
 // Content types worth compressing
@@ -319,6 +331,8 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     // Direct HTTP/2 fast path: `send()` writes straight into the H2 session without copying into `output`
     -+ h2_conn: ?H2Connection (null)
     -+ h2_stream: ?H2Stream (null)
+    -+ h2_stream_id: u32 (0)
+    -+ h2_ae_flags: u8 (0)
     -+ h2_head: bool (false)
     -+ h2_sent: bool (false)
     -+ h1_conn: ?Connection (null)
@@ -345,13 +359,32 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         if isset(this.direct_stream) : this.direct_stream = null
         this.direct_stream_size = null
         if isset(this.direct_response) : this.direct_response = null
-        this.h2_conn = null
-        this.h2_stream = null
+        if isset(this.h2_conn) : this.h2_conn = null
+        if isset(this.h2_stream) : this.h2_stream = null
+        this.h2_stream_id = 0
+        this.h2_ae_flags = 0
         this.h2_head = false
         this.h2_sent = false
-        this.h1_conn = null
+        if isset(this.h1_conn) : this.h1_conn = null
         this.deferred = false
-        this.pending_slot = null
+        if isset(this.pending_slot) : this.pending_slot = null
+    }
+
+    -+ fn reuse_h2(stream: H2Stream, head: bool) $inline {
+        this.responded = false
+        this.h2_stream = stream
+        this.h2_stream_id = 0
+        this.h2_ae_flags = 0
+        this.h2_head = head
+        this.h2_sent = false
+    }
+
+    -+ fn reuse_h2_id(stream_id: u32, head: bool, ae_flags: u8) $inline {
+        this.responded = false
+        this.h2_stream_id = stream_id
+        this.h2_ae_flags = ae_flags
+        this.h2_head = head
+        this.h2_sent = false
     }
 
     // The output buffer, which a parked connection lends to its worker
@@ -593,7 +626,11 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
         let s = isset(c) ? c.worker.take_pending() : PendingSlot {}
         s.writer = this
         s.conn = c
-        s.h2_conn = this.h2_conn
+        let h2c = this.h2_conn
+        if isset(h2c) && !isset(this.h2_stream) && this.h2_stream_id != 0 {
+            h2c.materialize_inline_stream(this.h2_stream_id, this)
+        }
+        s.h2_conn = h2c
         s.h2_stream = this.h2_stream
         s.close_after = this.close
         s.keep_alive = this.keep_alive
@@ -964,28 +1001,44 @@ fn write_response_quoted_header_value(out: ByteBuffer, value: String) {
     ///
     /// `trailers` are sent after the body over HTTP/2 and HTTP/3, like the trailers of a
     /// `Response`; an HTTP/1.1 response leaves them out.
-    + fn send(body: local &[u8], code: u16 (200), content_type: local &[u8] ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) {
+    + fn send(body: local &[u8], code: u16 (200), content_type: local &[u8] ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) $inline {
         if this.responded : return
         if this.buffered_mode {
-            this.responded = true
-            let h2c = this.h2_conn
-            let h2s = this.h2_stream
-            if isset(h2c) && isset(h2s) {
-                this.h2_sent = true
-                h2c.respond_direct_body(h2s, body, code, response_content_type_string(content_type), headers, this, trailers)
-                return
-            }
-            this.direct_status = code
-            this.direct_content_type = response_content_type_string(content_type)
-            this.direct_headers = headers
-            if isset(trailers) : this.direct_trailers = trailers
-            if body.length > 0 {
-                this.reserve_output(body.length)
-                this.output.write(body)
-            }
+            this.send_buffered(body, code, content_type, headers, trailers)
             return
         }
+        this.send_h1(body, code, content_type, headers)
+    }
 
+    fn send_buffered(body: local &[u8], code: u16, content_type: local &[u8], headers: ?Headers, trailers: ?Headers) $noinline {
+        this.responded = true
+        let h2c = this.h2_conn
+        if isset(h2c) {
+            let h2s = this.h2_stream
+            if !isset(h2s) && this.h2_stream_id != 0 {
+                this.h2_sent = true
+                let ct_str, ct_safe = response_content_type_string_safe(content_type)
+                h2c.respond_direct_body_id(this.h2_stream_id, body, code, ct_str, headers, this, trailers, ct_safe)
+                return
+            }
+            if isset(h2s) {
+                this.h2_sent = true
+                let ct_str, ct_safe = response_content_type_string_safe(content_type)
+                h2c.respond_direct_body(h2s, body, code, ct_str, headers, this, trailers, false, ct_safe)
+                return
+            }
+        }
+        this.direct_status = code
+        this.direct_content_type = response_content_type_string(content_type)
+        this.direct_headers = headers
+        if isset(trailers) : this.direct_trailers = trailers
+        if body.length > 0 {
+            this.reserve_output(body.length)
+            this.output.write(body)
+        }
+    }
+
+    fn send_h1(body: local &[u8], code: u16, content_type: local &[u8], headers: ?Headers) $noinline {
         let ct: local &[u8] = content_type
         if isset(headers) {
             let hdr_ct = headers.get("content-type") !? ""
