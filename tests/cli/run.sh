@@ -2071,6 +2071,23 @@ if [ "$rs_run" != "v[42]:45" ]; then
     echo "# Sharded release binary printed unexpected output: $rs_run"
     exit 1
 fi
+rs_lto_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --lto --no-warn -vvv -o "$rs_out" 2>&1) || { echo "$rs_lto_build"; exit 1; }
+if printf '%s\n' "$rs_lto_build" | grep -q "Build fingerprint cache hit"; then
+    echo "# Toggling --lto unexpectedly hit the build fingerprint cache"
+    echo "$rs_lto_build"
+    exit 1
+fi
+rs_lto_cache=$(cache_dir "$rs_lto_build")
+if ls "$rs_lto_cache"/valk-release_s*.o > /dev/null 2>&1; then
+    echo "# --release --lto should optimize a single whole-program module without pre-opt sharding"
+    ls -la "$rs_lto_cache"
+    exit 1
+fi
+rs_lto_run=$($TIMEOUT "$rs_out") || { echo "# LTO release binary failed"; exit 1; }
+if [ "$rs_lto_run" != "v[42]:45" ]; then
+    echo "# LTO release binary printed unexpected output: $rs_lto_run"
+    exit 1
+fi
 
 echo "# CLI tests passed"
-echo "# Test count: 96"
+echo "# Test count: 97"
