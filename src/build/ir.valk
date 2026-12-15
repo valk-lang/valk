@@ -7,9 +7,12 @@ value IR_STD_INTRINSICS ("declare void @llvm.memset.inline.p0.i64(ptr, i8, i64, 
     + "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
     + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
 
-// Max textual IR byte size of a non-`$inline` function imported across release shards
-value RELEASE_IMPORT_MAX_BYTES (768)
-value RELEASE_IMPORT_MAX_DEPTH (1)
+// Max textual IR byte size of a non-`$inline` function imported across release shards.
+// Unoptimized Valk IR is ~3-4x larger than post-mem2reg IR, so hot stdlib accessors
+// (ArenaView.ref, Array.get/set/append/view, HashMap.get, Pool.get) sit under 3.8 KB;
+// depth-2 imports only pull tiny leaf helpers (checked_add, gcdata, fit_count, items_ptr).
+value RELEASE_IMPORT_MAX_BYTES (3840)
+value RELEASE_IMPORT_DEPTH2_MAX_BYTES (1280)
 
 fn can_shard_release(build: Build) bool {
     if !build.options.single_unit : return false
@@ -45,7 +48,8 @@ fn generate_unit_modules(build: Build) !Error {
     }
 }
 
-class ReleaseFileGroup {
+class ReleaseGroup {
+    id: uint
     funcs: Array[Func] (.{})
     bytes: uint (0)
 }
@@ -53,12 +57,79 @@ class ReleaseFileGroup {
 class ReleaseShardPlan {
     base: Unit
     shards: Array[Unit]
+    shard_imported: Array[Array[Func]]
     func_shard: HashMap[Func, uint]
+    externally_referenced: HashMap[Func, bool]
+    global_owner: HashMap[Global, int]
     pinned: HashMap[Func, bool]
     total_bytes: uint
 }
 
-fn prepare_release_shard_plan(build: Build, base: Unit) ?ReleaseShardPlan {
+// Collect interface vtable slot implementations referenced by `func` (null when none)
+fn release_vtable_slots(func: Func) ?HashMap[Func, bool] {
+    let vtables = func.interface_vtables_used ?! return null
+    let slots = HashMap[Func, bool]{}
+    each vtables as adapter, name {
+        let iface = adapter.interface_for
+        let concrete = adapter.interface_concrete
+        if isset(iface) && isset(concrete) {
+            let slot: uint = 0
+            while slot < iface.interface_method_count {
+                let req = interface_method_at(iface, slot)
+                if isset(req) {
+                    let impl_f = concrete.get_func(req.name)
+                    if isset(impl_f) : slots.set(impl_f, true)
+                }
+                slot++
+            }
+        }
+    }
+    return slots
+}
+
+// Append Funcs directly called by `func` (excluding address-only interface vtable slots)
+fn release_append_direct_callees(base: Unit, func: Func, out: Array[Func]) {
+    let vslots = release_vtable_slots(func)
+    each func.functions_used as sub {
+        if isset(vslots) && vslots.has(sub) : continue
+        out.append(sub)
+    }
+    let rf = func.region_facts
+    if isset(rf) {
+        each rf.calls as call : out.append(call.callee)
+    }
+    let adapters = func.adapters_used
+    if isset(adapters) {
+        each adapters as name {
+            base.adapter_callees.get(name) -> target_f : out.append(target_f)
+        }
+    }
+}
+
+// Append every Func referenced by `func`, including interface vtable slot implementations
+fn release_append_callees(base: Unit, func: Func, out: Array[Func]) {
+    release_append_direct_callees(base, func, out)
+    let vtables = func.interface_vtables_used
+    if isset(vtables) {
+        each vtables as adapter, name {
+            let iface = adapter.interface_for
+            let concrete = adapter.interface_concrete
+            if isset(iface) && isset(concrete) {
+                let slot: uint = 0
+                while slot < iface.interface_method_count {
+                    let req = interface_method_at(iface, slot)
+                    if isset(req) {
+                        let impl_f = concrete.get_func(req.name)
+                        if isset(impl_f) : out.append(impl_f)
+                    }
+                    slot++
+                }
+            }
+        }
+    }
+}
+
+fn prepare_release_shard_plan(build: Build, base: Unit) ?ReleaseShardPlan !Error {
     let defined = Array[Func]{}
     let total_bytes: uint = 0
     each base.functions as func {
@@ -71,6 +142,8 @@ fn prepare_release_shard_plan(build: Build, base: Unit) ?ReleaseShardPlan {
     let worker_limit = object_worker_limit()
     let target_shards = worker_limit * 2
     if target_shards > 24 : target_shards = 24
+    let by_size = total_bytes / (512 * 1024)
+    if by_size < target_shards : target_shards = by_size
     let max_shards = defined.length / 24
     let shard_count = target_shards < max_shards ? target_shards : max_shards
     if shard_count < 2 : return null
@@ -82,32 +155,225 @@ fn prepare_release_shard_plan(build: Build, base: Unit) ?ReleaseShardPlan {
         if isset(f) && f.info_used : pinned.set(f, true)
     }
 
-    // Group non-pinned functions by source file for call locality, then bin-pack into shards
-    let group_map = HashMap[uint, ReleaseFileGroup]{}
-    let groups = Array[ReleaseFileGroup]{}
+    // Special functions that cannot be moved by affinity or internalized blindly
+    let special_ext = HashMap[Func, bool]{}
+    let rt = build.region_runtime
+    if isset(rt) {
+        let rt_funcs = Array[Func]{ rt.init, rt.exit, rt.reset, rt.alloc, rt.alloc_zeroed, rt.pin, rt.pinned_set, rt.pinned_update }
+        let so = rt.stack_object
+        if isset(so) : rt_funcs.append(so)
+        let soz = rt.stack_object_zeroed
+        if isset(soz) : rt_funcs.append(soz)
+        each rt_funcs as rf_fn : special_ext.set(rf_fn, true)
+    }
+    let alloc_helpers = Array[Func]{}
+    each build.lists.allocators as allocator {
+        let g = allocator.global
+        if !g.is_used : continue
+        let pool_class = (g.get_type() !>).get_class_or_null()
+        if isset(pool_class) {
+            let init = pool_class.get_func("init")
+            if isset(init) {
+                if !init.parsed_types : parse_func_types(init) !>
+                alloc_helpers.append(init)
+            }
+        }
+        let onfree = allocator.onfree
+        if isset(onfree) : alloc_helpers.append(onfree)
+        let env_clone = allocator.env_clone
+        if isset(env_clone) : alloc_helpers.append(env_clone)
+    }
+    let alloc_helper_set = HashMap[Func, bool]{}
+    each alloc_helpers as ah : alloc_helper_set.set(ah, true)
+
+    // Initial grouping: generic class instantiations by class, everything else by source file.
+    // Keeping a generic instantiation's methods together avoids splitting e.g. sort/sort_plain/sort_after.
+    let src_groups = HashMap[uint, ReleaseGroup]{}
+    let class_groups = HashMap[Class, ReleaseGroup]{}
+    let groups = Array[ReleaseGroup]{}
+    let func_group = HashMap[Func, ReleaseGroup]{}
     each defined as func {
         if pinned.has(func) : continue
-        let sid = func.exp.src.id
-        let g = group_map.get(sid) !? null
-        if !isset(g) {
-            g = ReleaseFileGroup {}
-            group_map.set(sid, g)
-            groups.append(g)
+        let g: ?ReleaseGroup = null
+        let c = func.class
+        if isset(c) && isset(c.generic_from) {
+            g = class_groups.get(c) !? null
+            if !isset(g) {
+                let ng = ReleaseGroup { id: groups.length }
+                class_groups.set(c, ng)
+                groups.append(ng)
+                g = ng
+            }
+        } else {
+            // Group class methods by the class's source file so inherited interface/trait
+            // default methods stay with their concrete class rather than the interface file.
+            let sid = isset(c) ? c.exp.src.id : func.exp.src.id
+            g = src_groups.get(sid) !? null
+            if !isset(g) {
+                let ng = ReleaseGroup { id: groups.length }
+                src_groups.set(sid, ng)
+                groups.append(ng)
+                g = ng
+            }
         }
         g.funcs.append(func)
         g.bytes += func.get_ir_code().bytes
+        func_group.set(func, g)
     }
 
-    // Insertion-sort groups largest-first
+    let split_limit = total_bytes / shard_count
+    // Never merge a group past split_limit, or bin-packing would shatter it back across shards
+    let max_group_bytes = split_limit
+
+    // Pass A: merge groups whose external direct callers all come from a single other group
+    // (e.g. HashMap[K,V], Array[T], csv.Reader, StringWords used by one file).
+    // Process smallest groups first (leaves before callers) using union-find root tracking.
+    let callees = Array[Func]{}
+    let vtable_methods = HashMap[Func, bool]{}
+    let ext_caller_group = Array[int]{ -2 x groups.length }
+    each defined as caller {
+        let vtables = caller.interface_vtables_used
+        if isset(vtables) {
+            each vtables as adapter, name {
+                let iface = adapter.interface_for
+                let concrete = adapter.interface_concrete
+                if isset(iface) && isset(concrete) {
+                    let slot: uint = 0
+                    while slot < iface.interface_method_count {
+                        let req = interface_method_at(iface, slot)
+                        if isset(req) {
+                            let impl_f = concrete.get_func(req.name)
+                            if isset(impl_f) : vtable_methods.set(impl_f, true)
+                        }
+                        slot++
+                    }
+                }
+            }
+        }
+        let cg = func_group.get(caller) !? null
+        let cg_id: int = isset(cg) ? cg.id.to(int) : -1
+        callees.clear()
+        release_append_direct_callees(base, caller, callees)
+        each callees as callee {
+            let tg = func_group.get(callee) !? null
+            if !isset(tg) : continue
+            if isset(cg) && tg.id == cg.id : continue
+            let prev = ext_caller_group[tg.id]
+            if prev == -2 : ext_caller_group[tg.id] = cg_id
+            else if prev != cg_id : ext_caller_group[tg.id] = -1
+        }
+    }
+    each defined as f {
+        let tg = func_group.get(f) !? null
+        if !isset(tg) : continue
+        if f.is_export || func_ir_name(f) == "main" || special_ext.has(f) {
+            ext_caller_group[tg.id] = -1
+        }
+    }
+    // Sort group indices smallest-first so leaf helper/generic groups merge into their direct caller first
+    let order = Array[uint]{}
+    each groups as g, gi : order.append(gi)
+    let oi: uint = 1
+    while oi < order.length {
+        let cur = order[oi]
+        let cur_b = groups[cur].bytes
+        let oj = oi
+        while oj > 0 && groups[order[oj - 1]].bytes > cur_b {
+            order.set(oj, order[oj - 1]) _
+            oj--
+        }
+        order.set(oj, cur) _
+        oi++
+    }
+    let parent = Array[uint]{}
+    each groups as g, gi : parent.append(gi)
+    each order as gi {
+        let host_id = ext_caller_group[gi]
+        if host_id < 0 : continue
+        // Resolve current root of gi and host_id
+        let r_g = gi
+        while parent[r_g] != r_g : r_g = parent[r_g]
+        let r_h = host_id.to(uint)
+        while parent[r_h] != r_h : r_h = parent[r_h]
+        if r_g == r_h : continue
+        let g = groups[r_g]
+        let host = groups[r_h]
+        if host.bytes + g.bytes <= max_group_bytes {
+            each g.funcs as f {
+                host.funcs.append(f)
+                func_group.set(f, host)
+            }
+            host.bytes += g.bytes
+            g.funcs.clear()
+            g.bytes = 0
+            parent[r_g] = r_h
+        }
+    }
+
+    // Pass B: pull single-caller-group functions into their sole caller's group
+    // (handles chains like TemplateRegex.run -> Regex.replace_with -> replace_with_into -> replace_with_loop)
+    let pass: uint = 0
+    while pass < 4 {
+        let fn_caller_group = HashMap[Func, int]{}
+        each defined as caller {
+            let cg = func_group.get(caller) !? null
+            let cg_id: int = isset(cg) ? cg.id.to(int) : -1
+            callees.clear()
+            release_append_direct_callees(base, caller, callees)
+            each callees as callee {
+                if callee == caller : continue
+                let prev = fn_caller_group.get(callee) !? -2
+                if prev == -2 : fn_caller_group.set(callee, cg_id)
+                else if prev != cg_id : fn_caller_group.set(callee, -1)
+            }
+        }
+        let moved: uint = 0
+        each groups as g, gi {
+            if g.funcs.length == 0 : continue
+            let kept = Array[Func]{}
+            each g.funcs as f {
+                let host_id = fn_caller_group.get(f) !? -1
+                let fb = f.get_ir_code().bytes
+                if host_id >= 0
+                    && host_id.to(uint) != gi
+                    && !f.is_export
+                    && !f.has_coro_helpers
+                    && func_ir_name(f) != "main"
+                    && !special_ext.has(f)
+                    && !alloc_helper_set.has(f)
+                    && !vtable_methods.has(f) {
+                        let host = groups[host_id.to(uint)]
+                        if host.funcs.length > 0 && host.bytes + fb <= max_group_bytes {
+                            host.funcs.append(f)
+                            host.bytes += fb
+                            g.bytes -= fb
+                            func_group.set(f, host)
+                            moved++
+                            continue
+                        }
+                    }
+                kept.append(f)
+            }
+            if kept.length != g.funcs.length : g.funcs = kept
+        }
+        if moved == 0 : break
+        pass++
+    }
+
+    // Filter out empty merged groups and insertion-sort largest-first
+    let active_groups = Array[ReleaseGroup]{}
+    each groups as g {
+        if g.funcs.length > 0 : active_groups.append(g)
+    }
     let gi: uint = 1
-    while gi < groups.length {
-        let cur = groups[gi]
+    while gi < active_groups.length {
+        let cur = active_groups[gi]
         let j = gi
-        while j > 0 && groups[j - 1].bytes < cur.bytes {
-            groups.set(j, groups[j - 1]) _
+        while j > 0 && active_groups[j - 1].bytes < cur.bytes {
+            active_groups.set(j, active_groups[j - 1]) _
             j--
         }
-        groups.set(j, cur) _
+        active_groups.set(j, cur) _
         gi++
     }
 
@@ -132,10 +398,9 @@ fn prepare_release_shard_plan(build: Build, base: Unit) ?ReleaseShardPlan {
         loads[0] += func.get_ir_code().bytes
     }
 
-    let split_limit = total_bytes / (shard_count * 3)
-    each groups as g {
+    // Only split genuinely oversized single files (larger than an average shard)
+    each active_groups as g {
         if g.bytes > split_limit && g.funcs.length > 1 {
-            // Sort functions largest-first before distributing across lightest shards
             let fi: uint = 1
             while fi < g.funcs.length {
                 let cur_f = g.funcs[fi]
@@ -164,10 +429,58 @@ fn prepare_release_shard_plan(build: Build, base: Unit) ?ReleaseShardPlan {
         }
     }
 
+    // Compute per-shard cross-shard imports up front so we know exact cross-shard visibility
+    let shard_imported = Array[Array[Func]]{}
+    each shards as shard {
+        shard_imported.append(release_collect_shard_imports(shard, func_shard, pinned))
+    }
+
+    let externally_referenced = HashMap[Func, bool]{}
+    each defined as f {
+        if f.is_export || func_ir_name(f) == "main" || f.has_coro_helpers || special_ext.has(f) {
+            externally_referenced.set(f, true)
+        }
+    }
+    each alloc_helpers as ah {
+        let owner = func_shard.get(ah) !? 0
+        if owner != 0 : externally_referenced.set(ah, true)
+    }
+
+    let global_owner = HashMap[Global, int]{}
+    each build.lists.allocators as allocator {
+        let g = allocator.global
+        if g.is_used && !g.is_extern && !g.is_export : global_owner.set(g, 0)
+    }
+
+    each shards as shard, idx {
+        let imported = shard_imported[idx]
+        each imported as f : externally_referenced.set(f, true)
+        let shard_funcs = Array[Func]{}
+        each shard.functions as f : shard_funcs.append(f)
+        each imported as f : shard_funcs.append(f)
+        each shard_funcs as func {
+            callees.clear()
+            release_append_callees(base, func, callees)
+            each callees as sub {
+                let owner = func_shard.get(sub) !? idx
+                if owner != idx : externally_referenced.set(sub, true)
+            }
+            each func.globals_used as g {
+                if !g.is_used || g.is_extern || g.is_export : continue
+                let prev = global_owner.get(g) !? -2
+                if prev == -2 : global_owner.set(g, idx.to(int))
+                else if prev != idx.to(int) : global_owner.set(g, -1)
+            }
+        }
+    }
+
     return ReleaseShardPlan {
         base: base
         shards: shards
+        shard_imported: shard_imported
         func_shard: func_shard
+        externally_referenced: externally_referenced
+        global_owner: global_owner
         pinned: pinned
         total_bytes: total_bytes
     }
@@ -184,9 +497,9 @@ fn finish_release_shard_plan(build: Build, plan: ReleaseShardPlan) {
 }
 
 fn generate_sharded_release_modules(build: Build, base: Unit) bool !Error {
-    let plan = prepare_release_shard_plan(build, base) ?! return false
+    let plan = (prepare_release_shard_plan(build, base) !>) ?! return false
     each plan.shards as shard, idx {
-        shard.ir_code = generate_release_shard_module(build, plan.base, shard, idx, plan.func_shard, plan.pinned) !>
+        shard.ir_code = generate_release_shard_module(build, plan, shard, idx) !>
     }
     finish_release_shard_plan(build, plan)
     return true
@@ -202,26 +515,25 @@ fn release_lightest_shard(loads: Array[uint]) uint {
     return best
 }
 
-fn release_can_import_callee(callee: Func, pinned: HashMap[Func, bool]) bool {
+fn release_can_import_callee(callee: Func, pinned: HashMap[Func, bool], next_depth: uint) bool {
     if !callee.info_used || callee.is_extern || callee.is_export || callee.is_generic_base : return false
     if callee.has_coro_helpers || pinned.has(callee) || callee.name == "__valk_main__" : return false
     let code_bytes = callee.get_ir_code().bytes
     if code_bytes == 0 : return false
-    return callee.is_inline || code_bytes <= RELEASE_IMPORT_MAX_BYTES
+    if callee.is_inline : return true
+    if next_depth == 1 : return code_bytes <= RELEASE_IMPORT_MAX_BYTES
+    if next_depth == 2 : return code_bytes <= RELEASE_IMPORT_DEPTH2_MAX_BYTES
+    return false
 }
 
-fn generate_release_shard_module(
-    build: Build,
-    base: Unit,
+fn release_collect_shard_imports(
     shard: Unit,
-    shard_idx: uint,
     func_shard: HashMap[Func, uint],
     pinned: HashMap[Func, bool]
-) String !Error {
+) Array[Func] {
     let owned_set = HashMap[Func, bool]{}
     each shard.functions as f : owned_set.set(f, true)
 
-    // BFS cross-shard inlineable callees (like ThinLTO importing)
     let imported = Array[Func]{}
     let imported_set = HashMap[Func, bool]{}
     let queue_funcs = Array[Func]{}
@@ -236,14 +548,15 @@ fn generate_release_shard_module(
         let depth = queue_depths[q_head]
         q_head++
         let next_depth = depth + 1
+        let vslots = release_vtable_slots(cur)
         each cur.functions_used as callee {
+            if isset(vslots) && vslots.has(callee) : continue
             if owned_set.has(callee) || imported_set.has(callee) : continue
             if !func_shard.has(callee) : continue
-            if !release_can_import_callee(callee, pinned) : continue
-            if !callee.is_inline && next_depth > RELEASE_IMPORT_MAX_DEPTH : continue
+            if !release_can_import_callee(callee, pinned, next_depth) : continue
             imported_set.set(callee, true)
             imported.append(callee)
-            if next_depth <= RELEASE_IMPORT_MAX_DEPTH || callee.is_inline {
+            if next_depth < 2 || callee.is_inline {
                 queue_funcs.append(callee)
                 queue_depths.append(next_depth)
             }
@@ -254,17 +567,27 @@ fn generate_release_shard_module(
                 let callee = call.callee
                 if owned_set.has(callee) || imported_set.has(callee) : continue
                 if !func_shard.has(callee) : continue
-                if !release_can_import_callee(callee, pinned) : continue
-                if !callee.is_inline && next_depth > RELEASE_IMPORT_MAX_DEPTH : continue
+                if !release_can_import_callee(callee, pinned, next_depth) : continue
                 imported_set.set(callee, true)
                 imported.append(callee)
-                if next_depth <= RELEASE_IMPORT_MAX_DEPTH || callee.is_inline {
+                if next_depth < 2 || callee.is_inline {
                     queue_funcs.append(callee)
                     queue_depths.append(next_depth)
                 }
             }
         }
     }
+    return imported
+}
+
+fn generate_release_shard_module(
+    build: Build,
+    plan: ReleaseShardPlan,
+    shard: Unit,
+    shard_idx: uint
+) String !Error {
+    let base = plan.base
+    let imported = plan.shard_imported[shard_idx]
 
     let defined_in_shard = HashMap[Func, bool]{}
     each shard.functions as f : defined_in_shard.set(f, true)
@@ -419,9 +742,11 @@ fn generate_release_shard_module(
     }
     out.append_text("\n")
 
-    // Globals: shard 0 defines all non-extern globals as `dso_local hidden`; other shards only declare globals they use
+    // Globals: shard-local non-export globals are defined `internal` in their sole shard;
+    // shared/exported globals are defined in shard 0 and declared in other shards that use them.
     let declared_global_externs = Map[bool]{}
     let tls_attr = "thread_local(initialexec) "
+    let shard_id_int = shard_idx.to(int)
     if shard_idx == 0 {
         each base.globals as global {
             if !global.is_used : continue
@@ -432,11 +757,15 @@ fn generate_release_shard_module(
                 if declared_global_externs.has(sym) : continue
                 declared_global_externs.set(sym, true)
             }
+            let owner = plan.global_owner.get(global) !? -1
+            if !external && !global.is_export && owner > 0 : continue
             out.append_text("@\"")
             out.append_text(sym)
             out.append_text("\" = ")
             if external {
                 out.append_text("external ")
+            } else if !global.is_export && owner == 0 {
+                out.append_text("internal ")
             } else if !global.is_export {
                 out.append_text("dso_local hidden ")
             } else {
@@ -473,14 +802,31 @@ fn generate_release_shard_module(
                 let sym = global_ir_name(global)
                 if declared_global_externs.has(sym) : continue
                 declared_global_externs.set(sym, true)
+                let type = global.get_type() !>
+                let owner = plan.global_owner.get(global) !? -1
                 out.append_text("@\"")
                 out.append_text(sym)
-                out.append_text("\" = external ")
-                if !global.is_extern : out.append_text("dso_local hidden ")
-                if !global.shared : out.append_text(tls_attr)
-                out.append_text("global ")
-                out.append_text(ir_type(global.get_type() !>) !>)
-                out.append_text("\n")
+                out.append_text("\" = ")
+                if !global.is_extern && !global.is_export && owner == shard_id_int {
+                    out.append_text("internal ")
+                    if !global.shared : out.append_text(tls_attr)
+                    out.append_text("global ")
+                    out.append_text(ir_type(type) !>)
+                    let align = type.storage_alignment() !>
+                    if global.align > align : align = global.align
+                    out.append_text(" zeroinitializer, align ")
+                    out.write_uint_ascii(align.to(uint))
+                    out.append_text("\n")
+                } else {
+                    out.append_text("external ")
+                    if !global.is_extern {
+                        out.append_text(global.is_export ? "dso_local " : "dso_local hidden ")
+                    }
+                    if !global.shared : out.append_text(tls_attr)
+                    out.append_text("global ")
+                    out.append_text(ir_type(type) !>)
+                    out.append_text("\n")
+                }
             }
         }
     }
@@ -492,7 +838,9 @@ fn generate_release_shard_module(
     each shard.functions as func {
         let code = func.get_ir_code()
         if code.length == 0 : continue
-        let linkage = (func.is_export || func_ir_name(func) == "main") ? "define dso_local " : "define dso_local hidden "
+        let linkage = (func.is_export || func_ir_name(func) == "main")
+            ? "define dso_local "
+            : (plan.externally_referenced.has(func) ? "define dso_local hidden " : "define internal ")
         region_write_ir(func, code, shard, out, linkage, defined_in_shard) !>
     }
     each imported as func {

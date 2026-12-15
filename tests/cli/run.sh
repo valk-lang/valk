@@ -2019,5 +2019,58 @@ if printf '%s\n' "$fp_build5" | grep -q "Build fingerprint cache hit"; then
     exit 1
 fi
 
+echo "> Sharded --release build links interfaces, generics, and shard-local globals"
+rs_dir="$workdir/release-shard"
+mkdir -p "$rs_dir"
+rs_out="$rs_dir/app"
+cat > "$rs_dir/worker.valk" <<'EOF'
+global local_bias: int (7)
+
+fn helper_step(x: int) int {
+    return x + local_bias
+}
+
+class Adder is Job {
+    base: int
+    fn run(v: int) int {
+        let arr = Array[int]{ this.base, v }
+        arr.sort()
+        return helper_step(arr[0] + arr[1])
+    }
+}
+EOF
+cat > "$rs_dir/main.valk" <<'EOF'
+use valk.json
+use valk.regex
+
+interface Job {
+    fn run(v: int) int;
+    fn run_twice(v: int) int {
+        return this.run(v) + this.run(v + 1)
+    }
+}
+
+fn make_job() Job {
+    return Adder { base: 10 }
+}
+
+fn main() {
+    let doc = json.decode("{\"n\": 5}") ! panic("bad json")
+    let re = regex.Regex.new("[0-9]+") ! panic("bad regex")
+    let replaced = re.replace_with("v42", fn(m: regex.Match) String {
+        return "[" + (m.get(0) ?? "") + "]"
+    })
+    let job = make_job()
+    let total = job.run_twice(doc.get("n").int)
+    println(replaced + ":" + total)
+}
+EOF
+rs_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --no-warn -c -vvv -o "$rs_out" 2>&1) || { echo "$rs_build"; exit 1; }
+rs_run=$($TIMEOUT "$rs_out") || { echo "# Sharded release binary failed"; exit 1; }
+if [ "$rs_run" != "v[42]:45" ]; then
+    echo "# Sharded release binary printed unexpected output: $rs_run"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 95"
+echo "# Test count: 96"
