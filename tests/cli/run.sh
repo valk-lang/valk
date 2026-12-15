@@ -1965,5 +1965,59 @@ if [ "$watch_ok" -ne 1 ]; then
     exit 1
 fi
 
+echo "> Build fingerprint cache skips unchanged rebuilds and invalidates on edits, missing outputs, or --clean"
+fp_dir="$workdir/fp-cache"
+mkdir -p "$fp_dir"
+fp_src="$fp_dir/main.valk"
+fp_out="$fp_dir/app"
+cat > "$fp_src" <<'EOF'
+fn main() {
+    println("fp-v1")
+}
+EOF
+fp_build1=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build1"; exit 1; }
+if [ "$($TIMEOUT "$fp_out")" != "fp-v1" ]; then
+    echo "# Fingerprint build 1 produced wrong output"
+    exit 1
+fi
+fp_build2=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build2"; exit 1; }
+if ! printf '%s\n' "$fp_build2" | grep -q "Build fingerprint cache hit"; then
+    echo "# Unchanged rebuild did not hit the build fingerprint cache:"
+    echo "$fp_build2"
+    exit 1
+fi
+if [ "$($TIMEOUT "$fp_out")" != "fp-v1" ]; then
+    echo "# Fingerprint cached binary produced wrong output"
+    exit 1
+fi
+# Edit source with identical byte length (defeats coarse-clock checks via content hash)
+cat > "$fp_src" <<'EOF'
+fn main() {
+    println("fp-v2")
+}
+EOF
+fp_build3=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build3"; exit 1; }
+if printf '%s\n' "$fp_build3" | grep -q "Build fingerprint cache hit"; then
+    echo "# Edited source unexpectedly hit the build fingerprint cache"
+    exit 1
+fi
+if [ "$($TIMEOUT "$fp_out")" != "fp-v2" ]; then
+    echo "# Rebuild after edit produced wrong output"
+    exit 1
+fi
+# Deleting the output binary must invalidate the fingerprint cache
+rm -f "$fp_out"
+fp_build4=$("$VALK" build "$fp_src" --no-warn -vvv -o "$fp_out" 2>&1) || { echo "$fp_build4"; exit 1; }
+if printf '%s\n' "$fp_build4" | grep -q "Build fingerprint cache hit" || [ ! -x "$fp_out" ]; then
+    echo "# Missing output did not trigger rebuild"
+    exit 1
+fi
+# --clean must bypass the fingerprint cache
+fp_build5=$("$VALK" build "$fp_src" --no-warn -c -vvv -o "$fp_out" 2>&1) || { echo "$fp_build5"; exit 1; }
+if printf '%s\n' "$fp_build5" | grep -q "Build fingerprint cache hit"; then
+    echo "# Clean build unexpectedly hit the build fingerprint cache"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 94"
+echo "# Test count: 95"

@@ -1376,10 +1376,10 @@ if ! out=$("$VALK" build "$DIR/regions.valk" --release --ir --no-warn -o "$regio
 fi
 copy_body=$(sed -n '/^define .*__Node__tree__[0-9]*\.rg"(ptr %rg\.in\.0, /,/^}/p' "$region_ir")
 host_body=$(sed -n '/^define .*__in_region__[0-9]*"(/,/^}/p' "$region_ir")
-# Both forms of an allocation are written, behind a constant that picks one
+# Dead region/heap branches are pruned at patch time, leaving direct region_alloc calls
 # The region is a record of the thread's region stack, not memory of the frame
-if [[ -z "$copy_body" || "$copy_body" == *'br i1 false, label %rg.object'* ]] \
-    || [ "$(grep -c 'br i1 true, label %rg.object' <<< "$copy_body")" -ne 2 ] \
+if [[ -z "$copy_body" || "$copy_body" == *'__Pool__get__'* || "$copy_body" == *'br i1 false, label %rg.object'* ]] \
+    || [ "$(grep -c '__region_alloc__.*(ptr %rg\.in\.0, ' <<< "$copy_body")" -ne 2 ] \
     || [ "$(grep -c 'call .*__Node__tree__[0-9]*\.rg"(ptr %rg\.in\.0, ' <<< "$copy_body")" -ne 2 ] \
     || [[ "$host_body" == *' = alloca [32 x i64]'* || "$host_body" != *'%"rg.0" = call ptr @'*'__region_init__'* || "$host_body" != *'__region_exit__'* ]] \
     || [ "$(grep -c 'call .*__Node__tree__[0-9]*\.rg"(ptr %"rg\.0", ' <<< "$host_body")" -ne 1 ] \
@@ -1691,6 +1691,30 @@ for fn_name in sum_array_borrow sum_slice_borrow; do
     fi
 done
 
+echo "> Emit constant fixed-array initializers as private constant globals + memcpy"
+ca_src="$workdir/const-array-init.valk"
+ca_ir="$workdir/const-array-init.ll"
+cat > "$ca_src" << 'EOF'
+global LUT: [u8 x 16] ({ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 })
+fn read_lut(i: uint) u8 {
+    return LUT[i & 15]
+}
+fn main() {
+    let _ = read_lut(3)
+}
+EOF
+if ! out=$("$VALK" build "$ca_src" --release --ir --no-warn -o "$ca_ir" 2>&1); then
+    echo "# Failed to emit IR for constant array init fixture"
+    echo "$out"
+    exit 1
+fi
+if ! grep -Eq '@"valk\.const\.[0-9]+" = private unnamed_addr constant \[16 x i8\]' "$ca_ir" \
+    || ! grep -Eq 'llvm\.memcpy\.p0\.p0\.i64\(ptr .*, ptr @"valk\.const\.[0-9]+", i64 16, i1 false\)' "$ca_ir"; then
+    echo "# Constant fixed-array did not lower to a private constant global + memcpy"
+    grep -E 'valk\.const|memcpy|__init_LUT' "$ca_ir" || true
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 58"
+echo "# Test count: 59"
 echo ""

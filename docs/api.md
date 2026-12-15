@@ -765,6 +765,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn write_int_ascii(value: int, base: u8 (10), lowercase: bool (false)) void
     // Appends the low `bytes` bytes of `value`, least significant first.
     + fn write_little_endian(value: uint, bytes: uint) void
+    // Appends the bytes of `text`.
+    + fn write_string(text: String) void
     // Appends `value` as 2 bytes, most significant first.
     + fn write_u16_be(value: u16) void
     // Appends `value` as 2 bytes, least significant first.
@@ -3656,6 +3658,8 @@ type EnvCloneFn (fnptr(ptr)(ptr))
 + fn reset_pause_durations() void
 // Resets `shared_pause_last_us` and `shared_pause_max_us` to zero under the shared lock.
 + fn reset_shared_pause_durations() void
+// Raises the minimum heap threshold (in bytes) before automatic local collections run on this thread.
++ fn set_min_trigger(bytes: uint) void
 // Moves the references held by `from` into the identically laid out GC allocation `to`.
 + fn transfer_refs(from: ptr, to: ptr) void
 // Releases the calling thread's GC lock so other threads can collect for it while it blocks.

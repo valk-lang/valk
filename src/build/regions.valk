@@ -1,4 +1,6 @@
 
+use valk.mem
+
 // Regions: objects that provably stay in one scope are made in memory that is freed as a whole
 // when the scope ends, and the collector never sees them (lib/src/gc/region.valk).
 //
@@ -287,6 +289,23 @@ enum REGION_PATCH : u8 {
     loop_init
     loop_exit
     loop_reset
+    alloc_begin
+    alloc_reg_begin
+    alloc_reg_end
+    alloc_heap_begin
+    alloc_heap_end
+    alloc_end
+    pins_begin
+    pins_end
+}
+
+class RegionSiteEmit {
+    site_id: uint
+    item: String ("")
+    heap: String ("")
+    res: String ("")
+    after: String ("")
+    pins_after: String ("")
 }
 
 struct RegionPatch {
@@ -377,6 +396,10 @@ class RegionFacts {
     needs_patches: bool (false)
     // Structured patch points recorded during IR emission (monotonically ordered by byte offset)
     patches: Array[RegionPatch] (.{})
+    // Per-emission metadata for dual region/heap sites (supports duplicated loop bodies)
+    site_emits: ?Array[RegionSiteEmit] (null)
+    // Basic blocks referenced as predecessors by `phi` instructions in this function
+    phi_blocks: ?Map[bool] (null)
     // Where the function ends in its IR; helpers such as layouts follow
     body_bytes: uint (0)
     // Debug subprogram metadata cloned onto `.rg` region copies
@@ -655,13 +678,40 @@ class RegionFacts {
         return this.calls.get(id - 1) !? null
     }
 
-    fn find(node: uint) uint {
-        let at = node
-        while this.parent[at] != at {
-            this.parent[at] = this.parent[this.parent[at]]
-            at = this.parent[at]
+    fn add_site_emit(site_id: uint) (uint, RegionSiteEmit) {
+        let list = this.site_emits
+        if !isset(list) {
+            let created = Array[RegionSiteEmit]{}
+            this.site_emits = created
+            list = created
         }
-        return at
+        let emit = RegionSiteEmit { site_id: site_id }
+        let idx = list.length
+        list.append(emit)
+        return (idx, emit)
+    }
+
+    fn note_phi_block(block: String) {
+        if block.length == 0 : return
+        let map = this.phi_blocks
+        if !isset(map) {
+            let created = Map[bool]{}
+            this.phi_blocks = created
+            map = created
+        }
+        map.set(block, true)
+    }
+
+    fn find(node: uint) uint $inline {
+        let items = this.parent.items()
+        let at = node
+        while true {
+            let p = @ptrv(items, uint, at)
+            if p == at : return at
+            let gp = @ptrv(items, uint, p)
+            @ptrv(items, uint, at) = gp
+            at = gp
+        }
     }
 
     // Merges two groups, and with them what they refer to
@@ -671,29 +721,36 @@ class RegionFacts {
         let base = todo.length
         todo.append(a)
         todo.append(b)
+        let parent_p = this.parent.items()
+        let reason_p = this.reason.items()
+        let soft_p = this.soft.items()
+        let content_p = this.content.items()
+        let leaf_p = this.leaf.items()
         while todo.length > base {
             let y = this.find(todo.pop_last() ! break)
             let x = this.find(todo.pop_last() ! break)
             if x == y : continue
-            this.parent[x] = y
-            if this.reason[y] == 0 {
-                this.reason[y] = this.reason[x]
-                this.soft[y] = this.soft[x]
-            } else if this.reason[x] > 0 && !this.soft[x] {
-                this.soft[y] = false
+            @ptrv(parent_p, uint, x) = y
+            let ry = @ptrv(reason_p, uint, y)
+            let rx = @ptrv(reason_p, uint, x)
+            if ry == 0 {
+                @ptrv(reason_p, uint, y) = rx
+                @ptrv(soft_p, bool, y) = @ptrv(soft_p, bool, x)
+            } else if rx > 0 && !@ptrv(soft_p, bool, x) {
+                @ptrv(soft_p, bool, y) = false
             }
-            let cx = this.content[x]
-            let cy = this.content[y]
+            let cx = @ptrv(content_p, uint, x)
+            let cy = @ptrv(content_p, uint, y)
             if cy == REGION_NONE {
-                this.content[y] = cx
+                @ptrv(content_p, uint, y) = cx
             } else if cx != REGION_NONE {
                 todo.append(cx)
                 todo.append(cy)
             }
-            let lx = this.leaf[x]
-            let ly = this.leaf[y]
+            let lx = @ptrv(leaf_p, uint, x)
+            let ly = @ptrv(leaf_p, uint, y)
             if ly == REGION_NONE {
-                this.leaf[y] = lx
+                @ptrv(leaf_p, uint, y) = lx
             } else if lx != REGION_NONE {
                 todo.append(lx)
                 todo.append(ly)
@@ -792,47 +849,100 @@ class RegionFacts {
         let map = this.runtime.map
         map.clear()
         let count = callee.sum_reason.length
+        if count == 0 : return
         let known = isset(call) ? call.map_at : REGION_NONE
         if !apply && known != REGION_NONE {
             // Worked out when the summary was applied: the groups only merged since
             let kept = this.runtime.call_map
-            each known .. count as at : map.append(kept[at])
+            map.set_expand(count - 1, REGION_NONE, REGION_NONE)
+            @unsafe
+            mem.copy_bytes(kept.items().@cast(ptr).@offset(known * size_of(uint)), map.items().@cast(ptr), count * size_of(uint))
             return
         }
-        each 0 .. count : map.append(REGION_NONE)
-        each 0 .. callee.slot_count() as slot {
-            let g = callee.slot_group[slot]
+        map.set_expand(count - 1, REGION_NONE, REGION_NONE)
+        let map_p = map.items()
+        let slot_group_p = callee.slot_group.items()
+        let slots = callee.slot_count()
+        let slot: uint = 0
+        while slot < slots {
+            let g = @ptrv(slot_group_p, uint, slot)
+            slot++
             if g == REGION_NONE : continue
             // Without a call: this function's own slots
-            let actual = isset(call) ? this.call_actual(call, callee, slot) : this.slot_node(slot)
+            let actual = isset(call) ? this.call_actual(call, callee, slot - 1) : this.slot_node(slot - 1)
             if actual == REGION_NONE : continue
-            if map[g] == REGION_NONE : map[g] = actual
-            else if apply : this.unify(map[g], actual)
+            let cur = @ptrv(map_p, uint, g)
+            if cur == REGION_NONE : @ptrv(map_p, uint, g) = actual
+            else if apply : this.unify(cur, actual)
         }
+        let sc_p = callee.sum_content.items()
+        let sl_p = callee.sum_leaf.items()
         let changed = true
-        while changed {
-            changed = false
-            each 0 .. count as g {
-                let from = map[g]
-                if from == REGION_NONE : continue
-                each 0 .. 2 as side {
-                    let to = side == 0 ? callee.sum_content[g] : callee.sum_leaf[g]
-                    if to == REGION_NONE : continue
-                    if apply {
-                        let link = this.link_of(from, side == 1)
-                        if map[to] == REGION_NONE {
-                            map[to] = link
-                            changed = true
-                        } else {
-                            this.unify(link, map[to])
+        if apply {
+            while changed {
+                changed = false
+                let g: uint = 0
+                while g < count {
+                    let from = @ptrv(map_p, uint, g)
+                    if from != REGION_NONE {
+                        let to_c = @ptrv(sc_p, uint, g)
+                        if to_c != REGION_NONE {
+                            let link = this.link_of(from, false)
+                            let cur = @ptrv(map_p, uint, to_c)
+                            if cur == REGION_NONE {
+                                @ptrv(map_p, uint, to_c) = link
+                                changed = true
+                            } else {
+                                this.unify(link, cur)
+                            }
                         }
-                    } else if map[to] == REGION_NONE {
-                        let root = this.find(from)
-                        let link = side == 0 ? this.content[root] : this.leaf[root]
-                        if link == REGION_NONE : continue
-                        map[to] = link
-                        changed = true
+                        let to_l = @ptrv(sl_p, uint, g)
+                        if to_l != REGION_NONE {
+                            let link = this.link_of(from, true)
+                            let cur = @ptrv(map_p, uint, to_l)
+                            if cur == REGION_NONE {
+                                @ptrv(map_p, uint, to_l) = link
+                                changed = true
+                            } else {
+                                this.unify(link, cur)
+                            }
+                        }
                     }
+                    g++
+                }
+            }
+        } else {
+            let content_p = this.content.items()
+            let leaf_p = this.leaf.items()
+            while changed {
+                changed = false
+                let g: uint = 0
+                while g < count {
+                    let from = @ptrv(map_p, uint, g)
+                    if from != REGION_NONE {
+                        let to_c = @ptrv(sc_p, uint, g)
+                        let to_l = @ptrv(sl_p, uint, g)
+                        let need_c = to_c != REGION_NONE && @ptrv(map_p, uint, to_c) == REGION_NONE
+                        let need_l = to_l != REGION_NONE && @ptrv(map_p, uint, to_l) == REGION_NONE
+                        if need_c || need_l {
+                            let root = this.find(from)
+                            if need_c {
+                                let link = @ptrv(content_p, uint, root)
+                                if link != REGION_NONE {
+                                    @ptrv(map_p, uint, to_c) = link
+                                    changed = true
+                                }
+                            }
+                            if need_l {
+                                let link = @ptrv(leaf_p, uint, root)
+                                if link != REGION_NONE {
+                                    @ptrv(map_p, uint, to_l) = link
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    g++
                 }
             }
         }
@@ -898,31 +1008,55 @@ class RegionFacts {
                 if rt.exempt[site.node] : exempt[this.find(site.node)] = true
             }
         }
+        let n = this.parent.length
+        let parent_p = this.parent.items()
+        let content_p = this.content.items()
+        let leaf_p = this.leaf.items()
+        let reason_p = this.reason.items()
+        let soft_p = this.soft.items()
         let changed = true
         while changed {
             changed = false
-            each 0 .. this.parent.length as i {
-                if this.parent[i] != i : continue
-                each 0 .. 2 as side {
-                    let link = side == 0 ? this.content[i] : this.leaf[i]
-                    if link == REGION_NONE : continue
-                    let x = this.find(link)
-                    if this.reason[i] > 0 {
-                        // What an object of the collector refers to is the collector's
-                        if this.reason[x] == 0 {
-                            this.reason[x] = this.reason[i]
-                            this.soft[x] = false
+            let i: uint = 0
+            while i < n {
+                if @ptrv(parent_p, uint, i) != i {
+                    i++
+                    continue
+                }
+                let r_i = @ptrv(reason_p, uint, i)
+                let link_c = @ptrv(content_p, uint, i)
+                if link_c != REGION_NONE {
+                    let x = this.find(link_c)
+                    let r_x = @ptrv(reason_p, uint, x)
+                    if r_i > 0 {
+                        if r_x == 0 {
+                            @ptrv(reason_p, uint, x) = r_i
+                            @ptrv(soft_p, bool, x) = false
                             changed = true
-                        } else if this.soft[x] {
-                            this.soft[x] = false
+                        } else if @ptrv(soft_p, bool, x) {
+                            @ptrv(soft_p, bool, x) = false
                             changed = true
                         }
-                    } else if side == 0 && this.reason[x] > 0 && !(frames && exempt[i]) {
-                        this.reason[i] = this.runtime.held_reason(this.reason[x], report)
-                        this.soft[i] = true
+                    } else if r_x > 0 && !(frames && exempt[i]) {
+                        r_i = this.runtime.held_reason(r_x, report)
+                        @ptrv(reason_p, uint, i) = r_i
+                        @ptrv(soft_p, bool, i) = true
                         changed = true
                     }
                 }
+                let link_l = @ptrv(leaf_p, uint, i)
+                if link_l != REGION_NONE && r_i > 0 {
+                    let x = this.find(link_l)
+                    if @ptrv(reason_p, uint, x) == 0 {
+                        @ptrv(reason_p, uint, x) = r_i
+                        @ptrv(soft_p, bool, x) = false
+                        changed = true
+                    } else if @ptrv(soft_p, bool, x) {
+                        @ptrv(soft_p, bool, x) = false
+                        changed = true
+                    }
+                }
+                i++
             }
         }
     }
@@ -937,7 +1071,8 @@ class RegionFacts {
         reach.clear()
         roots.clear()
         from.clear()
-        each 0 .. this.parent.length : reach.append(REGION_NONE)
+        let n = this.parent.length
+        if n > 0 : reach.set_expand(n - 1, REGION_NONE, REGION_NONE)
         each 0 .. this.slot_count() as slot {
             let node = this.slot_node(slot)
             if node == REGION_NONE : continue
@@ -1110,25 +1245,81 @@ class RegionFacts {
     // The loop every group lives in: the innermost one all of it is in, widened to that of
     // whatever refers to it
     fn find_scopes() {
-        each 0 .. this.parent.length as i : this.scope[i] = REGION_NONE
-        each 0 .. this.count as i {
+        let n = this.parent.length
+        if n == 0 : return
+        let scope_p = this.scope.items()
+        let parent_p = this.parent.items()
+        let content_p = this.content.items()
+        let leaf_p = this.leaf.items()
+        let i: uint = 0
+        while i < n {
+            @ptrv(scope_p, uint, i) = REGION_NONE
+            i++
+        }
+        let no_loops = this.loops.length <= 1
+        let count = this.count
+        let nloop_p = this.node_loop.items()
+        i = 0
+        while i < count {
             let root = this.find(i)
-            this.scope[root] = this.scope[root] == REGION_NONE ? this.node_loop[i] : this.common_loop(this.scope[root], this.node_loop[i])
+            if no_loops {
+                @ptrv(scope_p, uint, root) = 0
+            } else {
+                let cur = @ptrv(scope_p, uint, root)
+                let nl = @ptrv(nloop_p, uint, i)
+                @ptrv(scope_p, uint, root) = cur == REGION_NONE ? nl : this.common_loop(cur, nl)
+            }
+            i++
         }
         let changed = true
         while changed {
             changed = false
-            each 0 .. this.parent.length as i {
-                if this.parent[i] != i || this.scope[i] == REGION_NONE : continue
-                each 0 .. 2 as side {
-                    let link = side == 0 ? this.content[i] : this.leaf[i]
-                    if link == REGION_NONE : continue
-                    let x = this.find(link)
-                    let wide = this.scope[x] == REGION_NONE ? this.scope[i] : this.common_loop(this.scope[x], this.scope[i])
-                    if wide == this.scope[x] : continue
-                    this.scope[x] = wide
-                    changed = true
+            i = 0
+            while i < n {
+                if @ptrv(parent_p, uint, i) != i {
+                    i++
+                    continue
                 }
+                let si = @ptrv(scope_p, uint, i)
+                if si == REGION_NONE {
+                    i++
+                    continue
+                }
+                let link_c = @ptrv(content_p, uint, i)
+                if link_c != REGION_NONE {
+                    let x = this.find(link_c)
+                    let sx = @ptrv(scope_p, uint, x)
+                    if no_loops {
+                        if sx != 0 {
+                            @ptrv(scope_p, uint, x) = 0
+                            changed = true
+                        }
+                    } else {
+                        let wide = sx == REGION_NONE ? si : this.common_loop(sx, si)
+                        if wide != sx {
+                            @ptrv(scope_p, uint, x) = wide
+                            changed = true
+                        }
+                    }
+                }
+                let link_l = @ptrv(leaf_p, uint, i)
+                if link_l != REGION_NONE {
+                    let x = this.find(link_l)
+                    let sx = @ptrv(scope_p, uint, x)
+                    if no_loops {
+                        if sx != 0 {
+                            @ptrv(scope_p, uint, x) = 0
+                            changed = true
+                        }
+                    } else {
+                        let wide = sx == REGION_NONE ? si : this.common_loop(sx, si)
+                        if wide != sx {
+                            @ptrv(scope_p, uint, x) = wide
+                            changed = true
+                        }
+                    }
+                }
+                i++
             }
         }
     }
@@ -1141,9 +1332,10 @@ class RegionFacts {
         let bad = this.runtime.drops_bad
         any.clear()
         bad.clear()
-        each 0 .. this.parent.length {
-            any.append(0)
-            bad.append(0)
+        let n = this.parent.length
+        if n > 0 {
+            any.set_expand(n - 1, 0, 0)
+            bad.set_expand(n - 1, 0, 0)
         }
         each this.drop_nodes as node, i {
             let root = this.find(node)
@@ -1666,20 +1858,28 @@ class RegionFacts {
 
     // The groups, with the summaries of the callees applied unless `own`
     fn solve_groups(own: bool) {
+        let n = this.count
         this.parent.clear()
         this.content.clear()
         this.leaf.clear()
         this.reason.clear()
         this.soft.clear()
-        each 0 .. this.count as i {
-            this.parent.append(i)
-            this.content.append(REGION_NONE)
-            this.leaf.append(REGION_NONE)
-            this.reason.append(0)
-            this.soft.append(false)
+        if n > 0 {
+            this.parent.set_expand(n - 1, 0, 0)
+            this.content.set_expand(n - 1, REGION_NONE, REGION_NONE)
+            this.leaf.set_expand(n - 1, REGION_NONE, REGION_NONE)
+            this.reason.set_expand(n - 1, 0, 0)
+            this.soft.set_expand(n - 1, false, false)
+            let p_items = this.parent.items()
+            let i: uint = 0
+            while i < n {
+                @ptrv(p_items, uint, i) = i
+                i++
+            }
         }
         let i: uint = 0
-        while i + 2 < this.steps.length {
+        let steps_len = this.steps.length
+        while i + 2 < steps_len {
             this.apply(this.steps[i], this.steps[i + 1], this.steps[i + 2])
             i += 3
         }
@@ -1701,11 +1901,12 @@ class RegionFacts {
             this.map_call(null, this, true)
         }
 
+        let plen = this.parent.length
         this.source.clear()
         this.scope.clear()
-        each 0 .. this.parent.length {
-            this.source.append(false)
-            this.scope.append(REGION_NONE)
+        if plen > 0 {
+            this.source.set_expand(plen - 1, false, false)
+            this.scope.set_expand(plen - 1, REGION_NONE, REGION_NONE)
         }
         each this.mark_nodes as node, m : this.give_reason(node, this.mark_reasons[m])
         if own {
@@ -1823,8 +2024,11 @@ class RegionFacts {
                 if callee.sum_made[g] {
                     let keepers = this.made_keepers(c, g)
                     if keepers == 0 : this.account(r, root, 0, call.loop)
-                    each 0 .. REGION_KEEPER_TRUSTED + 1 as slot {
-                        if (keepers & (1.to(uint) << slot)) != 0 : this.account(r, root, this.kept_made(c, g, slot), call.loop)
+                    let mask = keepers
+                    while mask != 0 {
+                        let slot = mask.trailing_zeros()
+                        mask &= mask - 1
+                        this.account(r, root, this.kept_made(c, g, slot), call.loop)
                     }
                 } else if call.loop != 0 && !vouched && rt.drops_any[root] != 0 : loose[r] = true
             }

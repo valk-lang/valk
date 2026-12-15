@@ -1,0 +1,378 @@
+use helper
+use valk.core
+use valk.fs
+
+value BUILD_FINGERPRINT_FILE ("build.fingerprint")
+value BUILD_FINGERPRINT_VERSION ("1")
+
+extend Build {
+    fn tracks_fingerprint() bool {
+        let o = this.options
+        if o.mode != BUILDTYPE.exe && o.mode != BUILDTYPE.lib : return false
+        if o.front_end_only() || o.is_watch || o.region_report || o.all_errors || o.parse_all : return false
+        return o.needs_ir()
+    }
+
+    fn can_use_fingerprint() bool {
+        return !this.options.is_clean_build && this.tracks_fingerprint()
+    }
+}
+
+fn build_fingerprint_key(build: Build) String {
+    let o = build.options
+    let buf = ByteBuffer.new(512)
+    buf.append_text(VERSION)
+    buf.write_byte('\n')
+    buf.append_text(helper.valk_lib_dir())
+    buf.write_byte('\n')
+    buf.append_text(fs.cwd() !? "")
+    buf.write_byte('\n')
+    buf.append_text(o.mode == BUILDTYPE.lib ? "lib" : "exe")
+    buf.write_byte('|')
+    buf.append_text(o.target.target)
+    buf.write_byte('|')
+    buf.append_text(o.cpu)
+    buf.write_byte('|')
+    buf.append_text(o.io)
+    buf.write_byte('|')
+    buf.append_text(o.path_out ?? "")
+    buf.write_byte('|')
+    buf.append_text(o.filter ?? "")
+    buf.write_byte('|')
+    buf.append_text(o.sysroot ?? "")
+    buf.write_byte('|')
+    // Pack boolean flags into one deterministic bitmask
+    let flags: uint = 0
+    if o.is_test : flags |= 1 << 0
+    if o.is_bench : flags |= 1 << 1
+    if o.coverage : flags |= 1 << 2
+    if o.is_static : flags |= 1 << 3
+    if o.is_static_lib : flags |= 1 << 4
+    if o.single_unit : flags |= 1 << 5
+    if o.use_clang : flags |= 1 << 6
+    if o.no_warn : flags |= 1 << 7
+    if o.no_warn_deprecated : flags |= 1 << 8
+    if o.deny_warnings : flags |= 1 << 9
+    if o.regions : flags |= 1 << 10
+    if o.ignore_unsafe : flags |= 1 << 11
+    if o.optimize : flags |= 1 << 12
+    if o.debug : flags |= 1 << 13
+    if o.stack_traces : flags |= 1 << 14
+    if o.strip : flags |= 1 << 15
+    if o.no_system_libs : flags |= 1 << 16
+    if o.sandbox : flags |= 1 << 17
+    buf.write_uint_ascii(flags)
+    buf.write_byte('\n')
+    fingerprint_append_list(buf, "IN", o.inputs)
+    fingerprint_append_list(buf, "DEF", o.defs)
+    fingerprint_append_list(buf, "LD", o.link_dirs)
+    fingerprint_append_list(buf, "LL", o.link_libs)
+    fingerprint_append_list(buf, "LA", o.link_args)
+    fingerprint_append_list(buf, "LAA", o.link_args_append)
+    if o.target.os == "wasm" {
+        buf.append_text("WO=")
+        buf.append_text(core.getenv("VALK_WASM_OPT") !? "")
+        buf.write_byte('\n')
+    }
+    return helper.ctxhash(buf.into_string())
+}
+
+fn fingerprint_append_list(buf: ByteBuffer, tag: String, items: Array[String]) {
+    buf.append_text(tag)
+    each items as item {
+        buf.write_byte('\t')
+        buf.append_text(item)
+    }
+    buf.write_byte('\n')
+}
+
+fn try_use_build_fingerprint(build: Build) bool !Error {
+    let dir = object_output_dir(build) !>
+    let lock_path = helper.add(dir, "cache.lock")
+    let lock = helper.lock_acquire(lock_path) ! build.error("Failed to lock the object cache: " + lock_path)
+
+    let hit = check_build_fingerprint_locked(build, dir)
+    helper.lock_release(lock)
+
+    if !hit : return false
+    trim_object_cache(build)
+    build.print_verbose(3, "> Build fingerprint cache hit")
+    return true
+}
+
+fn check_build_fingerprint_locked(build: Build, dir: String) bool {
+    let fp_path = helper.add(dir, BUILD_FINGERPRINT_FILE)
+    let text = fs.read(fp_path) ! return false
+    let lines = text.split("\n")
+    if lines.length < 3 : return false
+
+    let expected_key = build_fingerprint_key(build)
+    let seen_ver = false
+    let seen_key = false
+    let seen_out = false
+    let out_path = ""
+    let warnings = Array[String]{}
+    let keep = HashSet[String]{}
+    keep.add("cache.lock")
+    keep.add(CACHE_USED_STAMP)
+    keep.add(UNITS_CACHE_FILE)
+    keep.add(BUILD_FINGERPRINT_FILE)
+    let file_loc: uint = 0
+    let parse_loc: uint = 0
+
+    each lines as line {
+        if line.bytes == 0 : continue
+        let cols = line.split("\t")
+        let tag = cols.get(0) ! return false
+        if tag == "V" {
+            let ver = cols.get(1) ! return false
+            if ver != BUILD_FINGERPRINT_VERSION : return false
+            seen_ver = true
+        } else if tag == "KEY" {
+            let key = cols.get(1) ! return false
+            if key != expected_key : return false
+            seen_key = true
+        } else if tag == "OUT" {
+            if cols.length < 6 : return false
+            let path = cols.get(1) ! return false
+            let mtime = (cols.get(2) ! return false).to_uint() ! return false
+            let ctime = (cols.get(3) ! return false).to_uint() ! return false
+            let size = (cols.get(4) ! return false).to_uint() ! return false
+            let inode = (cols.get(5) ! return false).to_uint() ! return false
+            let info = fs.stat(path) ! return false
+            if info.kind != fs.FileKind.file : return false
+            if info.modified_time != mtime || info.changed_time != ctime || info.size != size || info.inode != inode : return false
+            out_path = path
+            seen_out = true
+        } else if tag == "F" {
+            if cols.length < 6 : return false
+            let path = cols.get(1) ! return false
+            let mtime = (cols.get(2) ! return false).to_uint() ! return false
+            let ctime = (cols.get(3) ! return false).to_uint() ! return false
+            let size = (cols.get(4) ! return false).to_uint() ! return false
+            let inode = (cols.get(5) ! return false).to_uint() ! return false
+            let info = fs.stat(path) ! return false
+            if info.kind != fs.FileKind.file : return false
+            if info.modified_time != mtime || info.changed_time != ctime || info.size != size || info.inode != inode : return false
+            let hash = cols.get(6) !? ""
+            if hash.bytes > 0 {
+                let content = fs.read(path) ! return false
+                if helper.ctxhash(content) != hash : return false
+            }
+        } else if tag == "D" {
+            if cols.length < 5 : return false
+            let path = cols.get(1) ! return false
+            let mtime = (cols.get(2) ! return false).to_uint() ! return false
+            let ctime = (cols.get(3) ! return false).to_uint() ! return false
+            let inode = (cols.get(4) ! return false).to_uint() ! return false
+            let info = fs.stat(path) ! return false
+            if info.kind != fs.FileKind.directory : return false
+            if info.modified_time != mtime || info.changed_time != ctime || info.inode != inode : return false
+        } else if tag == "W" {
+            let msg = cols.get(1) !? ""
+            if msg.bytes > 0 : warnings.append(msg)
+        } else if tag == "K" {
+            let name = cols.get(1) !? ""
+            if name.bytes > 0 : keep.add(name)
+        } else if tag == "S" {
+            file_loc = (cols.get(1) !? "0").to_uint() !? 0
+            parse_loc = (cols.get(2) !? "0").to_uint() !? 0
+        } else {
+            return false
+        }
+    }
+
+    if !seen_ver || !seen_key || !seen_out : return false
+
+    build.options.path_out = out_path
+    build.stats.file_LOC = file_loc
+    build.stats.parse_LOC = parse_loc
+    each warnings as msg {
+        build.messages.append(Message { build: build, type: MSG.warning, msg: msg })
+    }
+    prune_unit_cache_keep(dir, keep)
+    return true
+}
+
+fn save_build_fingerprint(build: Build, build_start_unix_ns: uint) {
+    let dir = build.cache.object_dir
+    if dir.length == 0 : return
+    let out_path = build.options.path_out ?! return
+    let out_info = fs.stat(out_path) ! return
+    if out_info.kind != fs.FileKind.file : return
+
+    let buf = ByteBuffer.new(8192)
+    buf.append_text("V\t")
+    buf.append_text(BUILD_FINGERPRINT_VERSION)
+    buf.write_byte('\n')
+
+    buf.append_text("KEY\t")
+    buf.append_text(build_fingerprint_key(build))
+    buf.write_byte('\n')
+
+    buf.append_text("OUT\t")
+    buf.append_text(out_path)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(out_info.modified_time)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(out_info.changed_time)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(out_info.size)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(out_info.inode)
+    buf.write_byte('\n')
+
+    let seen_files = HashSet[String]{}
+    let seen_dirs = HashSet[String]{}
+
+    // Track the compiler binary itself so rebuilding valk invalidates cached outputs
+    let exe = fs.exe_path() !? ""
+    if exe.bytes > 0 {
+        if !fingerprint_write_file(buf, exe, seen_files, build_start_unix_ns, null, 0) : return
+    }
+
+    // Track every loaded source file
+    each build.cache.loaded_files as src, path {
+        if !fingerprint_write_file(buf, path, seen_files, build_start_unix_ns, src.content, src.file_mtime) : return
+    }
+
+    // Track configs, #embed targets, and local linked libraries
+    each build.watch_files as _, path {
+        let info = fs.stat(path) ! continue
+        if info.kind == fs.FileKind.directory {
+            if !fingerprint_write_dir(buf, path, seen_dirs) : return
+        } else if info.kind == fs.FileKind.file {
+            if !fingerprint_write_file(buf, path, seen_files, build_start_unix_ns, null, 0) : return
+        }
+    }
+
+    // Track namespace directories and input directories so newly added/removed files miss
+    each build.lists.namespaces as ns {
+        let ns_dir = ns.dir
+        if isset(ns_dir) {
+            if !fingerprint_write_dir(buf, ns_dir, seen_dirs) : return
+        }
+    }
+    each build.options.inputs as input {
+        let resolved = helper.resolve(input)
+        if fs.is_dir(resolved) {
+            if !fingerprint_write_dir(buf, resolved, seen_dirs) : return
+        } else {
+            let parent = fs.dir_of(resolved)
+            if parent.bytes > 0 && fs.is_dir(parent) {
+                if !fingerprint_write_dir(buf, parent, seen_dirs) : return
+            }
+        }
+    }
+    let cwd = fs.cwd() !? ""
+    if cwd.bytes > 0 && fs.is_dir(cwd) {
+        if !fingerprint_write_dir(buf, cwd, seen_dirs) : return
+    }
+
+    // Track unit cache files to keep during prune_unit_cache_keep
+    each build.lists.units as unit {
+        buf.append_text("K\t")
+        buf.append_text(unit.name)
+        buf.append_text(".o\n")
+        if build.options.use_clang {
+            buf.append_text("K\t")
+            buf.append_text(unit.name)
+            buf.append_text(".ir\n")
+        }
+        let i: uint = 1
+        while i < unit.object_parts {
+            buf.append_text("K\t")
+            buf.append_text(unit.name)
+            buf.write_byte('.')
+            buf.write_uint_ascii(i)
+            buf.append_text(".o\n")
+            i++
+        }
+    }
+
+    // Preserve warning lines so warm hits report identical diagnostics
+    each build.messages as m {
+        if m.type != MSG.warning : continue
+        let w = m.warning_text()
+        if w.contains("\n") || w.contains("\t") : return
+        buf.append_text("W\t")
+        buf.append_text(w)
+        buf.write_byte('\n')
+    }
+
+    buf.append_text("S\t")
+    buf.write_uint_ascii(build.stats.file_LOC)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(build.stats.parse_LOC)
+    buf.write_byte('\n')
+
+    let fp_path = helper.add(dir, BUILD_FINGERPRINT_FILE)
+    let tmp = fp_path + "." + String.random(12)
+    fs.write(tmp, buf.into_string()) ! {
+        fs.delete_file(tmp) _
+        return
+    }
+    #if OS == "win"
+    fs.delete_file(fp_path) _
+    #end
+    fs.move(tmp, fp_path) ! {
+        fs.delete_file(tmp) _
+    }
+}
+
+fn fingerprint_write_file(buf: ByteBuffer, path: String, seen: HashSet[String], build_start_unix_ns: uint, content: ?String, expected_mtime: uint) bool {
+    if path.contains("\n") || path.contains("\t") : return false
+    if seen.has(path) : return true
+    seen.add(path)
+    let info = fs.stat(path) ! return false
+    if info.kind != fs.FileKind.file : return false
+    // Bail out if a source file was modified while the build was in progress
+    if isset(content) && (info.size != content.bytes || (expected_mtime > 0 && info.modified_time != expected_mtime)) : return false
+
+    // Files touched right around build start also carry a content hash to defeat coarse clocks
+    let hash = ""
+    let recent = info.modified_time + 1_000_000_000 >= build_start_unix_ns || info.changed_time + 1_000_000_000 >= build_start_unix_ns
+    if recent {
+        if isset(content) {
+            hash = helper.ctxhash(content)
+        } else {
+            let data = fs.read(path) ! return false
+            hash = helper.ctxhash(data)
+        }
+    }
+
+    buf.append_text("F\t")
+    buf.append_text(path)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(info.modified_time)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(info.changed_time)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(info.size)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(info.inode)
+    if hash.bytes > 0 {
+        buf.write_byte('\t')
+        buf.append_text(hash)
+    }
+    buf.write_byte('\n')
+    return true
+}
+
+fn fingerprint_write_dir(buf: ByteBuffer, path: String, seen: HashSet[String]) bool {
+    if path.contains("\n") || path.contains("\t") : return false
+    if seen.has(path) : return true
+    seen.add(path)
+    let info = fs.stat(path) ! return false
+    if info.kind != fs.FileKind.directory : return false
+    buf.append_text("D\t")
+    buf.append_text(path)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(info.modified_time)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(info.changed_time)
+    buf.write_byte('\t')
+    buf.write_uint_ascii(info.inode)
+    buf.write_byte('\n')
+    return true
+}

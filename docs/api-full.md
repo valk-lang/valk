@@ -2275,6 +2275,8 @@ Pauses the benchmark timer and allocation tracking until `start_timer` is called
     + fn write_int_ascii(value: int, base: u8 (10), lowercase: bool (false)) void
     // Appends the low `bytes` bytes of `value`, least significant first.
     + fn write_little_endian(value: uint, bytes: uint) void
+    // Appends the bytes of `text`.
+    + fn write_string(text: String) void
     // Appends `value` as 2 bytes, most significant first.
     + fn write_u16_be(value: u16) void
     // Appends `value` as 2 bytes, least significant first.
@@ -2584,6 +2586,10 @@ Uses uppercase digits above 9 unless `lowercase` is set; a `base` above 16 is tr
 #### write_little_endian
 
 Appends the low `bytes` bytes of `value`, least significant first.
+
+#### write_string
+
+Appends the bytes of `text`.
 
 #### write_u16_be
 
@@ -3290,8 +3296,8 @@ Build one with `HashMap[K, T]{ k => v }` and iterate with `each map as value, ke
 
 Removes every entry.
 
-The bucket table's memory is released, but its size is kept: refilling the map to its
-earlier size, or to the capacity passed to `new`, does not rehash.
+The bucket table is kept and reset in place: refilling the map to its earlier size,
+or to the capacity passed to `new`, does not rehash or reallocate.
 
 #### clone
 
@@ -11991,6 +11997,8 @@ one waited for the shared lock.
 + fn reset_pause_durations() void
 // Resets `shared_pause_last_us` and `shared_pause_max_us` to zero under the shared lock.
 + fn reset_shared_pause_durations() void
+// Raises the minimum heap threshold (in bytes) before automatic local collections run on this thread.
++ fn set_min_trigger(bytes: uint) void
 // Moves the references held by `from` into the identically laid out GC allocation `to`.
 + fn transfer_refs(from: ptr, to: ptr) void
 // Releases the calling thread's GC lock so other threads can collect for it while it blocks.
@@ -12083,6 +12091,10 @@ Resets `pause_last_us` and `pause_max_us` of the calling thread to zero.
 ### reset_shared_pause_durations
 
 Resets `shared_pause_last_us` and `shared_pause_max_us` to zero under the shared lock.
+
+### set_min_trigger
+
+Raises the minimum heap threshold (in bytes) before automatic local collections run on this thread.
 
 ### transfer_refs
 

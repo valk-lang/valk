@@ -8,10 +8,12 @@ fn ir_emit_array_init(ir: IRFunc, value: Value) String !Error {
     let aggregate_type = value.rett.is_tagged_nullable() ? value.rett.get_non_nullable() : value.rett
     let whole = ir_type(aggregate_type) !>
     let slot = ir_emit_alloca(ir, whole)
-    let rendered = Array[String]{}
-    ir_emit_array_elements(ir, value, rendered) !>
-    if ir.terminated : return "undef"
-    ir_emit_array_store(ir, value, rendered, 0, slot, false) !>
+    if !ir_try_emit_const_array_copy(ir, value, slot) !> {
+        let rendered = Array[String]{}
+        ir_emit_array_elements(ir, value, rendered) !>
+        if ir.terminated : return "undef"
+        ir_emit_array_store(ir, value, rendered, 0, slot, false) !>
+    }
     let aggregate = ir_emit_load(ir, whole, slot)
     if value.rett.is_tagged_nullable() {
         return ir_build_tagged_nullable(ir, value.rett, aggregate) !>
@@ -20,12 +22,98 @@ fn ir_emit_array_init(ir: IRFunc, value: Value) String !Error {
 }
 
 fn ir_emit_array_init_into(ir: IRFunc, value: Value, address: String) !Error {
+    if ir_try_emit_const_array_copy(ir, value, address) !> : return
     // Evaluate every element before touching the destination. This preserves
     // assignments such as `values = { values[1], values[0] }`.
     let rendered = Array[String]{}
     ir_emit_array_elements(ir, value, rendered) !>
     if ir.terminated : return
     ir_emit_array_store(ir, value, rendered, 0, address, false) !>
+}
+
+// Emit large all-literal primitive fixed arrays as a single private constant global + memcpy,
+// avoiding thousands of per-element GEP + store instructions in IR and LLVM.
+fn ir_try_emit_const_array_copy(ir: IRFunc, value: Value, address: String) bool !Error {
+    let values = value.values ?! return false
+    if values.length < 8 : return false
+    let arr_t = value.rett.get_non_nullable()
+    if !arr_t.is_fixed_array_type() : return false
+    let total_len = arr_t.length
+    if value.bool_val && total_len > values.length : return false
+    let sub = arr_t.get_sub_type() ?! return false
+    if sub.is_nullable_type() : return false
+    let is_int = sub.kind == TYPE.int
+    let is_float = sub.kind == TYPE.float
+    let is_bool = sub.kind == TYPE.bool
+    if !is_int && !is_float && !is_bool : return false
+
+    let expect_val: VAL = is_int ? VAL.int : (is_float ? VAL.float : VAL.bool)
+    each values as item {
+        if item.type != expect_val || item.rett != sub || isset(item.get_pre_value()) : return false
+    }
+
+    let elem_ir = ir_type(sub) !>
+    let elem_bytes = (sub.byte_size() !>).to(uint)
+    let align = (arr_t.storage_alignment() !>).to(uint)
+    let unit = ir.func.unit
+    let idx = unit.const_defs.length
+    let sym = "@\"valk.const." + idx + "\""
+
+    let out = ByteBuffer.new(values.length * (elem_bytes == 1 ? 4 : 16) + 96)
+    out.append_text(sym)
+    out.append_text(" = private unnamed_addr constant [")
+    out.write_uint_ascii(values.length)
+    out.append_text(" x ")
+    out.append_text(elem_ir)
+    out.append_text("] ")
+    if is_int && elem_bytes == 1 {
+        let hex = "0123456789ABCDEF"
+        out.append_text("c\"")
+        each values as item {
+            let b = (item.int_val & 255).to(uint)
+            if b >= 32 && b <= 126 && b != 34 && b != 92 {
+                out.write_byte(b.to(u8))
+            } else {
+                out.write_byte('\\')
+                out.write_byte(@ptrv(hex.data, u8, b >> 4))
+                out.write_byte(@ptrv(hex.data, u8, b & 15))
+            }
+        }
+        out.append_text("\"")
+    } else {
+        out.append_text("[")
+        each values as item, i {
+            if i > 0 : out.append_text(", ")
+            out.append_text(elem_ir)
+            out.append_text(" ")
+            if is_int {
+                if item.int_val < 0 && 0 - item.int_val == item.int_val {
+                    out.append_text("-9223372036854775808")
+                } else {
+                    out.append_text(item.int_val.to_string())
+                }
+            } else if is_float {
+                out.append_text(ir_float_constant(item.float_val, sub))
+            } else {
+                out.append_text(item.bool_val ? "1" : "0")
+            }
+        }
+        out.append_text("]")
+    }
+    out.append_text(", align ")
+    out.write_uint_ascii(align)
+    out.append_text("\n")
+
+    unit.const_defs.append(out.into_string())
+    let used = ir.func.consts_used
+    if !isset(used) {
+        let list = Array[uint]{}
+        ir.func.consts_used = list
+        used = list
+    }
+    used.append(idx)
+    ir_emit_memcpy(ir, address, sym, (values.length * elem_bytes).to_string())
+    return true
 }
 
 // Evaluate the elements of a fixed-array initializer, in order, into `out`.
@@ -150,6 +238,7 @@ fn ir_emit_slice_layout(parent: IRFunc, value: Value, class: Class) ?String !Err
     if !isset(element) : value.bug("Slice initializer has no element type")
     if !element.has_gc_refs() : return null
     let name = "valk.slice.layout." + helper.ctxhash(type_identity_key(class.get_type() !>))
+    ir_record_adapter_use(parent.func, name)
     if ir_reuse_adapter(parent, name) : return name
 
     let props = Array[AllocatorProp]{}
@@ -158,6 +247,7 @@ fn ir_emit_slice_layout(parent: IRFunc, value: Value, class: Class) ?String !Err
     let ir = ir_adapter_ir(parent, name)
     let words = allocator_layout_words(props, 1, (class.slice_data_offset() !>).to(uint), (element.byte_size() !>).to(uint), parent.func.ns.build.options.target.ptr_size.to(uint), repeats)
     ir_write_layout_constant(ir.code, name, words)
+    parent.func.unit.adapter_defs.set(name, ir.code.to_string())
     return name
 }
 
@@ -215,6 +305,8 @@ fn ir_emit_slice_alloc(ir: IRFunc, value: Value, class: Class, fields: ?Array[Va
     let in_region = ""
     let item = ""
     let after = ""
+    let emit_idx: uint = 0
+    let site_emit: ?RegionSiteEmit = null
     if isset(regions) && isset(site) && site.dual {
         let id = regions.number_of(value)
         site.emitted = true
@@ -223,11 +315,16 @@ fn ir_emit_slice_alloc(ir: IRFunc, value: Value, class: Class, fields: ?Array[Va
                 site.bytes = header + const_len * element_size.to(uint)
             }
         }
+        let ei, se = regions.add_site_emit(id)
+        emit_idx = ei
+        site_emit = se
         in_region = ir.block("rg.storage")
         let on_heap = ir.block("rg.heap")
         after = ir.block("rg.after")
+        ir.emit_region_patch(REGION_PATCH.alloc_begin, emit_idx)
         ir.cond_jump_region_patch(REGION_PATCH.site_used, id, in_region, on_heap)
         ir.label(in_region)
+        ir.emit_region_patch(REGION_PATCH.alloc_reg_begin, emit_idx)
         item = ir.var()
         ir.line_start()
         ir.write(item)
@@ -239,18 +336,29 @@ fn ir_emit_slice_alloc(ir: IRFunc, value: Value, class: Class, fields: ?Array[Va
         ir.write(total)
         ir.write(")")
         ir.line_end()
+        ir.emit_region_patch(REGION_PATCH.alloc_reg_end, emit_idx)
         ir.jump(after)
         ir.label(on_heap)
+        ir.emit_region_patch(REGION_PATCH.alloc_heap_begin, emit_idx)
     }
     let mark = ir.arg_list.length
     ir.write_arg(mark, "i64", total)
     ir.write_arg(mark, "ptr", isset(props) ? ir_symbol_address(props) : "null")
     let slot = ir_emit_arg_call(ir, ir_type(alloc.get_rett()) !>, ir_func_address(alloc), mark)
     if after.length > 0 {
+        let heap_val = slot
         let heap_end = ir.current_block
+        ir.emit_region_patch(REGION_PATCH.alloc_heap_end, emit_idx)
         ir.jump(after)
         ir.label(after)
         slot = ir_emit_phi2(ir, "ptr", item, in_region, slot, heap_end)
+        ir.emit_region_patch(REGION_PATCH.alloc_end, emit_idx)
+        if isset(site_emit) {
+            site_emit.item = item
+            site_emit.heap = heap_val
+            site_emit.res = slot
+            site_emit.after = after
+        }
     }
     ir_emit_store(ir, "i64", length, slot)
     return slot
@@ -414,11 +522,19 @@ fn ir_emit_class_init(ir: IRFunc, value: Value) String !Error {
             else : ir_emit_store(ir, ir_type(prop.type) !>, field_value, address)
         }
         if isset(region_site) {
-            each fields as field {
-                let prop = field.get_init_prop()
-                if !isset(prop) : continue
-                let address = ir_prop_address(ir, slot, prop)
-                ir_emit_region_pins(ir, value, region_site_id, address, prop.type) !>
+            let regions = ir.regions
+            if isset(regions) {
+                let pe_idx, pe = regions.add_site_emit(region_site_id)
+                let pre_block = ir.current_block
+                ir.emit_region_patch(REGION_PATCH.pins_begin, pe_idx)
+                each fields as field {
+                    let prop = field.get_init_prop()
+                    if !isset(prop) : continue
+                    let address = ir_prop_address(ir, slot, prop)
+                    ir_emit_region_pins(ir, value, region_site_id, address, prop.type) !>
+                }
+                ir.emit_region_patch(REGION_PATCH.pins_end, pe_idx)
+                if ir.current_block != pre_block : pe.pins_after = ir.current_block
             }
         }
     }
@@ -923,11 +1039,14 @@ fn ir_emit_region_or_heap_alloc(ir: IRFunc, value: Value, class: Class, size: u3
     let facts = ir.regions ?! value.bug("Region object without facts")
     let id = facts.number_of(value)
     site.emitted = true
+    let emit_idx, se = facts.add_site_emit(id)
     let in_region = ir.block("rg.object")
     let on_heap = ir.block("rg.heap")
     let after = ir.block("rg.after")
+    ir.emit_region_patch(REGION_PATCH.alloc_begin, emit_idx)
     ir.cond_jump_region_patch(REGION_PATCH.site_used, id, in_region, on_heap)
     ir.label(in_region)
+    ir.emit_region_patch(REGION_PATCH.alloc_reg_begin, emit_idx)
     let item = ir.var()
     // The callee is patched too: an object the frame has a place for is made there
     site.bytes = size.to(uint)
@@ -941,13 +1060,22 @@ fn ir_emit_region_or_heap_alloc(ir: IRFunc, value: Value, class: Class, size: u3
     ir.write_uint(size.to(uint))
     ir.write(")")
     ir.line_end()
+    ir.emit_region_patch(REGION_PATCH.alloc_reg_end, emit_idx)
     ir.jump(after)
     ir.label(on_heap)
+    ir.emit_region_patch(REGION_PATCH.alloc_heap_begin, emit_idx)
     let heap = ir_emit_class_alloc(ir, value, class, size) !>
     let heap_end = ir.current_block
+    ir.emit_region_patch(REGION_PATCH.alloc_heap_end, emit_idx)
     ir.jump(after)
     ir.label(after)
-    return ir_emit_phi2(ir, "ptr", item, in_region, heap, heap_end)
+    let res = ir_emit_phi2(ir, "ptr", item, in_region, heap, heap_end)
+    ir.emit_region_patch(REGION_PATCH.alloc_end, emit_idx)
+    se.item = item
+    se.heap = heap
+    se.res = res
+    se.after = after
+    return res
 }
 
 fn ir_emit_class_alloc(ir: IRFunc, value: Value, class: Class, size: u32) String !Error {
@@ -993,12 +1121,22 @@ fn ir_emit_class_alloc(ir: IRFunc, value: Value, class: Class, size: u32) String
 // Closures
 ////////////////////////////
 
-// Adapters are written once per module, into the parent's helper buffer.
+fn ir_record_adapter_use(func: Func, name: String) {
+    let list = func.adapters_used
+    if !isset(list) {
+        let created = Array[String]{ name }
+        func.adapters_used = created
+        return
+    }
+    list.append(name, true)
+}
+
+// Adapters are written once per module, into `unit.adapter_defs`.
 fn ir_adapter_ir(parent: IRFunc, name: String) IRFunc {
     parent.func.unit.closure_adapters.set(name, parent.func)
     return IRFunc {
         func: parent.func
-        code: parent.coro_helpers
+        code: ByteBuffer.new(256)
     }
 }
 
@@ -1057,8 +1195,10 @@ fn ir_emit_closure_adapter(parent: IRFunc, value: Value, func: Func) String !Err
     let bound = method && isset(value.value1)
     let name = "valk.closure.adapter." + func_ir_name(func) + (method && !bound ? ".unbound" : "")
     if !func.is_interface : ir_use_func(parent, func)
+    ir_record_adapter_use(parent.func, name)
     if ir_reuse_adapter(parent, name) : return name
     let ir = ir_adapter_ir(parent, name)
+    if !func.is_interface : parent.func.unit.adapter_callees.set(name, func)
     ir_write_adapter_signature(ir, func, name, true, bound) !>
 
     let receiver = ""
@@ -1086,16 +1226,20 @@ fn ir_emit_closure_adapter(parent: IRFunc, value: Value, func: Func) String !Err
         ir_note_unknown_code(parent)
     }
     ir_emit_adapter_call(ir, func, call_target, "", "", receiver, func.is_interface ? "ptr" : "") !>
+    parent.func.unit.adapter_defs.set(name, ir.code.to_string())
     return name
 }
 
 fn ir_emit_fnptr_adapter(parent: IRFunc, value: Value, func: Func) String !Error {
     let name = "valk.fnptr.adapter." + func_ir_name(func)
     ir_use_func(parent, func)
+    ir_record_adapter_use(parent.func, name)
     if ir_reuse_adapter(parent, name) : return name
     let ir = ir_adapter_ir(parent, name)
+    parent.func.unit.adapter_callees.set(name, func)
     ir_write_adapter_signature(ir, func, name, false, false) !>
     ir_emit_adapter_call(ir, func, ir_func_address(func), "ptr", "null", "") !>
+    parent.func.unit.adapter_defs.set(name, ir.code.to_string())
     return name
 }
 
@@ -1120,8 +1264,9 @@ fn ir_emit_closure(ir: IRFunc, value: Value, func: Func) String !Error {
     // A bound class method needs no environment: the object is the
     // environment word and the method's own signature already takes it first.
     let bound_object = value.value1
+    let cdecls = func.capture_decls
     if isset(bound_object) && isset(func.class) && !func.is_static && !func.is_interface
-        && !func.is_literal && func.capture_decls.length == 0 && bound_object.rett.is_gc_type()
+        && !func.is_literal && (!isset(cdecls) || cdecls.length == 0) && bound_object.rett.is_gc_type()
     {
         ir_use_func(ir, func)
         let object = ir_emit_value(ir, bound_object) !>
@@ -1153,12 +1298,14 @@ fn ir_emit_closure(ir: IRFunc, value: Value, func: Func) String !Error {
         fields.set(receiver_prop, receiver)
         capture_base = 1
     }
-    each func.capture_decls as decl, i {
-        let prop = class.props.get(i + capture_base) !? null
-        if !isset(prop) : value.bug("Closure capture property is missing")
-        let field = vgen_decl(decl)
-        field.exp = at
-        fields.set(prop, field)
+    if isset(cdecls) {
+        each cdecls as decl, i {
+            let prop = class.props.get(i + capture_base) !? null
+            if !isset(prop) : value.bug("Closure capture property is missing")
+            let field = vgen_decl(decl)
+            field.exp = at
+            fields.set(prop, field)
+        }
     }
     let init = vgen_class_init(ctx, class, fields, env_type, at) !>
     let init_fields = init.values

@@ -2,8 +2,30 @@
 // Module assembly
 ////////////////////////////
 
+// Static LLVM intrinsic declarations shared by every unit module
+value IR_STD_INTRINSICS ("declare void @llvm.memset.inline.p0.i64(ptr, i8, i64, i1)\n"
+    + "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+    + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
+
+// Max textual IR byte size of a non-`$inline` function imported across release shards
+value RELEASE_IMPORT_MAX_BYTES (768)
+value RELEASE_IMPORT_MAX_DEPTH (1)
+
+fn can_shard_release(build: Build) bool {
+    if !build.options.single_unit : return false
+    if build.options.mode != BUILDTYPE.exe : return false
+    if !build.options.optimize || build.options.debug || build.options.stack_traces || build.options.coverage || build.options.use_clang : return false
+    if build.options.target.os == "wasm" : return false
+    return object_worker_limit() >= 2
+}
+
 fn generate_unit_modules(build: Build) !Error {
     mark_reachable(build) !>
+
+    if build.lists.units.length == 1 && can_shard_release(build) {
+        let base_unit = build.lists.units.get(0) ! build.bug("Missing release unit")
+        if base_unit.is_used && generate_sharded_release_modules(build, base_unit) !> : return
+    }
 
     each build.lists.units as unit {
         each unit.functions as func {
@@ -23,38 +45,484 @@ fn generate_unit_modules(build: Build) !Error {
     }
 }
 
-fn generate_unit_module(build: Build, unit: Unit) String !Error {
-    ir_prepare_allocator_helpers(build, unit) !>
-    let out = ByteBuffer.new(32768)
-    out.append_text("; Valk LLVM module: ")
-    out.append_text(unit.name)
-    out.append_text("\n")
-    out.append_text("target triple = \"")
+class ReleaseFileGroup {
+    funcs: Array[Func] (.{})
+    bytes: uint (0)
+}
+
+class ReleaseShardPlan {
+    base: Unit
+    shards: Array[Unit]
+    func_shard: HashMap[Func, uint]
+    pinned: HashMap[Func, bool]
+    total_bytes: uint
+}
+
+fn prepare_release_shard_plan(build: Build, base: Unit) ?ReleaseShardPlan {
+    let defined = Array[Func]{}
+    let total_bytes: uint = 0
+    each base.functions as func {
+        if func.is_extern || func.is_generic_base || !func.info_used : continue
+        let code_len = func.get_ir_code().bytes
+        if code_len == 0 : continue
+        defined.append(func)
+        total_bytes += code_len
+    }
+    let worker_limit = object_worker_limit()
+    let target_shards = worker_limit * 2
+    if target_shards > 24 : target_shards = 24
+    let max_shards = defined.length / 24
+    let shard_count = target_shards < max_shards ? target_shards : max_shards
+    if shard_count < 2 : return null
+
+    // Functions with allocator init sites must stay in shard 0 with `valk.init.allocators.*`
+    let pinned = HashMap[Func, bool]{}
+    each build.lists.allocator_init_sites as site {
+        let f = site.ctx.func
+        if isset(f) && f.info_used : pinned.set(f, true)
+    }
+
+    // Group non-pinned functions by source file for call locality, then bin-pack into shards
+    let group_map = HashMap[uint, ReleaseFileGroup]{}
+    let groups = Array[ReleaseFileGroup]{}
+    each defined as func {
+        if pinned.has(func) : continue
+        let sid = func.exp.src.id
+        let g = group_map.get(sid) !? null
+        if !isset(g) {
+            g = ReleaseFileGroup {}
+            group_map.set(sid, g)
+            groups.append(g)
+        }
+        g.funcs.append(func)
+        g.bytes += func.get_ir_code().bytes
+    }
+
+    // Insertion-sort groups largest-first
+    let gi: uint = 1
+    while gi < groups.length {
+        let cur = groups[gi]
+        let j = gi
+        while j > 0 && groups[j - 1].bytes < cur.bytes {
+            groups.set(j, groups[j - 1]) _
+            j--
+        }
+        groups.set(j, cur) _
+        gi++
+    }
+
+    let shards = Array[Unit]{}
+    let loads = Array[uint]{ 0 x shard_count }
+    let s: uint = 0
+    while s < shard_count {
+        let u = Unit {
+            name: base.name + "_s" + s
+            is_used: true
+            is_release_shard: true
+        }
+        shards.append(u)
+        s++
+    }
+
+    let func_shard = HashMap[Func, uint]{}
+    each defined as func {
+        if !pinned.has(func) : continue
+        shards[0].functions.append(func)
+        func_shard.set(func, 0)
+        loads[0] += func.get_ir_code().bytes
+    }
+
+    let split_limit = total_bytes / (shard_count * 3)
+    each groups as g {
+        if g.bytes > split_limit && g.funcs.length > 1 {
+            // Sort functions largest-first before distributing across lightest shards
+            let fi: uint = 1
+            while fi < g.funcs.length {
+                let cur_f = g.funcs[fi]
+                let cur_b = cur_f.get_ir_code().bytes
+                let fj = fi
+                while fj > 0 && g.funcs[fj - 1].get_ir_code().bytes < cur_b {
+                    g.funcs.set(fj, g.funcs[fj - 1]) _
+                    fj--
+                }
+                g.funcs.set(fj, cur_f) _
+                fi++
+            }
+            each g.funcs as func {
+                let lightest = release_lightest_shard(loads)
+                shards[lightest].functions.append(func)
+                func_shard.set(func, lightest)
+                loads[lightest] += func.get_ir_code().bytes
+            }
+        } else {
+            let lightest = release_lightest_shard(loads)
+            each g.funcs as func {
+                shards[lightest].functions.append(func)
+                func_shard.set(func, lightest)
+            }
+            loads[lightest] += g.bytes
+        }
+    }
+
+    return ReleaseShardPlan {
+        base: base
+        shards: shards
+        func_shard: func_shard
+        pinned: pinned
+        total_bytes: total_bytes
+    }
+}
+
+fn finish_release_shard_plan(build: Build, plan: ReleaseShardPlan) {
+    each plan.base.functions as func {
+        func.functions_used.clear()
+        func.globals_used.clear()
+        func.strings_used.clear()
+        if func.get_ir_code().length > 0 : func.set_ir_code("")
+    }
+    build.lists.units = plan.shards
+}
+
+fn generate_sharded_release_modules(build: Build, base: Unit) bool !Error {
+    let plan = prepare_release_shard_plan(build, base) ?! return false
+    each plan.shards as shard, idx {
+        shard.ir_code = generate_release_shard_module(build, plan.base, shard, idx, plan.func_shard, plan.pinned) !>
+    }
+    finish_release_shard_plan(build, plan)
+    return true
+}
+
+fn release_lightest_shard(loads: Array[uint]) uint {
+    let best: uint = 0
+    let i: uint = 1
+    while i < loads.length {
+        if loads[i] < loads[best] : best = i
+        i++
+    }
+    return best
+}
+
+fn release_can_import_callee(callee: Func, pinned: HashMap[Func, bool]) bool {
+    if !callee.info_used || callee.is_extern || callee.is_export || callee.is_generic_base : return false
+    if callee.has_coro_helpers || pinned.has(callee) || callee.name == "__valk_main__" : return false
+    let code_bytes = callee.get_ir_code().bytes
+    if code_bytes == 0 : return false
+    return callee.is_inline || code_bytes <= RELEASE_IMPORT_MAX_BYTES
+}
+
+fn generate_release_shard_module(
+    build: Build,
+    base: Unit,
+    shard: Unit,
+    shard_idx: uint,
+    func_shard: HashMap[Func, uint],
+    pinned: HashMap[Func, bool]
+) String !Error {
+    let owned_set = HashMap[Func, bool]{}
+    each shard.functions as f : owned_set.set(f, true)
+
+    // BFS cross-shard inlineable callees (like ThinLTO importing)
+    let imported = Array[Func]{}
+    let imported_set = HashMap[Func, bool]{}
+    let queue_funcs = Array[Func]{}
+    let queue_depths = Array[uint]{}
+    each shard.functions as f {
+        queue_funcs.append(f)
+        queue_depths.append(0)
+    }
+    let q_head: uint = 0
+    while q_head < queue_funcs.length {
+        let cur = queue_funcs[q_head]
+        let depth = queue_depths[q_head]
+        q_head++
+        let next_depth = depth + 1
+        each cur.functions_used as callee {
+            if owned_set.has(callee) || imported_set.has(callee) : continue
+            if !func_shard.has(callee) : continue
+            if !release_can_import_callee(callee, pinned) : continue
+            if !callee.is_inline && next_depth > RELEASE_IMPORT_MAX_DEPTH : continue
+            imported_set.set(callee, true)
+            imported.append(callee)
+            if next_depth <= RELEASE_IMPORT_MAX_DEPTH || callee.is_inline {
+                queue_funcs.append(callee)
+                queue_depths.append(next_depth)
+            }
+        }
+        let rf = cur.region_facts
+        if isset(rf) {
+            each rf.calls as call {
+                let callee = call.callee
+                if owned_set.has(callee) || imported_set.has(callee) : continue
+                if !func_shard.has(callee) : continue
+                if !release_can_import_callee(callee, pinned) : continue
+                if !callee.is_inline && next_depth > RELEASE_IMPORT_MAX_DEPTH : continue
+                imported_set.set(callee, true)
+                imported.append(callee)
+                if next_depth <= RELEASE_IMPORT_MAX_DEPTH || callee.is_inline {
+                    queue_funcs.append(callee)
+                    queue_depths.append(next_depth)
+                }
+            }
+        }
+    }
+
+    let defined_in_shard = HashMap[Func, bool]{}
+    each shard.functions as f : defined_in_shard.set(f, true)
+    each imported as f : defined_in_shard.set(f, true)
+
+    let all_funcs = Array[Func]{}
+    each shard.functions as f : all_funcs.append(f)
+    each imported as f : all_funcs.append(f)
+
+    let est_bytes: uint = 16384
+    each all_funcs as f : est_bytes += f.get_ir_code().bytes
+    let out = ByteBuffer.new(est_bytes)
+    out.append_text("; Valk LLVM release shard: ")
+    out.append_text(shard.name)
+    out.append_text("\ntarget triple = \"")
     out.append_text(ir_target_triple(build.options.target))
     out.append_text("\"\n\n")
-    out.append_text("declare void @llvm.memset.inline.p0.i64(ptr, i8, i64, i1)\n")
-    out.append_text("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
-    out.append_text("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
-    out.append_text("declare void @llvm.prefetch.p0(ptr, i32, i32, i32)\n")
-    each Array[String]{ "i8", "i16", "i32", "i64" } as bits_type {
-        out.append_text("declare " + bits_type + " @llvm.ctlz." + bits_type + "(" + bits_type + ", i1)\n")
-        out.append_text("declare " + bits_type + " @llvm.cttz." + bits_type + "(" + bits_type + ", i1)\n")
-        out.append_text("declare " + bits_type + " @llvm.ctpop." + bits_type + "(" + bits_type + ")\n")
+    out.append_text(IR_STD_INTRINSICS)
+    each base.llvm_declares as used, declare {
+        out.append_text(declare)
+        out.append_text("\n")
     }
+    out.append_text("\n")
+
+    // String constants referenced by this shard's owned + imported functions
+    let str_seen = HashMap[uint, bool]{}
+    each all_funcs as func {
+        each func.strings_used as idx {
+            if str_seen.has(idx) : continue
+            str_seen.set(idx, true)
+            let val = base.string_values.get(idx) ! continue
+            ir_write_string_constant(out, idx, val)
+        }
+    }
+    if str_seen.length > 0 : out.append_text("\n")
+
+    // Constant fixed-array globals referenced by this shard's owned + imported functions
+    let const_seen = HashMap[uint, bool]{}
+    each all_funcs as func {
+        let used = func.consts_used ?! continue
+        each used as idx {
+            if const_seen.has(idx) : continue
+            const_seen.set(idx, true)
+            let def = base.const_defs.get(idx) ! continue
+            out.append_text(def)
+        }
+    }
+    if const_seen.length > 0 : out.append_text("\n")
+
+    // Interface vtables (`linkonce_odr`) + collect their implementation functions for declares
+    let extra_decl_funcs = Array[Func]{}
+    let vtable_emitted = Map[bool]{}
+    each all_funcs as func {
+        let used = func.interface_vtables_used ?! continue
+        each used as adapter, name {
+            if vtable_emitted.has(name) : continue
+            vtable_emitted.set(name, true)
+            ir_write_interface_vtable(out, adapter) !>
+            let iface = adapter.interface_for
+            let concrete = adapter.interface_concrete
+            if isset(iface) && isset(concrete) {
+                let slot: uint = 0
+                while slot < iface.interface_method_count {
+                    let req = interface_method_at(iface, slot)
+                    if isset(req) {
+                        let impl_f = concrete.get_func(req.name)
+                        if isset(impl_f) : extra_decl_funcs.append(impl_f)
+                    }
+                    slot++
+                }
+            }
+        }
+    }
+    if vtable_emitted.length > 0 : out.append_text("\n")
+
+    // Closure / fnptr adapters & slice GC layouts used by this shard
+    let adapter_emitted = Map[bool]{}
+    each all_funcs as func {
+        let used = func.adapters_used ?! continue
+        each used as name {
+            if adapter_emitted.has(name) : continue
+            adapter_emitted.set(name, true)
+            base.adapter_defs.get(name) -> def_code : out.append_text(def_code)
+            base.adapter_callees.get(name) -> target_f : extra_decl_funcs.append(target_f)
+        }
+    }
+
+    // Extern and cross-shard function declarations (only functions referenced by this shard)
+    let declared_funcs = HashMap[Func, bool]{}
+    let declared_c_externs = Map[bool]{}
+    each all_funcs as func {
+        each func.functions_used as sub {
+            if !sub.info_used || defined_in_shard.has(sub) || declared_funcs.has(sub) : continue
+            if sub.is_extern {
+                if declared_c_externs.has(sub.name) : continue
+                declared_c_externs.set(sub.name, true)
+            }
+            declared_funcs.set(sub, true)
+            ir_write_func_signature(out, sub, true) !>
+        }
+    }
+    each extra_decl_funcs as sub {
+        if !sub.info_used || defined_in_shard.has(sub) || declared_funcs.has(sub) : continue
+        if sub.is_extern {
+            if declared_c_externs.has(sub.name) : continue
+            declared_c_externs.set(sub.name, true)
+        }
+        declared_funcs.set(sub, true)
+        ir_write_func_signature(out, sub, true) !>
+    }
+    // Region runtime helpers that region_patch may emit calls to
+    let rt = build.region_runtime
+    if isset(rt) {
+        let rt_funcs = Array[Func]{ rt.init, rt.exit, rt.reset, rt.alloc, rt.alloc_zeroed, rt.pin, rt.pinned_set, rt.pinned_update }
+        let so = rt.stack_object
+        if isset(so) : rt_funcs.append(so)
+        let soz = rt.stack_object_zeroed
+        if isset(soz) : rt_funcs.append(soz)
+        each rt_funcs as rf_fn {
+            if !rf_fn.info_used || defined_in_shard.has(rf_fn) || declared_funcs.has(rf_fn) : continue
+            declared_funcs.set(rf_fn, true)
+            ir_write_func_signature(out, rf_fn, true) !>
+        }
+    }
+    // Allocator helper callees in shard 0
+    if shard_idx == 0 {
+        each build.lists.allocators as allocator {
+            let g = allocator.global
+            if !g.is_used : continue
+            let pool_class = (g.get_type() !>).get_class_or_null()
+            if isset(pool_class) {
+                let init = pool_class.get_func("init")
+                if isset(init) {
+                    if !init.parsed_types : parse_func_types(init) !>
+                    if !defined_in_shard.has(init) && !declared_funcs.has(init) {
+                        declared_funcs.set(init, true)
+                        ir_write_func_signature(out, init, true) !>
+                    }
+                }
+            }
+            let onfree = allocator.onfree
+            if isset(onfree) && !defined_in_shard.has(onfree) && !declared_funcs.has(onfree) {
+                declared_funcs.set(onfree, true)
+                ir_write_func_signature(out, onfree, true) !>
+            }
+            let env_clone = allocator.env_clone
+            if isset(env_clone) && !defined_in_shard.has(env_clone) && !declared_funcs.has(env_clone) {
+                declared_funcs.set(env_clone, true)
+                ir_write_func_signature(out, env_clone, true) !>
+            }
+        }
+    }
+    out.append_text("\n")
+
+    // Globals: shard 0 defines all non-extern globals as `dso_local hidden`; other shards only declare globals they use
+    let declared_global_externs = Map[bool]{}
+    let tls_attr = "thread_local(initialexec) "
+    if shard_idx == 0 {
+        each base.globals as global {
+            if !global.is_used : continue
+            let type = global.get_type() !>
+            let sym = global_ir_name(global)
+            let external = global.is_extern
+            if external {
+                if declared_global_externs.has(sym) : continue
+                declared_global_externs.set(sym, true)
+            }
+            out.append_text("@\"")
+            out.append_text(sym)
+            out.append_text("\" = ")
+            if external {
+                out.append_text("external ")
+            } else if !global.is_export {
+                out.append_text("dso_local hidden ")
+            } else {
+                out.append_text("dso_local ")
+            }
+            if !global.shared : out.append_text(tls_attr)
+            out.append_text("global ")
+            out.append_text(ir_type(type) !>)
+            if !external {
+                let align = type.storage_alignment() !>
+                if global.align > align : align = global.align
+                out.append_text(" zeroinitializer, align ")
+                out.write_uint_ascii(align.to(uint))
+            }
+            out.append_text("\n")
+        }
+        each base.extern_globals as global {
+            if !global.is_used : continue
+            let sym = global_ir_name(global)
+            if declared_global_externs.has(sym) : continue
+            declared_global_externs.set(sym, true)
+            out.append_text("@\"")
+            out.append_text(sym)
+            out.append_text("\" = external ")
+            if !global.shared : out.append_text(tls_attr)
+            out.append_text("global ")
+            out.append_text(ir_type(global.get_type() !>) !>)
+            out.append_text("\n")
+        }
+    } else {
+        each all_funcs as func {
+            each func.globals_used as global {
+                if !global.is_used : continue
+                let sym = global_ir_name(global)
+                if declared_global_externs.has(sym) : continue
+                declared_global_externs.set(sym, true)
+                out.append_text("@\"")
+                out.append_text(sym)
+                out.append_text("\" = external ")
+                if !global.is_extern : out.append_text("dso_local hidden ")
+                if !global.shared : out.append_text(tls_attr)
+                out.append_text("global ")
+                out.append_text(ir_type(global.get_type() !>) !>)
+                out.append_text("\n")
+            }
+        }
+    }
+    out.append_text("\n")
+
+    if shard_idx == 0 : ir_write_allocator_helpers(out, build, base) !>
+
+    shard.region_declares = Map[String]{}
+    each shard.functions as func {
+        let code = func.get_ir_code()
+        if code.length == 0 : continue
+        let linkage = (func.is_export || func_ir_name(func) == "main") ? "define dso_local " : "define dso_local hidden "
+        region_write_ir(func, code, shard, out, linkage, defined_in_shard) !>
+    }
+    each imported as func {
+        let code = func.get_ir_code()
+        if code.length == 0 : continue
+        region_write_ir(func, code, shard, out, "define available_externally dso_local hidden ", defined_in_shard) !>
+    }
+    each shard.region_declares as declare, symbol : out.append_text(declare)
+    out.append_text("\n")
+    out.append_text(IR_TBAA_NODES)
+    return out.into_string()
+}
+
+fn generate_unit_module(build: Build, unit: Unit) String !Error {
+    ir_prepare_allocator_helpers(build, unit) !>
+    let est_bytes: uint = 4096 + unit.extern_functions.length * 80 + unit.string_values.length * 96
+    each unit.functions as func {
+        if func.info_used : est_bytes += func.get_ir_code().bytes
+    }
+    let out = ByteBuffer.new(est_bytes)
+    out.append_text("; Valk LLVM module: ")
+    out.append_text(unit.name)
+    out.append_text("\ntarget triple = \"")
+    out.append_text(ir_target_triple(build.options.target))
+    out.append_text("\"\n\n")
+    out.append_text(IR_STD_INTRINSICS)
     if build.options.debug : out.append_text("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n")
     each unit.llvm_declares as used, declare {
         out.append_text(declare)
         out.append_text("\n")
-    }
-    let int_types = Array[String]{ "i8", "i16", "i32", "i64" }
-    let float_types = Array[String]{ "float", "double" }
-    let convs = Array[String]{ "fptosi", "fptoui" }
-    each int_types as int_type {
-        each float_types as float_type {
-            each convs as conv {
-                out.append_text("declare " + int_type + " @llvm." + conv + ".sat." + int_type + "." + float_type + "(" + float_type + ")\n")
-            }
-        }
     }
     out.append_text("\n")
     ir_wasm_emit_module_header(out, build, unit)
@@ -65,7 +533,33 @@ fn generate_unit_module(build: Build, unit: Unit) String !Error {
     }
     if unit.string_values.length > 0 : out.append_text("\n")
 
+    if unit.const_defs.length > 0 {
+        let const_seen = HashMap[uint, bool]{}
+        each unit.functions as func {
+            if !func.info_used : continue
+            let used = func.consts_used ?! continue
+            each used as idx {
+                if const_seen.has(idx) : continue
+                const_seen.set(idx, true)
+                let def = unit.const_defs.get(idx) ! continue
+                out.append_text(def)
+            }
+        }
+        if const_seen.length > 0 : out.append_text("\n")
+    }
+
     ir_write_interface_vtables(out, unit) !>
+
+    let emitted_adapters = Map[bool]{}
+    each unit.functions as func {
+        if !func.info_used : continue
+        let used = func.adapters_used ?! continue
+        each used as name {
+            if emitted_adapters.has(name) : continue
+            emitted_adapters.set(name, true)
+            unit.adapter_defs.get(name) -> def_code : out.append_text(def_code)
+        }
+    }
 
     let declared_externs = Map[bool]{}
     if build.options.target.os == "wasm" {
@@ -151,10 +645,10 @@ fn generate_unit_module(build: Build, unit: Unit) String !Error {
     }
     each unit.region_declares as declare, symbol : out.append_text(declare)
     out.append_text("\n")
-    out.append_text(IR_TBAA_NODES)
+    if build.options.optimize || build.options.mode == BUILDTYPE.ir : out.append_text(IR_TBAA_NODES)
     if build.options.stack_traces : ir_debug_module_nodes(out, build, unit)
     ir_cov_emit_unit_footer(out, build, unit) !>
-    return out.to_string()
+    return out.into_string()
 }
 
 fn ir_prepare_allocator_helpers(build: Build, unit: Unit) !Error {
@@ -165,20 +659,20 @@ fn ir_prepare_allocator_helpers(build: Build, unit: Unit) !Error {
         each build.lists.allocators as allocator {
             let global = allocator.global
             if !global.is_used : continue
-            if global.unit != unit : unit.extern_globals.append(global, true)
+            if global.unit != unit : unit.add_extern_global(global)
             let pool_class = (global.get_type() !>).get_class_or_null()
             if !isset(pool_class) : build.bug("Generated allocator global is not a Pool")
             let init = pool_class.get_func("init")
             if !isset(init) : build.bug("gc.Pool.init is missing")
             if !init.parsed_types : parse_func_types(init) !>
-            if init.unit != unit || init.is_extern : unit.extern_functions.append(init, true)
+            if init.unit != unit || init.is_extern : unit.add_extern_func(init)
             let onfree = allocator.onfree
             if isset(onfree) && (onfree.unit != unit || onfree.is_extern) {
-                unit.extern_functions.append(onfree, true)
+                unit.add_extern_func(onfree)
             }
             let env_clone = allocator.env_clone
             if isset(env_clone) && (env_clone.unit != unit || env_clone.is_extern) {
-                unit.extern_functions.append(env_clone, true)
+                unit.add_extern_func(env_clone)
             }
         }
     }
@@ -267,17 +761,19 @@ fn ir_write_string_constant(out: ByteBuffer, index: uint, value: String) {
     out.append_text(", [")
     out.write_uint_ascii(size)
     out.append_text(" x i8] c\"")
-    let i : uint = 0
-    while i < value.bytes {
-        let byte = @ptrv(value.data, u8, i++)
+    let hex_digits = "0123456789ABCDEF".data
+    let data = value.data
+    let bytes = value.bytes
+    let i: uint = 0
+    while i < bytes {
+        let byte = @ptrv(data, u8, i++)
         // LLVM's string syntax accepts printable ASCII except quote and slash.
         if byte >= 32 && byte <= 126 && byte != 34 && byte != 92 {
             out.write_byte(byte)
         } else {
             out.write_byte('\\')
-            let hex = byte.to_hex()
-            if hex.bytes < 2 : out.write_byte('0')
-            out.append_text(hex)
+            out.write_byte(@ptrv(hex_digits, u8, (byte >> 4).to(uint)))
+            out.write_byte(@ptrv(hex_digits, u8, (byte & 15).to(uint)))
         }
     }
     out.append_text("\\00\" }>\n")
@@ -344,6 +840,7 @@ struct IRLoop {
 class IRFunc {
     func: Func
     code: ByteBuffer (.new(4096))
+    splice_code: ByteBuffer (.new(4096))
     coro_helpers: ByteBuffer (.new(2048))
     arg_list: ByteBuffer (.new(512))
     field_values: Array[String] (.{})
@@ -395,6 +892,7 @@ class IRFunc {
     cov_line_map: ?HashMap[uint, uint] (null)
     cov_last_line: uint (0)
     // Addresses whose loads and stores carry an alias tag (see IR_TBAA_HEADER)
+    emit_tbaa: bool (false)
     tbaa: HashMap[String, String] (.{})
     // Set when the function has places that a region may take over (regions.valk)
     regions: ?RegionFacts (null)
@@ -406,22 +904,91 @@ class IRFunc {
     shadow_entry_at: uint (0)
     shadow_payload_bytes: uint (0)
     shadow_align: u32 (8)
+    // O(1) dedup sets for `func.functions_used`, `func.globals_used`, `func.strings_used`
+    seen_funcs: HashMap[Func, bool] (.{})
+    seen_globals: HashMap[Global, bool] (.{})
+    seen_strings: HashMap[uint, bool] (.{})
 
-    fn line(text: String) {
+    fn reset_for(func: Func) {
+        this.func = func
+        this.code.clear()
+        this.coro_helpers.clear()
+        this.arg_list.clear()
+        this.field_values.clear()
+        this.varc = 0
+        this.blockc = 0
+        this.terminated = false
+        this.loops.clear()
+        this.cleanup_active = false
+        this.active_locks.clear()
+        this.vscope_lock_depth = 0
+        this.vscope_loop_depth = 0
+        this.current_block = ""
+        this.vscope_after = null
+        this.vscope_results = null
+        this.vscope_blocks = null
+        this.error_values.clear()
+        this.error_results.clear()
+        this.vscope_values.clear()
+        this.vscope_rendered.clear()
+        this.multi_values.clear()
+        this.multi_rendered.clear()
+        this.match_value = null
+        this.match_rendered = ""
+        this.entry_allocas.clear()
+        this.entry_at = 0
+        this.c_abi = null
+        this.debug = false
+        this.debug_sp = ""
+        this.debug_src = null
+        this.debug_loc_src = null
+        this.debug_loc = ""
+        this.debug_line = 0
+        this.debug_col = 0
+        this.debug_frame_line = 0
+        this.debug_stored_line = 0
+        this.debug_chain = ""
+        this.cov = false
+        this.cov_src = null
+        this.cov_file = ""
+        this.cov_func_name = ""
+        this.cov_line_map = null
+        this.cov_last_line = 0
+        this.emit_tbaa = false
+        this.tbaa.clear()
+        this.regions = null
+        this.skip_checks = null
+        this.shadow_active = false
+        this.shadow_chain = ""
+        this.shadow_entry_at = 0
+        this.shadow_payload_bytes = 0
+        this.shadow_align = 8
+        if this.seen_funcs.length > 64 : this.seen_funcs = HashMap[Func, bool]{}
+        else : this.seen_funcs.clear()
+        if this.seen_globals.length > 64 : this.seen_globals = HashMap[Global, bool]{}
+        else : this.seen_globals.clear()
+        if this.seen_strings.length > 64 : this.seen_strings = HashMap[uint, bool]{}
+        else : this.seen_strings.clear()
+        each func.functions_used as f : this.seen_funcs.set(f, true)
+        each func.globals_used as g : this.seen_globals.set(g, true)
+        each func.strings_used as s : this.seen_strings.set(s, true)
+    }
+
+    fn line(text: String) $inline {
         this.code.append_text("  ")
         this.code.append_text(text)
         if this.debug : this.code.append_text(this.debug_loc)
         this.code.append_text("\n")
     }
 
-    fn line2(a: String, b: String) {
+    fn line2(a: String, b: String) $inline {
         this.line_start()
         this.write(a)
         this.write(b)
         this.line_end()
     }
 
-    fn line3(a: String, b: String, c: String) {
+    fn line3(a: String, b: String, c: String) $inline {
         this.line_start()
         this.write(a)
         this.write(b)
@@ -429,7 +996,7 @@ class IRFunc {
         this.line_end()
     }
 
-    fn line4(a: String, b: String, c: String, d: String) {
+    fn line4(a: String, b: String, c: String, d: String) $inline {
         this.line_start()
         this.write(a)
         this.write(b)
@@ -438,19 +1005,19 @@ class IRFunc {
         this.line_end()
     }
 
-    fn line_start() {
+    fn line_start() $inline {
         this.code.append_text("  ")
     }
 
-    fn write(text: String) {
+    fn write(text: String) $inline {
         this.code.append_text(text)
     }
 
-    fn write_uint(value: uint) {
+    fn write_uint(value: uint) $inline {
         this.code.write_uint_ascii(value)
     }
 
-    fn line_end() {
+    fn line_end() $inline {
         if this.debug : this.code.append_text(this.debug_loc)
         this.code.append_text("\n")
     }
@@ -489,19 +1056,21 @@ class IRFunc {
         this.line_end()
     }
 
-    fn var() String {
+    fn var() String $inline {
         let id = this.varc++
-        return ir_cached_numbered_name(this.func.ns.build, this.func.ns.build.cache.ir_vars, "\%.", id)
+        let b = this.func.ns.build
+        let cache = b.cache.ir_vars
+        if id < cache.length : return cache[id]
+        return ir_cached_numbered_name(b, cache, "\%.", id)
     }
 
-    fn block(prefix: String) String {
+    fn block(prefix: String) String $inline {
         let id = this.blockc++
-        let buf = this.func.ns.build.cache.name_buf
-        buf.clear()
-        buf.append_text(prefix)
-        buf.write_byte('.')
-        buf.write_uint_ascii(id)
-        return buf.to_string()
+        let b = this.func.ns.build
+        if b.options.mode == BUILDTYPE.ir : return prefix + "." + id
+        let cache = b.cache.ir_blocks
+        if id < cache.length : return cache[id]
+        return ir_cached_numbered_name(b, cache, "b.", id)
     }
 
     fn captured_address(decl: Decl) String !Error {
@@ -607,13 +1176,30 @@ class IRFunc {
     }
 }
 
+fn release_reusable_ir(cache: BuildCache, ir: IRFunc) {
+    cache.reusable_ir = ir
+}
+
 fn generate_func_ir(func: Func) !Error {
     func_elide_bound_environments(func)
     let scope = func.body_scope
     if !isset(scope) : return
 
-    let ir = IRFunc {func: func}
+    let cache = func.ns.build.cache
+    let cached_ir = cache.reusable_ir
+    let ir = isset(cached_ir) ? cached_ir : IRFunc { func: func }
+    if isset(cached_ir) {
+        cache.reusable_ir = null
+        ir.reset_for(func)
+    } else {
+        each func.functions_used as f : ir.seen_funcs.set(f, true)
+        each func.globals_used as g : ir.seen_globals.set(g, true)
+        each func.strings_used as s : ir.seen_strings.set(s, true)
+    }
+    defer release_reusable_ir(cache, ir)
     let ir_name = func_ir_name(func)
+    let opts = func.ns.build.options
+    ir.emit_tbaa = opts.optimize || opts.mode == BUILDTYPE.ir
     let c_abi = func.is_export ? (ir_c_abi_of(func) !>) : null
     ir.c_abi = c_abi
     region_collect_facts(func)
@@ -665,9 +1251,10 @@ fn generate_func_ir(func: Func) !Error {
     if func.is_inline : ir.code.append_text(" alwaysinline")
     if func.is_noinline : ir.code.append_text(" noinline")
     if func.is_hot : ir.code.append_text(" hot")
-    if func.target_features.length > 0 {
+    let tf = func.target_features
+    if isset(tf) && tf.length > 0 {
         let features = Array[String]{}
-        each func.target_features as feature : features.append(llvm_target_feature(feature))
+        each tf as feature : features.append(llvm_target_feature(feature))
         ir.code.append_text(" \"target-features\"=\"" + features.join(",") + "\"")
     }
     // Probe every page of a large frame so an overflow always hits the guard page
@@ -751,7 +1338,10 @@ fn generate_func_ir(func: Func) !Error {
         facts.body_bytes = ir.code.length
     }
     ir_debug_finish(ir, ir.code)
-    ir.code.append_buffer(ir.coro_helpers)
+    if ir.coro_helpers.length > 0 {
+        func.has_coro_helpers = true
+        ir.code.append_buffer(ir.coro_helpers)
+    }
     func.set_ir_code(ir.code.to_string())
 }
 
@@ -778,7 +1368,7 @@ fn ir_numbered_name(prefix: String, i: uint) String {
     let buf = ByteBuffer.new(prefix.bytes + 12)
     buf.append_text(prefix)
     buf.write_uint_ascii(i)
-    return buf.to_string()
+    return buf.into_string()
 }
 
 fn ir_offset_alignment(base_alignment: u32, offset: u32) u32 {
@@ -1004,6 +1594,15 @@ fn ir_emit_keep_alive(ir: IRFunc) !Error {
 // is reachable through their inline layout. Borrows point into their owner,
 // which the scan resolves by itself.
 fn type_needs_keep_alive(type: Type) bool {
+    let cache = type.get_cache()
+    if cache.needs_keep_alive_known : return cache.cached_needs_keep_alive
+    let result = type_needs_keep_alive_uncached(type)
+    cache.cached_needs_keep_alive = result
+    cache.needs_keep_alive_known = true
+    return result
+}
+
+fn type_needs_keep_alive_uncached(type: Type) bool {
     let t = type.get_non_nullable()
     if t.kind == TYPE.interface : return true
     if t.is_fat_borrow() || t.kind == TYPE.closure : return false
@@ -1070,19 +1669,25 @@ fn ir_emit_error_return(ir: IRFunc, rendered: String, rett: Type, code: String) 
 ////////////////////////////
 
 fn ir_use_func(ir: IRFunc, func: Func) {
-    ir.func.functions_used.append(func, true)
+    if !ir.seen_funcs.has(func) {
+        ir.seen_funcs.set(func, true)
+        ir.func.functions_used.append(func)
+    }
     if ir.func.info_used : mark_func_used(func)
     if func.unit != ir.func.unit || func.is_extern {
-        ir.func.unit.extern_functions.append(func, true)
+        ir.func.unit.add_extern_func(func)
     }
 }
 
 // Same for a global. `declare`s go to extern_globals when it is defined elsewhere.
 fn ir_use_global(ir: IRFunc, global: Global) {
-    ir.func.globals_used.append(global, true)
+    if !ir.seen_globals.has(global) {
+        ir.seen_globals.set(global, true)
+        ir.func.globals_used.append(global)
+    }
     if ir.func.info_used : mark_global_used(global)
     if global.unit != ir.func.unit {
-        ir.func.unit.extern_globals.append(global, true)
+        ir.func.unit.add_extern_global(global)
     }
 }
 
@@ -1096,7 +1701,10 @@ fn ir_note_unknown_code(ir: IRFunc) {
 
 fn ir_reuse_adapter(ir: IRFunc, name: String) bool {
     ir.func.unit.closure_adapters.get(name) -> owner {
-        ir.func.functions_used.append(owner, true)
+        if !ir.seen_funcs.has(owner) {
+            ir.seen_funcs.set(owner, true)
+            ir.func.functions_used.append(owner)
+        }
         return true
     }
     return false
@@ -1112,7 +1720,10 @@ fn ir_emit_string_data(ir: IRFunc, text: String) String {
 
 fn ir_use_string(ir: IRFunc, value: String) uint {
     let index = ir.func.unit.add_string(value)
-    ir.func.strings_used.append(index, true)
+    if !ir.seen_strings.has(index) {
+        ir.seen_strings.set(index, true)
+        ir.func.strings_used.append(index)
+    }
     return index
 }
 
@@ -1220,13 +1831,13 @@ fn ir_error_abi_type_uncached(rett: Type) String !Error {
         }
         if subs.length > 0 : out.append_text(", ")
         out.append_text("i32 }")
-        return out.to_string()
+        return out.into_string()
     }
     let out = ByteBuffer.new()
     out.append_text("{ ")
     out.append_text(ir_type(rett) !>)
     out.append_text(", i32 }")
-    return out.to_string()
+    return out.into_string()
 }
 
 fn ir_normal_rett_count(rett: Type) uint {
@@ -1252,7 +1863,7 @@ fn ir_symbol_address(name: String) String {
     out.append_text("@\"")
     out.append_text(name)
     out.append_text("\"")
-    return out.to_string()
+    return out.into_string()
 }
 
 fn ir_global_address(global: Global) String {
@@ -1290,7 +1901,7 @@ fn ir_type_uncached(type: Type) String !Error {
         out.append_text(" x i8], ")
         out.append_text(ir_type(t) !>)
         out.append_text(" }")
-        return out.to_string()
+        return out.into_string()
     }
     if t.kind == TYPE.closure || t.kind == TYPE.interface : return "{ ptr, ptr }"
     if t.kind == TYPE.ref_of : return "{ ptr, ptr }"
@@ -1301,16 +1912,21 @@ fn ir_type_uncached(type: Type) String !Error {
         out.append_text("{ i8, [")
         out.write_uint_ascii((layout.payload_size / 8).to(uint))
         out.append_text(" x i64] }")
-        return out.to_string()
+        return out.into_string()
     }
     if t.is_pointer() : return "ptr"
     if t.kind == TYPE.void : return "void"
     if t.kind == TYPE.bool : return "i1"
     if t.kind == TYPE.int {
+        let bytes = (t.byte_size() !>).to(uint)
+        if bytes == 8 : return "i64"
+        if bytes == 4 : return "i32"
+        if bytes == 1 : return "i8"
+        if bytes == 2 : return "i16"
         let out = ByteBuffer.new()
         out.append_text("i")
-        out.write_uint_ascii((t.byte_size() !>).to(uint) * 8)
-        return out.to_string()
+        out.write_uint_ascii(bytes * 8)
+        return out.into_string()
     }
     if t.kind == TYPE.float {
         let size = t.byte_size() !>
@@ -1334,11 +1950,16 @@ fn ir_type_uncached(type: Type) String !Error {
         out.append_text(" x ")
         out.append_text(ir_type(sub) !>)
         out.append_text("]")
-        return out.to_string()
+        return out.into_string()
     }
     // One integer: the plain type keeps arrays of them plain for LLVM's optimizations
     if t.is_null_zero() {
-        return "i" + ((t.byte_size() !>).to(uint) * 8)
+        let bytes = (t.byte_size() !>).to(uint)
+        if bytes == 8 : return "i64"
+        if bytes == 4 : return "i32"
+        if bytes == 1 : return "i8"
+        if bytes == 2 : return "i16"
+        return "i" + (bytes * 8)
     }
     if t.is_inline && isset(t.class) {
         // Named inline aggregates use their computed body size. Chunking the
@@ -1352,7 +1973,7 @@ fn ir_type_uncached(type: Type) String !Error {
             plain.append_text("[")
             plain.write_uint_ascii(size)
             plain.append_text(" x i8]")
-            return plain.to_string()
+            return plain.into_string()
         }
         let out = ByteBuffer.new()
         out.append_text("[")
@@ -1360,7 +1981,7 @@ fn ir_type_uncached(type: Type) String !Error {
         out.append_text(" x i")
         out.write_uint_ascii(chunk * 8)
         out.append_text("]")
-        return out.to_string()
+        return out.into_string()
     }
     if t.is_tuple_type() {
         let subs = t.get_members()
@@ -1377,7 +1998,7 @@ fn ir_type_uncached(type: Type) String !Error {
             out.append_text(ir_type(sub) !>)
         }
         out.append_text(" }")
-        return out.to_string()
+        return out.into_string()
     }
     // Inline class/struct storage.
     if t.kind == TYPE.gcptr {
@@ -1385,7 +2006,7 @@ fn ir_type_uncached(type: Type) String !Error {
         out.append_text("[")
         out.write_uint_ascii((t.byte_size() !>).to(uint))
         out.append_text(" x i8]")
-        return out.to_string()
+        return out.into_string()
     }
     type.build.error("Cannot convert type to LLVM IR type: " + type.compat_display_name())
 }
