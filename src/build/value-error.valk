@@ -51,16 +51,276 @@ fn value_from_call_intrinsic(exp: Exp, scope: Scope, ctx: Context) ?Value !Error
     return value_from_atomic_intrinsic_call(exp, scope, ctx) !>
 }
 
+// Specialize a generic base class from a static method or union-variant call (`Array.new()`, `Weak.new(x)`).
+// Returns `(specialized_callee, pre_evaluated_args)` where `pre_evaluated_args` is non-null only
+// when arguments had to be evaluated to infer the class type arguments.
+fn resolve_generic_class_static_call(
+    base_class: Class,
+    name: String,
+    args_exp: ?Exp,
+    scope: Scope,
+    ctx: Context,
+    at: Exp
+) (Value, ?Array[Value]) !Error {
+    let b = ctx.build
+    let base_names = base_class.generic_names ?? Array[String]{}
+
+    // Generic named union variant call: `Result.ok(42)`
+    let variant_exp = class_find_raw_union_variant(base_class, name) !>
+    if isset(variant_exp) {
+        let bound = Map[Type]{}
+        let suggested = ctx.suggested_type
+        if isset(suggested) {
+            let sug_class = suggested.get_non_nullable().get_class_or_null()
+            if isset(sug_class) && sug_class.generic_from == base_class {
+                let sug_types = sug_class.generic_types
+                if isset(sug_types) {
+                    each base_names as bn, bi {
+                        let st = sug_types.get(bi) ! break
+                        bound.set(bn, st)
+                    }
+                }
+            }
+        }
+        let all_bound = true
+        each base_names as bn : if !bound.has(bn) : all_bound = false
+        if !all_bound && isset(args_exp) {
+            let i: uint = 0
+            while true {
+                let a = args_exp.get(i) ?! break
+                let pexp = variant_exp.get(i) ?! break
+                let av = value_from_exp(a, scope, ctx.without_suggested_type()) !>
+                let atype = av.rett
+                if atype.is_nullable_type() && value_stores_non_null(av, scope) : atype = atype.get_non_nullable()
+                type_exp_bind_generic_names(pexp, atype, base_names, bound, base_class.scope, base_class, base_class.generic_params)
+                i++
+            }
+        }
+        let gtypes = Array[Type]{}
+        each base_names as bn {
+            let gt = bound.get(bn) ! at.error("Cannot infer generic type argument '" + bn + "' for '" + base_class.name + "." + name + "'; specify them as " + base_class.name + "[" + base_names.join(", ") + "]." + name + "(...)")
+            gtypes.append(gt)
+        }
+        let spec_class = base_class.specialize(gtypes, at) !>
+        let vref = value_from_union_variant_ref(spec_class, name, at, ctx) !>
+        if isset(vref) : return (vref, null)
+        at.error("Type '" + spec_class.pretty_name() + "' has no variant named: '" + name + "'")
+    }
+
+    // If the expected type already directly names a specialization of `base_class`
+    // (covers modes like `let m: Map[int] = Map.new()` too), specialize immediately.
+    let suggested = ctx.suggested_type
+    if isset(suggested) {
+        let sug_class = suggested.get_non_nullable().get_class_or_null()
+        if isset(sug_class) && sug_class.generic_from == base_class {
+            let spec_func = sug_class.get_func(name)
+            if isset(spec_func) && spec_func.is_static {
+                act_check(at, spec_func.act, spec_func.exp, false, "function") !>
+                require_unsafe_func(spec_func, scope, at) !>
+                let fv = vgen_func(spec_func)
+                fv.exp = at
+                return (fv, null)
+            }
+        }
+    }
+
+    let found = class_find_raw_static_func(base_class, name) !>
+    if !isset(found) {
+        at.error("Type '" + base_class.name + "' has no static function named: '" + name + "'")
+    }
+    let func_exp = found.exp
+    let scope_names = found.generic_names
+    let lookup_scope = found.scope
+    let bound = Map[Type]{}
+    if isset(suggested) {
+        let rett_exp = func_exp.get(FUNC_EXP.type)
+        if isset(rett_exp) {
+            type_exp_bind_generic_names(rett_exp, suggested, scope_names, bound, lookup_scope, base_class, base_class.generic_params)
+        }
+    }
+
+    // If the expected type already determined every class type parameter, specialize before
+    // evaluating arguments so all normal hints, defaults, named args and variadics work directly.
+    let all_bound = scope_names.length > 0
+    each scope_names as sn : if !bound.has(sn) : all_bound = false
+    if all_bound {
+        let gtypes = Array[Type]{}
+        each scope_names as sn {
+            let gt = bound.get(sn) ! at.bug("Missing bound class generic")
+            gtypes.append(gt)
+        }
+        let spec_class = base_class.specialize(gtypes, at) !>
+        let spec_func = spec_class.get_func(name) ?! at.error("Type '" + spec_class.pretty_name() + "' has no static function named: '" + name + "'")
+        act_check(at, spec_func.act, spec_func.exp, false, "function") !>
+        require_unsafe_func(spec_func, scope, at) !>
+        let fv = vgen_func(spec_func)
+        fv.exp = at
+        return (fv, null)
+    }
+
+    // Otherwise evaluate arguments once to infer the remaining class type parameters.
+    let pnames, pexps, pvars = args_exp_param_info(func_exp.get(FUNC_EXP.args)) !>
+    let eval_args = Array[Value]{}
+    let has_named = false
+    if isset(args_exp) {
+        let i: uint = 0
+        while true {
+            let a = args_exp.get(i++) ?! break
+            if a.type == EXP.value && (a.value_kind == VALUE_KIND.named_arg || a.value_kind == VALUE_KIND.spread) {
+                has_named = true
+                break
+            }
+        }
+    }
+    if has_named {
+        // Place named/positional args by parameter name, then infer from them
+        let slots = Array[?Value]{}
+        each 0 .. pnames.length : slots.append(null)
+        let pos: uint = 0
+        if isset(args_exp) {
+            let i: uint = 0
+            while true {
+                let a = args_exp.get(i++) ?! break
+                let kind = a.type == EXP.value ? a.value_kind : VALUE_KIND.id
+                if kind == VALUE_KIND.named_arg {
+                    let aname = a.str1
+                    let slot = pnames.length
+                    each pnames as pn, pi : if pn == aname : slot = pi
+                    if slot == pnames.length : a.error("'" + base_class.name + "." + name + "' has no parameter named '" + aname + "'")
+                    let vexp = a.get(VALUE_EXP.left) ?! a.bug("Named argument is missing its value")
+                    let av = value_from_exp(vexp, scope, ctx.without_suggested_type()) !>
+                    slots.set(slot, av) _
+                    let pexp = pexps.get(slot) !? null
+                    if isset(pexp) {
+                        let atype = av.rett
+                        if atype.is_nullable_type() && value_stores_non_null(av, scope) : atype = atype.get_non_nullable()
+                        type_exp_bind_generic_names(pexp, atype, scope_names, bound, lookup_scope, base_class, base_class.generic_params)
+                    }
+                    continue
+                }
+                if pos < pexps.length && !value_is_default_arg_marker(a) {
+                    let av = value_from_exp(a, scope, ctx.without_suggested_type()) !>
+                    slots.set(pos, av) _
+                    let pexp = pexps.get(pos) !? null
+                    if isset(pexp) {
+                        let atype = av.rett
+                        if atype.is_nullable_type() && value_stores_non_null(av, scope) : atype = atype.get_non_nullable()
+                        type_exp_bind_generic_names(pexp, atype, scope_names, bound, lookup_scope, base_class, base_class.generic_params)
+                    }
+                }
+                pos++
+            }
+        }
+        let gtypes = Array[Type]{}
+        each scope_names as sn {
+            let gt = bound.get(sn) ! at.error("Cannot infer generic type argument '" + sn + "' for '" + base_class.name + "." + name + "'; specify them as " + base_class.name + "[" + base_names.join(", ") + "]." + name + "(...)")
+            if type_has_placeholder(gt) || gt.is_void_type() : at.error("Cannot infer generic type argument '" + sn + "' for '" + base_class.name + "." + name + "'")
+            gtypes.append(gt)
+        }
+        let spec_class = base_class.specialize(gtypes, at) !>
+        let spec_func = spec_class.get_func(name) ?! at.error("Type '" + spec_class.pretty_name() + "' has no static function named: '" + name + "'")
+        act_check(at, spec_func.act, spec_func.exp, false, "function") !>
+        require_unsafe_func(spec_func, scope, at) !>
+        let fv = vgen_func(spec_func)
+        fv.exp = at
+        // Return null pre_args? Wait: named args were already evaluated above — build final args from slots!
+        let final_args = Array[Value]{}
+        each slots as sv, si {
+            let param = spec_func.args.get(si) ! at.bug("Missing parameter on specialized static method")
+            if isset(sv) {
+                final_args.append(sv)
+            } else {
+                if !isset(param.default) : at.error("Missing the argument '" + param.name + "' of '" + spec_func.name + "'")
+                final_args.append(value_from_func_arg_default(spec_func, param, scope, ctx, at) !>)
+            }
+        }
+        return (fv, final_args)
+    }
+
+    if isset(args_exp) {
+        let i: uint = 0
+        while true {
+            let a = args_exp.get(i) ?! break
+            if value_is_default_arg_marker(a) {
+                let u = vgen_undefined(type_void(b))
+                u.exp = a
+                eval_args.append(u)
+                i++
+                continue
+            }
+            let pexp = pexps.get(i) !? null
+            if !isset(pexp) && pvars.length > 0 && (pvars.get(pvars.length - 1) !? false) {
+                pexp = pexps.get(pexps.length - 1) !? null
+            }
+            let arg_ctx = ctx.without_suggested_type()
+            if isset(pexp) {
+                let hint_scope = lookup_scope.sub_scope()
+                let open = Array[String]{}
+                each scope_names as sn {
+                    let t = bound.get(sn) !? null
+                    if isset(t) && !t.is_void_type() && !type_has_placeholder(t) : bind_generic_param(hint_scope, sn, t)
+                    else : open.append(sn)
+                }
+                let hint = resolve_partial_type_hint(pexp, hint_scope, open, b) !>
+                if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
+            }
+            let av = value_from_exp(a, scope, arg_ctx) !>
+            eval_args.append(av)
+            if isset(pexp) {
+                let atype = av.rett
+                if atype.is_nullable_type() && value_stores_non_null(av, scope) : atype = atype.get_non_nullable()
+                type_exp_bind_generic_names(pexp, atype, scope_names, bound, lookup_scope, base_class, base_class.generic_params)
+            }
+            i++
+        }
+    }
+
+    let gtypes = Array[Type]{}
+    each scope_names as sn {
+        let gt = bound.get(sn) ! at.error("Cannot infer generic type argument '" + sn + "' for '" + base_class.name + "." + name + "'; specify them as " + base_class.name + "[" + base_names.join(", ") + "]." + name + "(...)")
+        if type_has_placeholder(gt) || gt.is_void_type() : at.error("Cannot infer generic type argument '" + sn + "' for '" + base_class.name + "." + name + "'")
+        gtypes.append(gt)
+    }
+    let spec_class = base_class.specialize(gtypes, at) !>
+    let spec_func = spec_class.get_func(name) ?! at.error("Type '" + spec_class.pretty_name() + "' has no static function named: '" + name + "'")
+    act_check(at, spec_func.act, spec_func.exp, false, "function") !>
+    require_unsafe_func(spec_func, scope, at) !>
+    // Fill any `_` default markers and trailing defaults
+    each eval_args as av, ei {
+        if av.type == VAL.undefined {
+            let param = spec_func.args.get(ei) !? null
+            if !isset(param) : (av.exp ?? at).error("Function argument has no default value, so '_' cannot be used here")
+            eval_args.set(ei, value_from_func_arg_default(spec_func, param, scope, ctx, av.exp ?? at) !>) _
+        }
+    }
+    value_fill_trailing_defaults(spec_func, 0, eval_args, scope, ctx, at) !>
+    let fv = vgen_func(spec_func)
+    fv.exp = at
+    return (fv, eval_args)
+}
+
 // Resolve callee and arguments into a call Value. No error handler applied.
 fn value_build_call(exp: Exp, scope: Scope, ctx: Context, is_coroutine: bool (false)) Value !Error {
     let callee_exp = exp.get(VALUE_EXP.left)
     if !isset(callee_exp) : exp.bug("Missing call callee")
     let callee_ctx = ctx.without_suggested_type()
-    if callee_exp.type == EXP.value && callee_exp.value_kind == VALUE_KIND.typehint_member : callee_ctx = ctx
+    if exp_starts_with_typehint_member(callee_exp) : callee_ctx = ctx
     callee_ctx = callee_ctx.for_call_callee(callee_exp)
     let callee = value_from_exp(callee_exp, scope, callee_ctx) !>
     callee = value_try_remove_nullable(callee, scope, ctx) !>
     let args_exp = exp.get(VALUE_EXP.right)
+    let pre_args: ?Array[Value] = null
+    if callee.type == VAL.member && !callee.bool_val {
+        let on = callee.value1
+        if isset(on) && on.type == VAL.type && !isset(on.get_of_type()) {
+            let base_class = on.get_class_ref()
+            if isset(base_class) && base_class.is_generic_base {
+                let resolved_callee, resolved_args = resolve_generic_class_static_call(base_class, callee.get_name(), args_exp, scope, ctx, exp) !>
+                callee = resolved_callee
+                pre_args = resolved_args
+            }
+        }
+    }
     if callee.type == VAL.member && callee.bool_val {
         return value_from_union_variant_call(callee, args_exp, scope, ctx, exp) !>
     }
@@ -68,7 +328,8 @@ fn value_build_call(exp: Exp, scope: Scope, ctx: Context, is_coroutine: bool (fa
     if ctx.in_macro_cond && isset(call_func) {
         exp.error("Cannot call function '" + call_func.name + "' in a compile-time '#if' condition")
     }
-    let args = value_from_call_args(callee, call_func, args_exp, scope, ctx, exp) !>
+    let args = isset(pre_args) ? pre_args : (value_from_call_args(callee, call_func, args_exp, scope, ctx, exp) !>)
+    call_func = callee.resolve_call_func()
     if isset(call_func) && call_func.name == "clone_value" && call_func.ns.name == "core" && call_func.ns.pkg.name == "valk" && !isset(call_func.class) {
         if args.length != 1 : exp.error("'clone_value' expects 1 argument, got " + args.length)
         let value = args.get(0) ! exp.bug("core.clone_value is missing its value")
@@ -79,8 +340,8 @@ fn value_build_call(exp: Exp, scope: Scope, ctx: Context, is_coroutine: bool (fa
         lsp_sig_help_call(exp, call_func, args_exp, call_receiver_skip(callee, call_func)) !>
         call_func = specialize_call_generic_args(call_func, callee, args, scope, ctx, exp) !>
         if call_func.is_generic_base {
-            // `map[R]` called without `[...]`: the arguments give R
-            let inferred = infer_generic_base_call(call_func, args, exp) !>
+            // `map[R]` called without `[...]`: the arguments and/or expected return type give R
+            let inferred = infer_generic_base_call(call_func, args, scope, ctx, exp) !>
             if !isset(inferred) : exp.error(value_generic_base_message(call_func))
             let receiver = callee.value1
             let specialized = inferred
@@ -89,6 +350,15 @@ fn value_build_call(exp: Exp, scope: Scope, ctx: Context, is_coroutine: bool (fa
             callee.set_name(specialized.name)
             callee.rett = specialized.get_value_type(isset(receiver))
             call_func = specialized
+            let skip = call_receiver_skip(callee, specialized)
+            each args as av, ai {
+                if av.type == VAL.undefined {
+                    let param = specialized.args.get(skip + ai) !? null
+                    if !isset(param) : (av.exp ?? exp).error("Function argument has no default value, so '_' cannot be used here")
+                    args.set(ai, value_from_func_arg_default(specialized, param, scope, ctx, av.exp ?? exp) !>) _
+                }
+            }
+            value_fill_trailing_defaults(specialized, skip, args, scope, ctx, exp) !>
         }
     }
 
@@ -330,32 +600,31 @@ fn value_from_call_raw(exp: Exp, scope: Scope, ctx: Context, is_coroutine: bool 
     return value_build_call(exp, scope, ctx, is_coroutine) !>
 }
 
-// For argument `index` of a generic base: when its parameter is a function type, that type
-// with the generic names the earlier arguments bound, and placeholders for the others
-fn generic_base_arg_hint(func: Func, exps: Array[Exp], args: Array[Value], index: uint) ?Type !Error {
-    let type_exp = exps.get(index) ! return null
-    let is_shared = type_exp.type_kind == TYPE_KIND.shared
-    if is_shared {
-        type_exp = type_exp.get(TYPE_EXP.type) ?! return null
+// Resolve a type expression with partial generic bindings for call-site hinting.
+fn resolve_partial_type_hint(type_exp: Exp, scope: Scope, open: Array[String], b: Build) ?Type !Error {
+    if !type_exp_mentions(type_exp, open) {
+        return type_from_exp(type_exp, scope) !>
     }
-    let kind = type_exp.type_kind
+    let is_shared = false
+    let is_nullable = false
+    let cur = type_exp
+    while true {
+        if cur.type_kind == TYPE_KIND.shared {
+            is_shared = true
+            cur = cur.get(TYPE_EXP.type) ?! return null
+            continue
+        }
+        if cur.type_kind == TYPE_KIND.nullable {
+            is_nullable = true
+            cur = cur.get(TYPE_EXP.type) ?! return null
+            continue
+        }
+        break
+    }
+    let kind = cur.type_kind
     if kind != TYPE_KIND.fn && kind != TYPE_KIND.fnptr : return null
-    let names = func.generic_names ?? Array[String]{}
-    let bound = Map[Type]{}
-    each args as arg, i {
-        let earlier = exps.get(i) ! break
-        type_exp_bind_generic_names(earlier, arg.rett, names, bound, func.arg_scope)
-    }
-    let scope = func.arg_scope.sub_scope()
-    let open = Array[String]{}
-    each names as name {
-        let t = bound.get(name) !? null
-        if isset(t) && !t.is_void_type() && !type_has_placeholder(t) : bind_generic_param(scope, name, t)
-        else : open.append(name)
-    }
-    let b = func.ns.build
     let arg_types = Array[Type]{}
-    let arg_exps = type_exp.get(TYPE_EXP.args)
+    let arg_exps = cur.get(TYPE_EXP.args)
     if isset(arg_exps) {
         let i: uint = 0
         while true {
@@ -366,7 +635,7 @@ fn generic_base_arg_hint(func: Func, exps: Array[Exp], args: Array[Value], index
         }
     }
     let rett = type_void(b)
-    let rett_exps = type_exp.get(TYPE_EXP.rett)
+    let rett_exps = cur.get(TYPE_EXP.rett)
     if isset(rett_exps) {
         let first_rett = rett_exps.get(0)
         if isset(first_rett) {
@@ -375,9 +644,76 @@ fn generic_base_arg_hint(func: Func, exps: Array[Exp], args: Array[Value], index
             if !isset(rett_exps.get(1)) && !type_exp_mentions(first_rett, open) : rett = type_from_exp(first_rett, scope) !>
         }
     }
-    let res = type_callable(b, kind == TYPE_KIND.fn ? TYPE.closure : TYPE.fnptr, arg_types, rett, null)
+    let err_type: ?ErrorType = null
+    let err_exp = cur.get(TYPE_EXP.error)
+    if isset(err_exp) && !type_exp_mentions(err_exp, open) {
+        err_type = resolve_error_type_from_id(err_exp, scope) !>
+    }
+    let res = type_callable(b, kind == TYPE_KIND.fn ? TYPE.closure : TYPE.fnptr, arg_types, rett, err_type)
     if is_shared : res = res.shared_type()
+    if is_nullable : res = res.nullable()
     return res
+}
+
+// For argument `index` of a generic base: build a concrete or partial type hint using
+// the generic names already bound by the expected return type and evaluated arguments.
+fn generic_base_arg_hint(func: Func, exps: Array[Exp], slots: Array[?Value], index: uint, scope: Scope, ctx: Context) ?Type !Error {
+    let type_exp = exps.get(index) ! return null
+    let names = func.generic_names ?? Array[String]{}
+    let gparams = func_ensure_generic_params(func) !>
+    let bound = Map[Type]{}
+    let suggested = ctx.suggested_type
+    let rett_exp = func.rett_exp
+    if isset(suggested) && isset(rett_exp) {
+        type_exp_bind_generic_names(rett_exp, suggested, names, bound, func.arg_scope, null, gparams)
+    }
+    each slots as slot_val, i {
+        let arg = slot_val ?! continue
+        if arg.type == VAL.undefined : continue
+        let earlier = exps.get(i) ! break
+        let atype = arg.rett
+        if atype.is_nullable_type() && value_stores_non_null(arg, scope) : atype = atype.get_non_nullable()
+        type_exp_bind_generic_names(earlier, atype, names, bound, func.arg_scope, null, gparams)
+    }
+    let hint_scope = func.arg_scope.sub_scope()
+    let open = Array[String]{}
+    each names as name {
+        let t = bound.get(name) !? null
+        if isset(t) && !t.is_void_type() && !type_has_placeholder(t) : bind_generic_param(hint_scope, name, t)
+        else : open.append(name)
+    }
+    return resolve_partial_type_hint(type_exp, hint_scope, open, func.ns.build) !>
+}
+
+// For a `$T` generic function: hint later arguments (especially closures) using `$T` bindings
+// already inferred from earlier arguments.
+fn dollar_generic_arg_hint(func: Func, skip: uint, args: Array[Value], param: Arg) ?Type !Error {
+    let type_exp = param.type_exp ?! return null
+    let names = Array[String]{}
+    each func.args as fa {
+        let fa_exp = fa.type_exp
+        if isset(fa_exp) : type_exp_generic_params(fa_exp, names)
+    }
+    if names.length == 0 : return null
+    let bound = Map[Type]{}
+    let i: uint = 0
+    while i < args.length {
+        let p = func.args.get(skip + i) !? null
+        let a = args.get(i) !? null
+        if isset(p) && isset(a) {
+            let pexp = p.type_exp
+            if isset(pexp) : type_exp_bind_generic_names(pexp, a.rett, names, bound, func.arg_scope)
+        }
+        i++
+    }
+    let scope = func.arg_scope.sub_scope()
+    let open = Array[String]{}
+    each names as name {
+        let t = bound.get(name) !? null
+        if isset(t) && !t.is_void_type() && !type_has_placeholder(t) : bind_generic_param(scope, name, t)
+        else : open.append(name)
+    }
+    return resolve_partial_type_hint(type_exp, scope, open, func.ns.build) !>
 }
 
 // Whether a type expression names one of `names`
@@ -393,15 +729,28 @@ fn type_exp_mentions(exp: Exp, names: Array[String]) bool {
     return false
 }
 
-// The specialization of a generic base whose `[...]` names every argument type determines,
-// or null when one stays open
-fn infer_generic_base_call(func: Func, args: Array[Value], at: Exp) ?Func !Error {
+// The specialization of a generic base whose `[...]` names every argument type (and/or
+// expected return type) determines, or null when one stays open.
+fn infer_generic_base_call(func: Func, args: Array[Value], scope: Scope, ctx: Context, at: Exp) ?Func !Error {
     let names = func.generic_names ?! return null
-    let exps = func_param_type_exps(func) !>
+    let gparams = func_ensure_generic_params(func) !>
+    let _, exps, variadics = args_exp_param_info(func.args_exp) !>
     let bound = Map[Type]{}
-    each exps as type_exp, i {
-        let arg = args.get(i) ! break
-        type_exp_bind_generic_names(type_exp, arg.rett, names, bound, func.arg_scope)
+    each args as arg, i {
+        if arg.type == VAL.undefined : continue
+        let type_exp = exps.get(i) !? null
+        if !isset(type_exp) && variadics.length > 0 && (variadics.get(variadics.length - 1) !? false) {
+            type_exp = exps.get(exps.length - 1) !? null
+        }
+        if !isset(type_exp) : break
+        let arg_t = arg.rett
+        if arg_t.is_nullable_type() && value_stores_non_null(arg, scope) : arg_t = arg_t.get_non_nullable()
+        type_exp_bind_generic_names(type_exp, arg_t, names, bound, func.arg_scope, null, gparams)
+    }
+    let suggested = ctx.suggested_type
+    let rett_exp = func.rett_exp
+    if isset(suggested) && isset(rett_exp) {
+        type_exp_bind_generic_names(rett_exp, suggested, names, bound, func.arg_scope, null, gparams)
     }
     let types = Array[Type]{}
     each names as name {
@@ -491,23 +840,63 @@ fn value_from_call_args(callee: Value, call_func: ?Func, args_exp: ?Exp, scope: 
     // Named arguments and variadic values are placed by the function's parameters
     if call_args_need_placing(call_func, args_exp) : return value_place_call_args(callee, call_func, args_exp, skip, scope, ctx, at) !>
 
-    // A generic base has no parsed parameters: a function-type parameter still tells a
-    // literal argument its parameter types, using what the arguments before it bound
+    // A generic base has no parsed parameters: evaluate non-closure arguments first when a
+    // closure precedes them so the closure gets parameter hints from all concrete arguments.
     let base_exps: ?Array[Exp] = null
     if isset(call_func) && call_func.is_generic_base : base_exps = func_param_type_exps(call_func) !>
 
-    if isset(args_exp) {
+    if isset(args_exp) && isset(base_exps) && isset(call_func) {
+        let raw_args = Array[Exp]{}
+        let i: uint = 0
+        while true {
+            let a = args_exp.get(i++) ?! break
+            raw_args.append(a)
+        }
+        let slots = Array[?Value]{}
+        each 0 .. raw_args.length : slots.append(null)
+        let deferred = Array[uint]{}
+        let has_deferred_then_non_lit = false
+        let saw_lit = false
+        each raw_args as a {
+            let is_lit = a.type == EXP.value && a.value_kind == VALUE_KIND.func_lit
+            if is_lit : saw_lit = true
+            else if saw_lit : has_deferred_then_non_lit = true
+        }
+        each raw_args as a, idx {
+            let is_lit = a.type == EXP.value && a.value_kind == VALUE_KIND.func_lit
+            if has_deferred_then_non_lit && is_lit {
+                deferred.append(idx)
+                continue
+            }
+            if value_is_default_arg_marker(a) {
+                let u = vgen_undefined(type_void(ctx.build))
+                u.exp = a
+                slots.set(idx, u) _
+                continue
+            }
+            let arg_ctx = ctx.without_suggested_type()
+            let hint = generic_base_arg_hint(call_func, base_exps, slots, idx, scope, ctx) !>
+            if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
+            slots.set(idx, value_from_exp(a, scope, arg_ctx) !>) _
+        }
+        each deferred as idx {
+            let a = raw_args.get(idx) ! continue
+            let arg_ctx = ctx.without_suggested_type()
+            let hint = generic_base_arg_hint(call_func, base_exps, slots, idx, scope, ctx) !>
+            if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
+            slots.set(idx, value_from_exp(a, scope, arg_ctx) !>) _
+        }
+        each slots as sv {
+            if isset(sv) : args.append(sv)
+        }
+    } else if isset(args_exp) {
         let i: uint = 0
         while true {
             let a = args_exp.get(i)
             if !isset(a) : break
             let arg_ctx = ctx.without_suggested_type()
             let param: ?Arg = null
-            let exps = base_exps
-            if isset(exps) && isset(call_func) {
-                let hint = generic_base_arg_hint(call_func, exps, args, i) !>
-                if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
-            } else if isset(call_func) {
+            if isset(call_func) {
                 let params = call_func.args
                 let param_i = skip + i
                 if param_i < params.length {
@@ -515,8 +904,13 @@ fn value_from_call_args(callee: Value, call_func: ?Func, args_exp: ?Exp, scope: 
                 } else if call_func.infinite_args && params.length > 0 {
                     param = params.get(params.length - 1) !? null
                 }
-                if isset(param) && !param.is_generic && !(call_func.has_generic_args && type_mentions_placeholder(param.type)) {
-                    arg_ctx = ctx.with_suggested_type(param.type)
+                if isset(param) {
+                    if !param.is_generic && !(call_func.has_generic_args && type_mentions_placeholder(param.type)) {
+                        arg_ctx = ctx.with_suggested_type(param.type)
+                    } else if call_func.has_generic_args {
+                        let hint = dollar_generic_arg_hint(call_func, skip, args, param) !>
+                        if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
+                    }
                 }
             } else {
                 let pt = indirect_call_arg_type(callee, i)
@@ -554,9 +948,14 @@ fn value_from_call_args(callee: Value, call_func: ?Func, args_exp: ?Exp, scope: 
 }
 
 fn call_args_need_placing(call_func: ?Func, args_exp: ?Exp) bool {
-    if isset(call_func) && !call_func.is_generic_base {
-        let last = call_func.args.get(call_func.args.length - 1) !? null
-        if isset(last) && isset(last.variadic) : return true
+    if isset(call_func) {
+        if call_func.is_generic_base {
+            let _, _, pvars = args_exp_param_info(call_func.args_exp) !? (Array[String]{}, Array[Exp]{}, Array[bool]{})
+            if pvars.length > 0 && (pvars.get(pvars.length - 1) !? false) : return true
+        } else {
+            let last = call_func.args.get(call_func.args.length - 1) !? null
+            if isset(last) && isset(last.variadic) : return true
+        }
     }
     let list = args_exp ?! return false
     let i: uint = 0
@@ -572,7 +971,154 @@ fn call_args_need_placing(call_func: ?Func, args_exp: ?Exp) bool {
 fn value_place_call_args(callee: Value, call_func: ?Func, args_exp: ?Exp, skip: uint, scope: Scope, ctx: Context, at: Exp) Array[Value] !Error {
     let func = call_func ?! at.error("Named arguments and '...' need a function whose parameters are known, not a function value")
     if func.is_generic_base {
-        at.error("Named arguments and '...' need the generic arguments given: call it as " + func.name + "[" + (func.generic_names ?? Array[String]{}).join(", ") + "](...)")
+        let pnames, pexps, pvars = args_exp_param_info(func.args_exp) !>
+        let count = pnames.length
+        let slots = Array[?Value]{}
+        each 0 .. count : slots.append(null)
+        let variadic_slot = count
+        if count > 0 && (pvars.get(count - 1) !? false) : variadic_slot = count - 1
+        let variadic_values = Array[Value]{}
+        let spread: ?Value = null
+        let order = Array[uint]{}
+        let pos: uint = 0
+        let seen_named = false
+        let list = args_exp
+        if isset(list) {
+            let i: uint = 0
+            while true {
+                let a = list.get(i++) ?! break
+                let kind = a.type == EXP.value ? a.value_kind : VALUE_KIND.id
+                if kind == VALUE_KIND.named_arg {
+                    seen_named = true
+                    let name = a.str1
+                    let slot = count
+                    each pnames as pn, j : if pn == name : slot = j
+                    if slot == count : a.error("'" + func.name + "' has no parameter named '" + name + "'")
+                    if slot == variadic_slot : a.error("Variadic values are passed by position, or as an array with '...values'")
+                    if isset(slots.get(slot) !? null) : a.error("The argument '" + name + "' is given twice")
+                    let value_exp = a.get(VALUE_EXP.left) ?! a.bug("Named argument is missing its value")
+                    let arg_ctx = ctx.without_suggested_type()
+                    let hint = generic_base_arg_hint(func, pexps, slots, slot, scope, ctx) !>
+                    if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
+                    slots.set(slot, value_from_exp(value_exp, scope, arg_ctx) !>) _
+                    order.append(slot)
+                    continue
+                }
+                if kind == VALUE_KIND.spread {
+                    if variadic_slot == count : a.error("'...values' passes an array as variadic values, and '" + func.name + "' takes none")
+                    if pos != variadic_slot || isset(spread) || variadic_values.length > 0 : a.error("'...values' goes where the variadic values start, instead of them")
+                    let value_exp = a.get(VALUE_EXP.left) ?! a.bug("Spread is missing its value")
+                    spread = value_from_exp(value_exp, scope, ctx.without_suggested_type()) !>
+                    continue
+                }
+                if seen_named : a.error("A positional argument cannot follow a named one")
+                if pos >= variadic_slot && variadic_slot < count {
+                    if isset(spread) : a.error("No values can follow '...values'")
+                    let arg_ctx = ctx.without_suggested_type()
+                    let hint = generic_base_arg_hint(func, pexps, slots, variadic_slot, scope, ctx) !>
+                    if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
+                    variadic_values.append(value_from_exp(a, scope, arg_ctx) !>)
+                    continue
+                }
+                if pos >= count : a.error("'" + func.name + "' takes " + count + " argument(s)")
+                if value_is_default_arg_marker(a) {
+                    let u = vgen_undefined(type_void(ctx.build))
+                    u.exp = a
+                    slots.set(pos, u) _
+                } else {
+                    let arg_ctx = ctx.without_suggested_type()
+                    let hint = generic_base_arg_hint(func, pexps, slots, pos, scope, ctx) !>
+                    if isset(hint) : arg_ctx = ctx.with_suggested_type(hint)
+                    slots.set(pos, value_from_exp(a, scope, arg_ctx) !>) _
+                    order.append(pos)
+                }
+                pos++
+            }
+        }
+        // Infer generic arguments from placed slots, variadic elements, and expected return type
+        let gnames = func.generic_names ?? Array[String]{}
+        let gparams = func_ensure_generic_params(func) !>
+        let bound = Map[Type]{}
+        each slots as sv, si {
+            if !isset(sv) || sv.type == VAL.undefined : continue
+            let pexp = pexps.get(si) ! continue
+            let atype = sv.rett
+            if atype.is_nullable_type() && value_stores_non_null(sv, scope) : atype = atype.get_non_nullable()
+            type_exp_bind_generic_names(pexp, atype, gnames, bound, func.arg_scope, null, gparams)
+        }
+        if variadic_slot < count {
+            let vexp = pexps.get(variadic_slot) !? null
+            if isset(vexp) {
+                if isset(spread) {
+                    let elem = type_viewed_element(spread.rett.get_non_nullable()) ?? spread.rett.get_non_nullable().get_sub_type()
+                    if isset(elem) : type_exp_bind_generic_names(vexp, elem, gnames, bound, func.arg_scope, null, gparams)
+                } else {
+                    each variadic_values as vv {
+                        let atype = vv.rett
+                        if atype.is_nullable_type() && value_stores_non_null(vv, scope) : atype = atype.get_non_nullable()
+                        type_exp_bind_generic_names(vexp, atype, gnames, bound, func.arg_scope, null, gparams)
+                    }
+                }
+            }
+        }
+        let suggested = ctx.suggested_type
+        let rett_exp = func.rett_exp
+        if isset(suggested) && isset(rett_exp) {
+            type_exp_bind_generic_names(rett_exp, suggested, gnames, bound, func.arg_scope, null, gparams)
+        }
+        let gtypes = Array[Type]{}
+        each gnames as gname {
+            let t = bound.get(gname) ! at.error(value_generic_base_message(func))
+            if type_has_placeholder(t) || t.is_void_type() : at.error(value_generic_base_message(func))
+            gtypes.append(t)
+        }
+        let specialized = func.specialize(gtypes, at) !>
+        let receiver = callee.value1
+        if isset(receiver) : specialized = func_for_receiver(specialized, receiver, at, ctx.func) !>
+        callee.func = specialized
+        callee.set_name(specialized.name)
+        callee.rett = specialized.get_value_type(isset(receiver))
+        let params = specialized.args
+        let final_args = Array[Value]{}
+        each slots as slot_value, j {
+            let slot = j.to(uint)
+            let param = params.get(skip + slot) ! at.bug("Call parameter is missing")
+            if slot == variadic_slot {
+                let element = param.variadic ?! at.bug("Variadic parameter has no element type")
+                let given = spread
+                if isset(given) : final_args.append(given)
+                else : final_args.append(value_array_of(element, param.type, variadic_values, scope, ctx, at) !>)
+                continue
+            }
+            if isset(slot_value) && slot_value.type != VAL.undefined {
+                final_args.append(slot_value)
+                continue
+            }
+            if param.implicit || !isset(param.default) {
+                at.error("Missing the argument '" + param.name + "' of '" + specialized.name + "'")
+            }
+            let def_at = isset(slot_value) ? (slot_value.exp ?? at) : at
+            final_args.append(value_from_func_arg_default(specialized, param, scope, ctx, def_at) !>)
+        }
+        let in_order = true
+        each order as s, k {
+            if k > 0 && s < (order.get(k - 1) !? 0) : in_order = false
+        }
+        if !in_order && order.length >= 2 {
+            let owner = ctx.get_func() !>
+            let setup = Array[Value]{}
+            let first_slot: uint = count
+            each order as s {
+                if s < first_slot : first_slot = s
+                let v = final_args.get(s) ! at.bug("Ordered argument is missing")
+                let local = vgen_scratch_value(owner, v.rett, at)
+                setup.append(vgen_assign(local, v, ASSIGN_OP.set, ctx.build, at))
+                final_args.set(s, local) _
+            }
+            let first = final_args.get(first_slot) ! at.bug("First argument is missing")
+            final_args.set(first_slot, vgen_scoped_value(setup, first, at)) _
+        }
+        return final_args
     }
     let params = func.args
     let count = params.length - skip

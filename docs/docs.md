@@ -1175,8 +1175,13 @@ A raw function pointer can convert to a closure with a compatible signature. Use
 `object.method` binds the object as its receiver and requires a `fn` callback. It cannot convert to `fnptr`. `Type.method` leaves the receiver as the first argument and can be used as either kind of callback. An atomic callback can bind an atomic receiver.
 
 Where the function type is known, such as an argument or a typed variable, a
-literal can leave out its parameter types and its return type:
-`let add: fn(int, int)(int) = fn(a, b) { return a + b }`.
+literal can leave out its parameter types, return type, and error type. Short
+single-expression closures can use `=>`:
+
+```rust
+let add: fn(int, int)(int) = fn(a, b) => a + b
+let double = fn(x: int) => x * 2
+```
 
 Callback signatures do not implicitly convert argument or return values. Use a wrapper when a callback needs a value conversion or an added error declaration:
 
@@ -1253,6 +1258,9 @@ fn main() {
     let u = User {
         first_name: "John"
     }
+    // Field shorthand: when a variable has the same name as a field
+    let first_name = "Jane"
+    let u2 = User { first_name }
     u.last_name += " The Great"
     u.print_name() // output: John Doe The Great
     User.my_static_function() // output: Hello from my static function
@@ -1683,7 +1691,7 @@ let c = a == b ? "true" : "false"  // inline
 ### Match
 
 ```rust
-let size = match n : String {
+let size = match n {
     0 => "none"
     1, 2, 3 => "few"          // several patterns
     4 .. 6 => "some"           // a range: start .. count, so 4 to 9
@@ -1696,6 +1704,10 @@ match shape {
     String as s => println(s)
 }
 ```
+
+When `match` produces a value, the result type is inferred from the arms or the
+expected type (you can still write `match n : Type` when you want to specify it
+explicitly).
 
 A case may list several patterns separated by commas; it cannot bind a name with
 `as` then. `if` after the patterns adds a guard: the case only matches when the
@@ -1793,11 +1805,13 @@ fn print(msg: ?String) {
     // Instead we do:
     // Option 1
     if isset(msg) : println(msg)
-    // Option 2
-    println(msg ?? "alternative-msg")
+    // Option 2 (msg != null and msg == null narrow the same way)
+    if msg != null : println(msg)
     // Option 3
-    println(msg ?! return)
+    println(msg ?? "alternative-msg")
     // Option 4
+    println(msg ?! return)
+    // Option 5
     if !isset(msg) : return
     println(msg)
 }
@@ -2170,7 +2184,7 @@ time.sleep(time.Duration.of_ms(250))
 ## Time zones
 
 `time.zone` loads a zone from the IANA time zone database by name. A `DateTime`
-made with `in_zone`, `now_in` or `new_in` shows its instant as wall-clock time
+made with `in_zone`, `now_in_zone` or `new_in_zone` shows its instant as wall-clock time
 in that zone; the same instant still compares equal in any zone. Windows has no
 zone database of its own, so the standard library carries a copy for it.
 
@@ -2178,12 +2192,12 @@ zone database of its own, so the standard library carries a copy for it.
 use valk.time
 
 let amsterdam = time.zone("Europe/Amsterdam") ! panic("Unknown zone")
-let meeting = time.DateTime.new_in(amsterdam, 2026, 3, 30, 9) ! panic("Invalid date")
+let meeting = time.DateTime.new_in_zone(amsterdam, 2026, 3, 30, 9) ! panic("Invalid date")
 println(meeting)                             // 2026-03-30T09:00:00+02:00
 println(meeting.in_utc() !? meeting)         // 2026-03-30T07:00:00Z
 println(meeting.zone_abbreviation())         // CEST
 
-let here = time.DateTime.now_in(time.local_zone())
+let here = time.DateTime.now_in_zone(time.local_zone())
 let parsed = time.DateTime.from_iso8601("2026-03-30T09:00:00+02:00") ! panic("Invalid date")
 ```
 

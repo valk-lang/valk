@@ -37,7 +37,7 @@ Note: `fs.write` has filepath first, content: second. even though filepath could
 - Expose reusable handles or `reset()` for stateful operations (parsers, encoders/decoders, ciphers, hashers) so hot loops can reuse allocations and setup across calls.
 - When writing a function that outputs a String, try having an `_in` and an `_into` variant of that function in order to avoid allocating a new String each time you call that function:
   - `_into` has an `out: io.Writer` argument and returns the result length. When writing many small chunks, fast-path `out is ByteBuffer` (or batch into a scratch buffer) instead of dispatching per byte.
-  - `_in` has an `out: local &[u8]` argument and returns the result length. This variant should only exist if the result/output length is somewhat known upfront because this variant is used to e.g. write the output directly to a slice allocated on the stack. Also dont create this variant if the output can be too big to be realistically allocated on the stack. Keep `_in` implementations allocation-free (stack state / concrete dispatch, no heap boxing).
+  - `_in` has an `out: local mut &[u8]` argument and returns the result length. This variant should only exist if the result/output length is somewhat known upfront because this variant is used to e.g. write the output directly to a slice allocated on the stack. Also dont create this variant if the output can be too big to be realistically allocated on the stack. Keep `_in` implementations allocation-free (stack state / concrete dispatch, no heap boxing).
 
 ## Performance & Allocations
 

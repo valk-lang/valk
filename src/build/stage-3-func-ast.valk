@@ -42,7 +42,33 @@ fn parse_func_ast(func: Func) !Error {
         test_init_scope(func, scope, ctx) !>
     }
     let init_global = func.global_init
-    let exps = isset(init_global) ? (global_init_body_exps(body) !>) : (read_func_body_exps(body) !>)
+    let exps = Array[Exp]{}
+    if isset(init_global) {
+        exps = global_init_body_exps(body) !>
+    } else if func.is_arrow_literal {
+        if !func.get_rett().is_void_type() || func.literal_rett_open {
+            let ret = Exp {
+                type: EXP.return
+                src: body.src
+                i: body.i
+                len: body.len
+                bool1: func.literal_rett_open
+            }
+            ret.set(RETURN_EXP.value, body)
+            exps = Array[Exp]{ ret }
+        } else {
+            let stmt = Exp {
+                type: EXP.stmt
+                src: body.src
+                i: body.i
+                len: body.len
+            }
+            stmt.set(STMT_EXP.value, body)
+            exps = Array[Exp]{ stmt }
+        }
+    } else {
+        exps = read_func_body_exps(body) !>
+    }
     let state = ParseState.new()
     append_body_exp_range(ctx, scope, state, exps, 0, exps.length) !>
     if state.has_open_if() || state.is_skipping() {
@@ -51,6 +77,15 @@ fn parse_func_ast(func: Func) !Error {
     // Statements were skipped after errors: the checks below would only repeat those, and
     // the body stays failed
     if state.recovered : throw .error
+    if func.literal_rett_open {
+        let pending = func.literal_returns
+        if isset(pending) && pending.length > 0 {
+            body.error("Cannot infer closure return type from 'null' alone; add a return type")
+        }
+    }
+    if func.literal_rett_inferred && !func.get_rett().is_void_type() {
+        scope.must_return = true
+    }
     if func.must_exit && !scope.did_return {
         body.error("A function flagged with '$exit' must end the program on every path, e.g. with 'exit' or 'panic'")
     }
@@ -92,6 +127,7 @@ fn func_release_ast(func: Func, exps: Array[Exp]) {
     func.buffer_pool = .{}
     func.buffers_used = .{}
     func.local_returns = null
+    func.literal_returns = null
     func.local_assign_decls = null
     func.local_assign_values = null
     func.test_entry_decl = null
@@ -660,18 +696,38 @@ fn value_from_let_exp(ctx: Context, scope: Scope, exp: Exp) Value !Error {
     let value_exp = exp.get(LET_EXP.value)
     if !isset(value_exp) : exp.bug("let is missing RHS value")
 
-    // Single declared type becomes a suggestion for the whole RHS (null, class init, …)
+    // Declared types become a suggestion for the RHS (null, class init, `.variant`, tuples, …)
     let rhs_ctx = ctx.without_suggested_type()
-    if isset(types_exp) && names.length == 1 {
-        let te = types_exp.get(0)
-        if isset(te) && te.type == EXP.type {
-            rhs_ctx = ctx.with_suggested_type(type_from_exp(te, scope) !>).for_direct_init()
+    if isset(types_exp) {
+        if names.length == 1 {
+            let te = types_exp.get(0)
+            if isset(te) && te.type == EXP.type {
+                rhs_ctx = ctx.with_suggested_type(type_from_exp(te, scope) !>).for_direct_init()
+            }
+        } else {
+            let part_types = Array[Type]{}
+            let all_typed = true
+            let ti: uint = 0
+            while ti < names.length {
+                let te = types_exp.get(ti)
+                if isset(te) && te.type == EXP.type {
+                    part_types.append(type_from_exp(te, scope) !>)
+                } else {
+                    all_typed = false
+                    break
+                }
+                ti++
+            }
+            if all_typed && part_types.length == names.length {
+                rhs_ctx = ctx.with_suggested_type(type_multi(b, part_types, true)).for_direct_init()
+            }
         }
     }
 
     let rhs = value_from_exp(value_exp, scope, rhs_ctx) !>
     // One name holds the whole value, a tuple value included. Naming several
     // variables destructures a tuple value into its members.
+    if names.length > 1 : rhs = value_try_remove_nullable(rhs, scope, ctx) !>
     let rhs_parts = names.length == 1 ? Array[Value]{ rhs } : rhs.unroll()
 
     if names.length > rhs_parts.length {
@@ -764,15 +820,69 @@ fn value_from_return_exp(ctx: Context, scope: Scope, exp: Exp) Value !Error {
 
     let rett = func.get_rett()
     let retv: ?Value = null
-    // A literal whose return type the call leaves open takes the type of its first value
+    // A literal whose return type is left open takes the type of its returns
     let first: ?Value = null
-    if rett.is_void_type() && func.literal_rett_open && isset(value_exp) {
-        let value = value_from_exp(value_exp, scope, ctx.without_suggested_type()) !>
-        value.require_result() !>
-        func.literal_rett_open = false
-        func.rett = value.rett
-        rett = value.rett
-        first = value
+    if rett.is_void_type() && func.literal_rett_open {
+        if isset(value_exp) {
+            if exp_is_bare_null(value_exp) {
+                let pending = func.literal_returns
+                if !isset(pending) {
+                    let list = Array[Value]{}
+                    func.literal_returns = list
+                    pending = list
+                }
+                let placeholder = vgen_null(type_void(b))
+                placeholder.exp = value_exp
+                scope.did_return = true
+                let ret = vgen_return(placeholder, b, exp)
+                ret.bool_val = true
+                pending.append(ret)
+                return ret
+            }
+            let value = value_from_exp(value_exp, scope, ctx.without_suggested_type()) !>
+            if exp.bool1 && value.rett.is_void_type() && !value.never_returns {
+                func.literal_rett_open = false
+                return value
+            }
+            if value.rett.is_void_type() && value.never_returns {
+                scope.did_return = true
+                return value
+            }
+            value.require_result() !>
+            value = value_try_remove_nullable(value, scope, ctx) !>
+            let pending = func.literal_returns
+            let has_pending_null = false
+            if isset(pending) {
+                each pending as prev : if prev.bool_val : has_pending_null = true
+            }
+            if has_pending_null && isset(pending) {
+                let target = value.rett.is_nullable_type() ? value.rett : value.rett.nullable()
+                func.rett = target
+                rett = target
+                value = value_make_nullable(value)
+                each pending as prev {
+                    if prev.bool_val {
+                        let nv = vgen_null(target)
+                        let prev_v = prev.value1
+                        nv.exp = isset(prev_v) ? prev_v.exp ?? prev.exp : prev.exp
+                        prev.value1 = nv
+                        prev.bool_val = false
+                    }
+                }
+            } else {
+                func.rett = value.rett
+                rett = value.rett
+            }
+            func.literal_rett_open = false
+            func.literal_rett_inferred = true
+            first = value
+        } else {
+            let pending = func.literal_returns
+            if isset(pending) && pending.length > 0 {
+                exp.error("Cannot mix 'return' without a value and 'return null' in the same closure")
+            }
+            func.literal_rett_open = false
+        }
     }
 
     if rett.is_void_type() {
@@ -783,9 +893,7 @@ fn value_from_return_exp(ctx: Context, scope: Scope, exp: Exp) Value !Error {
         if !isset(value_exp) {
             exp.error("Function must return a value of type matching the signature")
         }
-        let retv_ctx = ctx.with_suggested_type(rett)
-        // A global default is written like a store: a bare `{ ... }` is allowed
-        if isset(func.global_init) : retv_ctx = retv_ctx.for_direct_init()
+        let retv_ctx = ctx.with_suggested_type(rett).for_direct_init()
         let evaluated = first
         if isset(evaluated) : retv = evaluated
         else : retv = value_from_exp(value_exp, scope, retv_ctx) !>
@@ -795,6 +903,17 @@ fn value_from_return_exp(ctx: Context, scope: Scope, exp: Exp) Value !Error {
         if retv.rett.is_void_type() && retv.never_returns : return retv
         // Skip when returned type is still void (incomplete typing)
         if !retv.rett.is_void_type() {
+            if func.literal_rett_inferred && retv.rett.is_nullable_type() && !rett.is_nullable_type() {
+                rett = rett.nullable()
+                func.rett = rett
+                let prev_rets = func.literal_returns
+                if isset(prev_rets) {
+                    each prev_rets as prev {
+                        let pv = prev.value1
+                        if isset(pv) : prev.value1 = value_make_nullable(pv)
+                    }
+                }
+            }
             // A shared-receiver variant only exists because the receiver is
             // already shared, and its return type was widened to shared for the
             // same reason: what it hands back is reachable from that receiver.
@@ -829,7 +948,17 @@ fn value_from_return_exp(ctx: Context, scope: Scope, exp: Exp) Value !Error {
     }
 
     scope.did_return = true
-    return vgen_return(retv, b, exp)
+    let ret = vgen_return(retv, b, exp)
+    if func.literal_rett_inferred {
+        let rets = func.literal_returns
+        if !isset(rets) {
+            let list = Array[Value]{}
+            func.literal_returns = list
+            rets = list
+        }
+        rets.append(ret)
+    }
+    return ret
 }
 
 ////////////////////////////
@@ -966,6 +1095,10 @@ fn make_defer_closure(owner: Func, scope: Scope, deferred_exp: Exp, at: Exp) Val
 // Value scopes and assignment
 ////////////////////////////
 
+fn exp_is_bare_null(exp: Exp) bool {
+    return exp.type == EXP.value && exp.kind == VALUE_KIND.null.to(u8) && !isset(exp.get(VALUE_EXP.left))
+}
+
 // Return from a value scope: collect into vscope_returns / unify vscope_rett.
 fn value_from_vscope_return_exp(ctx: Context, scope: Scope, vscope: Scope, exp: Exp, value_exp: ?Exp) Value !Error {
     let b = ctx.build
@@ -974,6 +1107,15 @@ fn value_from_vscope_return_exp(ctx: Context, scope: Scope, vscope: Scope, exp: 
     }
     let returns = vscope.vscope_returns ?! exp.bug("Missing value scope return values")
     let known = vscope.vscope_rett
+    if !isset(known) && exp_is_bare_null(value_exp) {
+        let placeholder = vgen_null(type_void(b))
+        placeholder.exp = value_exp
+        scope.did_return = true
+        let ret = vgen_return(placeholder, b, exp)
+        ret.bool_val = true
+        returns.append(ret)
+        return ret
+    }
     let ret_ctx = ctx.without_suggested_type()
     if isset(known) : ret_ctx = ctx.with_suggested_type(known)
 
@@ -996,7 +1138,26 @@ fn value_from_vscope_return_exp(ctx: Context, scope: Scope, vscope: Scope, exp: 
         }
     } else {
         retv = value_try_remove_nullable(retv, scope, ctx) !>
-        vscope.vscope_rett = retv.rett
+        let has_pending_null = false
+        each returns as prev {
+            if prev.bool_val : has_pending_null = true
+        }
+        if has_pending_null {
+            let target = retv.rett.is_nullable_type() ? retv.rett : retv.rett.nullable()
+            vscope.vscope_rett = target
+            retv = value_make_nullable(retv)
+            each returns as prev {
+                if prev.bool_val {
+                    let nv = vgen_null(target)
+                    let prev_v = prev.value1
+                    nv.exp = isset(prev_v) ? prev_v.exp ?? prev.exp : prev.exp
+                    prev.value1 = nv
+                    prev.bool_val = false
+                }
+            }
+        } else {
+            vscope.vscope_rett = retv.rett
+        }
     }
     value_check_lock_escape(retv, vscope.parent, exp) !>
     scope.did_return = true
@@ -1374,7 +1535,7 @@ fn value_from_stmt_exp(ctx: Context, scope: Scope, exp: Exp) Value !Error {
     // Expression statement — the value itself (call, etc.); not wrapped
     let value_exp = exp.get(STMT_EXP.value)
     if !isset(value_exp) : exp.bug("statement is missing value")
-    return value_from_exp(value_exp, scope, ctx.without_suggested_type()) !>
+    return value_from_exp(value_exp, scope, ctx.for_stmt()) !>
 }
 
 ////////////////////////////
@@ -1694,7 +1855,8 @@ fn value_from_each_exp(ctx: Context, scope: Scope, state: ParseState, exp: Exp) 
         let name = names.get(i) ! exp.bug("Missing each variable name")
         let part = item_parts.get(i) ! exp.error("Missing value for variable '" + name + "'")
         let item_type = item_types.get(i) ! exp.bug("Missing each item type")
-        let decl = Decl.new(ctx.get_func() !>, item_type, false, name)
+        let is_discard = name == "_"
+        let decl = Decl.new(ctx.get_func() !>, item_type, false, is_discard ? null : name)
         decl.lock_scope = scope_find_lock(scope)
         // A struct element is read out of the storage by value unless borrowed
         if native && !is_borrow && item_type.is_inline_type() : decl.copied_element = true
@@ -1703,7 +1865,7 @@ fn value_from_each_exp(ctx: Context, scope: Scope, state: ParseState, exp: Exp) 
         bind_decls.append(decl)
         bind_inits.append(part)
         body_scope.add_decl(decl)
-        body_scope.set_idf(name, Idf.for_decl(decl))
+        if !is_discard : body_scope.set_idf(name, Idf.for_decl(decl))
         i++
     }
     // Positions a collection skips do not count: the index names 0, 1, 2, ... of what the
@@ -1717,12 +1879,14 @@ fn value_from_each_exp(ctx: Context, scope: Scope, state: ParseState, exp: Exp) 
     }
     if has_index_name {
         let index_name = names.get(names.length - 1) ! exp.bug("Missing each index name")
-        let index_user_decl = Decl.new(ctx.get_func() !>, index_type, false, index_name)
-        index_user_decl.exp = exp
-        bind_decls.append(index_user_decl)
-        bind_inits.append(vgen_decl(count_decl ?? index_decl))
-        body_scope.add_decl(index_user_decl)
-        body_scope.set_idf(index_name, Idf.for_decl(index_user_decl))
+        if index_name != "_" {
+            let index_user_decl = Decl.new(ctx.get_func() !>, index_type, false, index_name)
+            index_user_decl.exp = exp
+            bind_decls.append(index_user_decl)
+            bind_inits.append(vgen_decl(count_decl ?? index_decl))
+            body_scope.add_decl(index_user_decl)
+            body_scope.set_idf(index_name, Idf.for_decl(index_user_decl))
+        }
     }
     let bind_init = vgen_decl_initializers(bind_decls, bind_inits, b, exp)
 
@@ -1811,6 +1975,7 @@ fn value_from_each_range_exp(ctx: Context, scope: Scope, state: ParseState, exp:
     let bind_decls = Array[Decl]{}
     let bind_inits = Array[Value]{}
     each names as name, i {
+        if name == "_" : continue
         let decl = Decl.new(func, type, false, name)
         decl.exp = exp
         bind_decls.append(decl)

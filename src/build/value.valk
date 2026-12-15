@@ -167,9 +167,6 @@ class Value {
 
     fn require_result() !Error {
         if this.rett.is_void_type() && !this.never_returns && this.type != VAL.undefined {
-            if this.type == VAL.match {
-                this.error("A 'match' gives a value only with the type after its subject, like 'match x : String { ... }'")
-            }
             // `x ! { ... }` whose block carries on has no value on the error path
             let call = this.get_pre_value()
             if this.type == VAL.error_handler && this.op == ERRH_KIND.block.to(u8) && isset(call) && !call.rett.is_void_type() {
@@ -723,9 +720,24 @@ fn value_from_exp_inner(exp: Exp, scope: Scope, ctx: Context) Value !Error {
         if !isset(on_exp) || !isset(var_exp) : exp.bug("is_variant is missing an operand")
         let on = value_from_exp(on_exp, scope, ctx.without_suggested_type()) !>
         let on_nn = on.rett.get_non_nullable()
+        let enu = on_nn.get_enum()
+        if isset(enu) {
+            lsp_complete_enum(var_exp, enu) !>
+            let item = value_from_enum_item(enu, var_exp.str1, var_exp, scope, ctx) !>
+            if on.rett.is_nullable_type() && !value_stores_non_null(on, scope) {
+                let setup = Array[Value]{}
+                let cached = value_bind_once(on, ctx, exp, setup)
+                let check = vgen_isset_val(cached, type_bool(b))
+                let eq = value_compare_values(value_force_remove_nullable(cached), item, VALUE_OP.eq, scope, ctx, exp) !>
+                let both = vgen_op(check, eq, VALUE_OP.and, type_bool(b))
+                both.exp = exp
+                return setup.length > 0 ? vgen_scoped_value(setup, both, exp) : both
+            }
+            return value_compare_values(on, item, VALUE_OP.eq, scope, ctx, exp) !>
+        }
         let c = on_nn.kind == TYPE.union ? on_nn.get_class_or_null() : null
         if !isset(c) || !c.is_named_union {
-            on_exp.error("The left side of 'is .' must be a named union value")
+            on_exp.error("The left side of 'is .' must be a named union or enum value")
         }
         let vname = var_exp.str1
         let variant = c.get_union_variant(vname)
@@ -914,7 +926,7 @@ fn value_from_exp_inner(exp: Exp, scope: Scope, ctx: Context) Value !Error {
 
     if kind == VALUE_KIND.typehint_member {
         // `.name` names something of the type the value is expected to have: an enum member, a
-        // union variant, or a static function of a class
+        // union variant, or a static function of a class (including a unique union member)
         let suggested_type = ctx.suggested_type
         if isset(suggested_type) {
             let target = suggested_type.get_non_nullable()
@@ -935,6 +947,39 @@ fn value_from_exp_inner(exp: Exp, scope: Scope, ctx: Context) Value !Error {
                     let member = vgen_func(func)
                     member.exp = exp
                     return member
+                }
+            }
+            // Type union: `let v: Color | int = .red`
+            if target.kind == TYPE.union {
+                let members = target.get_members()
+                if isset(members) {
+                    let matched: ?Type = null
+                    let match_count: uint = 0
+                    each members as m {
+                        let mn = m.get_non_nullable()
+                        let me = mn.get_enum()
+                        if isset(me) && enum_has_item(me, exp.str1) {
+                            matched = mn
+                            match_count++
+                            continue
+                        }
+                        let mc = mn.get_class_or_null()
+                        if isset(mc) {
+                            if isset(mc.get_union_variant(exp.str1)) {
+                                matched = mn
+                                match_count++
+                                continue
+                            }
+                            let mf = mc.get_func(exp.str1)
+                            if isset(mf) && mf.is_static {
+                                matched = mn
+                                match_count++
+                            }
+                        }
+                    }
+                    if match_count == 1 && isset(matched) {
+                        return value_from_exp(exp, scope, ctx.with_suggested_type(matched)) !>
+                    }
                 }
             }
         }
@@ -1297,6 +1342,69 @@ fn type_expects_shared_closure(suggested: ?Type) bool {
     return false
 }
 
+// Count parameters declared in a function literal's `(...)` list.
+fn count_func_lit_args(args_exp: Exp) ?uint {
+    let p = body_parser(args_exp) ! return null
+    let count: uint = 0
+    let depth: uint = 0
+    let has_token = false
+    while true {
+        let t = p.tok(true, true) ! return null
+        if t == TOK.end : break
+        if t == TOK.comment : continue
+        if t == TOK.sign && p.word_is(")") && depth == 0 : break
+        if t == TOK.sign && (p.word_is("(") || p.word_is("[") || p.word_is("{")) {
+            depth++
+            has_token = true
+            continue
+        }
+        if t == TOK.sign && (p.word_is(")") || p.word_is("]") || p.word_is("}")) {
+            if depth > 0 : depth--
+            continue
+        }
+        if t == TOK.sign && p.word_is(",") && depth == 0 {
+            if has_token {
+                count++
+                has_token = false
+            }
+            continue
+        }
+        has_token = true
+    }
+    if has_token : count++
+    return count
+}
+
+fn type_expected_callable(suggested: ?Type, param_count: ?uint) ?Type {
+    let t = suggested ?! return null
+    let nn = t.get_non_nullable()
+    if nn.kind == TYPE.closure || nn.kind == TYPE.fnptr : return nn
+    if nn.kind == TYPE.union {
+        let members = nn.get_members() ?! return null
+        let matched: ?Type = null
+        let arity_matched: ?Type = null
+        let callable_count: uint = 0
+        let arity_count: uint = 0
+        each members as m {
+            let mn = m.get_non_nullable()
+            if mn.kind != TYPE.closure && mn.kind != TYPE.fnptr : continue
+            callable_count++
+            matched = mn
+            if isset(param_count) {
+                let margs = mn.get_args()
+                let mlen: uint = isset(margs) ? margs.length : 0
+                if mlen == param_count {
+                    arity_count++
+                    arity_matched = mn
+                }
+            }
+        }
+        if arity_count == 1 : return arity_matched
+        if callable_count == 1 : return matched
+    }
+    return null
+}
+
 fn value_from_func_lit_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
     let b = ctx.build
     let enclosing = ctx.get_func() !>
@@ -1318,23 +1426,26 @@ fn value_from_func_lit_exp(exp: Exp, scope: Scope, ctx: Context) Value !Error {
         error: exp.get(FUNC_LIT_EXP.error)
         body: exp.get(FUNC_LIT_EXP.body)
         is_literal: true
+        is_arrow_literal: exp.bool1
         is_shared: shared
     }
-    // The function type expected here gives the parameter types and return type the
-    // literal leaves out
-    if isset(suggested) {
-        let expected = suggested.get_non_nullable()
-        if expected.kind == TYPE.closure || expected.kind == TYPE.fnptr {
-            let known = Array[Type]{}
-            each expected.get_args() ?? Array[Type]{} as arg_type {
-                if type_has_placeholder(arg_type) : break
-                known.append(arg_type)
-            }
-            f.literal_arg_types = known
-            let expected_rett = expected.get_return_type()
-            if !expected_rett.is_void_type() && !type_has_placeholder(expected_rett) : f.literal_rett = expected_rett
-            else if type_has_placeholder(expected_rett) : f.literal_rett_open = true
+    // The function type expected here gives the parameter types, return type and
+    // error type the literal leaves out
+    let expected = type_expected_callable(suggested, count_func_lit_args(args_exp))
+    if isset(expected) {
+        let known = Array[Type]{}
+        each expected.get_args() ?? Array[Type]{} as arg_type {
+            known.append(arg_type)
         }
+        f.literal_arg_types = known
+        let expected_rett = expected.get_return_type()
+        if !expected_rett.is_void_type() && !type_has_placeholder(expected_rett) : f.literal_rett = expected_rett
+        else if type_has_placeholder(expected_rett) : f.literal_rett_open = true
+        let expected_err = expected.get_error_type()
+        if isset(expected_err) : f.literal_error_type = expected_err
+    } else if !isset(f.rett_exp) {
+        // Standalone closure without an explicit return type infers from its body
+        f.literal_rett_open = true
     }
     f.arg_scope.func = f
     f.info_used = enclosing.info_used
