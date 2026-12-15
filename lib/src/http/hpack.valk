@@ -1,12 +1,49 @@
 use mem
 
+value HPACK_KIND_UNCHECKED (0)
+value HPACK_KIND_REGULAR   (1)
+value HPACK_KIND_METHOD    (2)
+value HPACK_KIND_SCHEME    (3)
+value HPACK_KIND_PATH      (4)
+value HPACK_KIND_AUTHORITY (5)
+value HPACK_KIND_HOST      (6)
+value HPACK_KIND_CL        (7)
+value HPACK_KIND_INVALID   (8)
+
+global hpack_static_kinds: [u8 x 61] ({
+    // 1: :authority ""
+    0,
+    // 2..3: :method GET/POST
+    2, 2,
+    // 4..5: :path /, /index.html
+    4, 4,
+    // 6..7: :scheme http/https
+    3, 3,
+    // 8..14: :status (invalid in requests)
+    8, 8, 8, 8, 8, 8, 8,
+    // 15..27: regular headers
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 28: content-length
+    7,
+    // 29..37: regular headers
+    1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 38: host
+    6,
+    // 39..56: regular headers
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    // 57: transfer-encoding (forbidden in HTTP/2)
+    8,
+    // 58..61: user-agent, vary, via, www-authenticate
+    1, 1, 1, 1
+})
+
 struct HpackField {
     name: String
     value: String
     never_index: bool (false)
-    valid: bool (false)
+    kind: u8 (0)
 
-    fn size() uint { return this.name.bytes + this.value.bytes + 32 }
+    fn size() uint $inline { return this.name.bytes + this.value.bytes + 32 }
 }
 
 fn hpack_slice_int(bytes: local &[u8], pos: uint, prefix: uint) (uint, uint) !H2Error {
@@ -147,31 +184,31 @@ fn hpack_init_nibble_table() {
     hpack_nibble_ready = true
 }
 
-value HPACK_HUFF_CACHE_SLOTS (32)
+value HPACK_HUFF_CACHE_SLOTS (64)
 value HPACK_HUFF_CACHE_MAX_RAW (64)
-global hpack_huff_raw: [u8 x 2048] ({ 0 ... })
-global hpack_huff_len: [u8 x 32] ({ 0 ... })
-global hpack_huff_decoded: [String x 32] ({ "" ... })
+global hpack_huff_raw: [u8 x 4096] ({ 0 ... })
+global hpack_huff_len: [u8 x 64] ({ 0 ... })
+global hpack_huff_flags: [u8 x 64] ({ 0 ... })
+global hpack_huff_decoded: [String x 64] ({ "" ... })
 
-fn hpack_huffman_slice(bytes: local &[u8], limit: uint) String !H2Error {
+// Value flags cached alongside Huffman-decoded strings:
+// bit 0 (1): response_header_value_is_safe
+// bit 1 (2): safe + starts with '/' + contains no '#'
+// bit 2 (4): safe + no leading/trailing space or tab
+fn hpack_value_flags(s: String) u8 {
+    if !response_header_value_is_safe(s) : return 0
+    let flags: u8 = 1
+    let len = s.bytes
+    if len == 0 : return 5
+    if s[0] == '/' && !s.contains("#") : flags = flags | 2
+    let first = s[0]
+    let last = s[len - 1]
+    if first != ' ' && first != '\t' && last != ' ' && last != '\t' : flags = flags | 4
+    return flags
+}
+
+fn hpack_huffman_decode_slow(src: ptr, len: uint, limit: uint, cache_slot: uint) (String, u8) !H2Error $noinline {
     @unsafe
-    if bytes.length == 0 : return ""
-    let len = bytes.length
-    let src = bytes.data
-    let cache_slot: uint = HPACK_HUFF_CACHE_SLOTS
-    if len <= HPACK_HUFF_CACHE_MAX_RAW {
-        let h: uint = (len * 31) ^ (@ptrv(src, u8, 0).to(uint) * 17) ^ (@ptrv(src, u8, len - 1).to(uint) * 7) ^ (@ptrv(src, u8, len >> 1).to(uint) * 13)
-        let slot = h & (HPACK_HUFF_CACHE_SLOTS - 1)
-        cache_slot = slot
-        if hpack_huff_len[slot].to(uint) == len {
-            let cached_ptr = @ref(hpack_huff_raw[slot * HPACK_HUFF_CACHE_MAX_RAW]).@cast(ptr)
-            if mem.equals_bytes(cached_ptr, src, len) {
-                let s = hpack_huff_decoded[slot]
-                if s.bytes <= limit : return s
-                throw .limit
-            }
-        }
-    }
     if !hpack_nibble_ready : hpack_init_nibble_table()
     let cap = len * 2
     if cap < len || cap > limit : cap = limit
@@ -208,29 +245,242 @@ fn hpack_huffman_slice(bytes: local &[u8], limit: uint) String !H2Error {
     if node > 7 : throw .compression
     out.skip(out_len)
     let result = out.to_string()
+    let flags = hpack_value_flags(result)
     if cache_slot < HPACK_HUFF_CACHE_SLOTS {
         let cached_ptr = @ref(hpack_huff_raw[cache_slot * HPACK_HUFF_CACHE_MAX_RAW]).@cast(ptr)
         mem.copy_bytes(src, cached_ptr, len)
         hpack_huff_len[cache_slot] = len.to(u8)
+        hpack_huff_flags[cache_slot] = flags
         hpack_huff_decoded[cache_slot] = result
     }
-    return result
+    return (result, flags)
+}
+
+fn hpack_huff_hash(src: ptr, len: uint) uint $inline {
+    let h: uint = (len << 24)
+        ^ (@ptrv(src, u8, 0).to(uint) << 16)
+        ^ (@ptrv(src, u8, len - 1).to(uint) << 8)
+        ^ @ptrv(src, u8, len >> 1).to(uint)
+        ^ (@ptrv(src, u8, len >> 2).to(uint) << 12)
+        ^ (@ptrv(src, u8, (len * 3) >> 2).to(uint) << 4)
+    return ((h * 0x9e3779b97f4a7c15) >> 58) & (HPACK_HUFF_CACHE_SLOTS - 1)
+}
+
+fn hpack_huffman_slice_flags(bytes: local &[u8], limit: uint) (String, u8) !H2Error $inline {
+    @unsafe
+    let len = bytes.length
+    if len == 0 : return ("", 5)
+    let src = bytes.data
+    let cache_slot: uint = HPACK_HUFF_CACHE_SLOTS
+    if len <= HPACK_HUFF_CACHE_MAX_RAW {
+        let slot = hpack_huff_hash(src, len)
+        cache_slot = slot
+        if hpack_huff_len[slot].to(uint) == len {
+            let cached_ptr = @ref(hpack_huff_raw[slot * HPACK_HUFF_CACHE_MAX_RAW]).@cast(ptr)
+            if mem.equals_bytes(cached_ptr, src, len) {
+                let s = hpack_huff_decoded[slot]
+                if s.bytes <= limit : return (s, hpack_huff_flags[slot])
+                throw .limit
+            }
+        }
+    }
+    return hpack_huffman_decode_slow(src, len, limit, cache_slot) !>
+}
+
+fn hpack_huffman_slice(bytes: local &[u8], limit: uint) String !H2Error {
+    let s, _ = hpack_huffman_slice_flags(bytes, limit) !>
+    return s
 }
 
 fn hpack_huffman(bytes: String, limit: uint) String !H2Error {
     return hpack_huffman_slice(bytes, limit) !>
 }
 
-fn hpack_slice_str(bytes: local &[u8], pos: uint, limit: uint) (String, uint) !H2Error {
+fn hpack_slice_str_flags(bytes: local &[u8], pos: uint, limit: uint) (String, uint, u8) !H2Error $inline {
     if pos >= bytes.length : throw .compression
-    let huffman = (bytes.byte(pos) & 128) != 0
-    let length, next_pos = hpack_slice_int(bytes, pos, 7) !>
+    let first = bytes.byte(pos)
+    let huffman = (first & 128) != 0
+    let length: uint = (first & 127).to(uint)
+    let next_pos = pos + 1
+    if length == 127 {
+        let parsed, np = hpack_slice_int(bytes, pos, 7) !>
+        length = parsed
+        next_pos = np
+    }
     if length > bytes.length - next_pos : throw .compression
     if !huffman && length > limit : throw .limit
     let slice = bytes.view(next_pos, length)
     let end_pos = next_pos + length
-    if huffman : return (hpack_huffman_slice(slice, limit) !>, end_pos)
-    return (slice.to_string(), end_pos)
+    if huffman {
+        let s, flags = hpack_huffman_slice_flags(slice, limit) !>
+        return (s, end_pos, flags)
+    }
+    if length == 0 : return ("", end_pos, 5)
+    return (slice.to_string(), end_pos, 0)
+}
+
+fn hpack_slice_str(bytes: local &[u8], pos: uint, limit: uint) (String, uint) !H2Error {
+    let s, next_pos, _ = hpack_slice_str_flags(bytes, pos, limit) !>
+    return (s, next_pos)
+}
+
+fn hpack_parse_content_length(val: String) uint !H2Error {
+    if val.bytes == 0 : throw .protocol
+    let length: uint = 0
+    each val as byte {
+        if byte < '0' || byte > '9' : throw .protocol
+        if length > (~0).to(uint) / 10 : throw .protocol
+        length *= 10
+        length = length.checked_add((byte - '0').to(uint)) ! throw .protocol
+    }
+    return length
+}
+
+fn hpack_classify_request_field(name: String, value: String, val_flags: u8 (0)) u8 {
+    if name.bytes == 0 : return HPACK_KIND_INVALID
+    if name[0] == ':' {
+        if (val_flags & 1) == 0 && !response_header_value_is_safe(value) : return HPACK_KIND_INVALID
+        if name == ":method" : return response_header_name_is_safe(value) ? HPACK_KIND_METHOD : HPACK_KIND_INVALID
+        if name == ":scheme" : return (value == "http" || value == "https") ? HPACK_KIND_SCHEME : HPACK_KIND_INVALID
+        if name == ":path" {
+            if (val_flags & 2) != 0 : return HPACK_KIND_PATH
+            if value.starts_with("/") && !value.contains("#") : return HPACK_KIND_PATH
+            if value == "*" : return HPACK_KIND_UNCHECKED
+            return HPACK_KIND_INVALID
+        }
+        if name == ":authority" : return value.bytes > 0 ? HPACK_KIND_AUTHORITY : HPACK_KIND_UNCHECKED
+        return HPACK_KIND_INVALID
+    }
+    if !h2_header_name_is_valid(name) : return HPACK_KIND_INVALID
+    if (val_flags & 4) == 0 {
+        if (val_flags & 1) == 0 && !response_header_value_is_safe(value) : return HPACK_KIND_INVALID
+        if value.bytes > 0 {
+            let first = value[0]
+            let last = value[value.bytes - 1]
+            if first == ' ' || first == '\t' || last == ' ' || last == '\t' : return HPACK_KIND_INVALID
+        }
+    }
+    if name == "connection" || name == "proxy-connection" || name == "keep-alive"
+        || name == "transfer-encoding" || name == "upgrade" : return HPACK_KIND_INVALID
+    if name == "te" && value != "trailers" : return HPACK_KIND_INVALID
+    if name == "host" : return HPACK_KIND_HOST
+    if name == "content-length" : return HPACK_KIND_CL
+    return HPACK_KIND_REGULAR
+}
+
+fn hpack_classify_static_name(index: uint, value: String, val_flags: u8) u8 $inline {
+    if index == 4 || index == 5 {
+        if (val_flags & 2) != 0 : return HPACK_KIND_PATH
+        if (val_flags & 1) == 0 && !response_header_value_is_safe(value) : return HPACK_KIND_INVALID
+        if value.starts_with("/") && !value.contains("#") : return HPACK_KIND_PATH
+        if value == "*" : return HPACK_KIND_UNCHECKED
+        return HPACK_KIND_INVALID
+    }
+    if index == 1 {
+        if (val_flags & 1) == 0 && !response_header_value_is_safe(value) : return HPACK_KIND_INVALID
+        return value.bytes > 0 ? HPACK_KIND_AUTHORITY : HPACK_KIND_UNCHECKED
+    }
+    if index == 2 || index == 3 {
+        if (val_flags & 1) == 0 && !response_header_value_is_safe(value) : return HPACK_KIND_INVALID
+        return response_header_name_is_safe(value) ? HPACK_KIND_METHOD : HPACK_KIND_INVALID
+    }
+    if index == 6 || index == 7 {
+        if (val_flags & 1) == 0 && !response_header_value_is_safe(value) : return HPACK_KIND_INVALID
+        return (value == "http" || value == "https") ? HPACK_KIND_SCHEME : HPACK_KIND_INVALID
+    }
+    if index <= 14 || index == 57 : return HPACK_KIND_INVALID
+    if (val_flags & 4) == 0 {
+        if (val_flags & 1) == 0 && !response_header_value_is_safe(value) : return HPACK_KIND_INVALID
+        if value.bytes > 0 {
+            let first = value[0]
+            let last = value[value.bytes - 1]
+            if first == ' ' || first == '\t' || last == ' ' || last == '\t' : return HPACK_KIND_INVALID
+        }
+    }
+    if index == 28 : return HPACK_KIND_CL
+    if index == 38 : return HPACK_KIND_HOST
+    return HPACK_KIND_REGULAR
+}
+
+local struct H2FastRequest {
+    method: String ("")
+    target: String ("")
+    authority: String ("")
+    expected_length: ?uint (null)
+    reg_count: u8 (0)
+    reg0_name: String ("")
+    reg0_val: String ("")
+    reg1_name: String ("")
+    reg1_val: String ("")
+    overflow: ?Array[HpackField] (null)
+
+    fn add_regular(name: String, value: String, never_index: bool, kind: u8) $inline {
+        let c = this.reg_count
+        if c == 0 {
+            this.reg0_name = name
+            this.reg0_val = value
+            this.reg_count = 1
+            return
+        }
+        if c == 1 {
+            this.reg1_name = name
+            this.reg1_val = value
+            this.reg_count = 2
+            return
+        }
+        let ov = this.overflow
+        if !isset(ov) {
+            let list = Array[HpackField].new(6)
+            list.append(HpackField { name: this.reg0_name, value: this.reg0_val, kind: HPACK_KIND_REGULAR })
+            list.append(HpackField { name: this.reg1_name, value: this.reg1_val, kind: HPACK_KIND_REGULAR })
+            ov = list
+            this.overflow = list
+        }
+        ov.append(HpackField { name: name, value: value, never_index: never_index, kind: kind })
+        this.reg_count = 3
+    }
+
+    fn copy_fields_into(dst: Array[HpackField]) {
+        dst.clear()
+        let ov = this.overflow
+        if isset(ov) {
+            each ov as f : dst.append(f)
+            return
+        }
+        if this.reg_count >= 1 : dst.append(HpackField { name: this.reg0_name, value: this.reg0_val, kind: HPACK_KIND_REGULAR })
+        if this.reg_count >= 2 : dst.append(HpackField { name: this.reg1_name, value: this.reg1_val, kind: HPACK_KIND_REGULAR })
+    }
+
+    fn to_fields() Array[HpackField] {
+        let ov = this.overflow
+        if isset(ov) : return ov
+        let list = Array[HpackField].new(this.reg_count.to(uint))
+        if this.reg_count >= 1 : list.append(HpackField { name: this.reg0_name, value: this.reg0_val, kind: HPACK_KIND_REGULAR })
+        if this.reg_count >= 2 : list.append(HpackField { name: this.reg1_name, value: this.reg1_val, kind: HPACK_KIND_REGULAR })
+        return list
+    }
+
+    fn accept_encoding_flags() u8 $inline {
+        let c = this.reg_count
+        if c == 0 : return 0
+        if c <= 2 {
+            let ae = ""
+            if this.reg0_name.bytes == 15 && this.reg0_name == "accept-encoding" : ae = this.reg0_val
+            else if c == 2 && this.reg1_name.bytes == 15 && this.reg1_name == "accept-encoding" : ae = this.reg1_val
+            else : return 0
+            if ae.bytes == 0 : return 0
+            if request_accepts_zstd(ae) : return 2
+            if request_accepts_gzip(ae) : return 1
+            return 0
+        }
+        let ov = this.overflow
+        if !isset(ov) : return 0
+        let found = find_h2_header_view(ov, "accept-encoding") ?? ""
+        if found.length == 0 : return 0
+        if request_accepts_zstd(found) : return 2
+        if request_accepts_gzip(found) : return 1
+        return 0
+    }
 }
 
 class HpackDecoder {
@@ -252,10 +502,7 @@ class HpackDecoder {
     fn lookup(index: uint) HpackField !H2Error {
         if index == 0 : throw .compression
         if index <= 61 {
-            // Static regular headers (15..61 except 28 content-length and 38 host) are
-            // compile-time valid lowercase RFC 7541 entries and need no per-request rescan.
-            let valid = index >= 15 && index != 28 && index != 38
-            return HpackField { name: hpack_names[index - 1], value: hpack_values[index - 1], valid: valid }
+            return HpackField { name: hpack_names[index - 1], value: hpack_values[index - 1], kind: hpack_static_kinds[index - 1] }
         }
         return this.entries.get(index - 62) ! throw .compression
     }
@@ -267,16 +514,20 @@ class HpackDecoder {
         }
     }
 
-    fn insert(field: HpackField) {
-        let size = field.size()
+    fn insert_classified(name: String, value: String, kind: u8) {
+        let size = name.bytes + value.bytes + 32
         if size > this.capacity {
             this.evict(0)
             return
         }
         this.evict(this.capacity - size)
-        let valid = !field.name.starts_with(":") && h2_regular_field(field) && field.name != "host" && field.name != "content-length"
-        this.entries.push_front(HpackField { name: field.name, value: field.value, valid: valid })
+        this.entries.push_front(HpackField { name: name, value: value, kind: kind })
         this.size += size
+    }
+
+    fn insert(field: HpackField) {
+        let kind = hpack_classify_request_field(field.name, field.value)
+        this.insert_classified(field.name, field.value, kind)
     }
 
     fn decode(block: String) Array[HpackField] !H2Error {
@@ -309,8 +560,14 @@ class HpackDecoder {
             fields_started = true
             let field: HpackField = @undefined
             if (first & 128) != 0 {
-                let index, next_pos = hpack_slice_int(block, pos, 7) !>
-                pos = next_pos
+                let index: uint = (first & 127).to(uint)
+                if index < 127 {
+                    pos++
+                } else {
+                    let parsed, next_pos = hpack_slice_int(block, pos, 7) !>
+                    index = parsed
+                    pos = next_pos
+                }
                 field = this.lookup(index) !>
             } else {
                 let indexed = (first & 64) != 0
@@ -336,6 +593,619 @@ class HpackDecoder {
         if this.capacity > this.required_capacity : throw .compression
         this.required_capacity = 0xffffffff
         this.failed = false
+    }
+
+    // Decodes an HTTP/2 request header block directly into `stream` in a single pass,
+    // validating pseudo-headers and regular headers while storing only regular headers in `stream.fields`.
+    // Throws on HPACK compression/limit errors (connection errors); returns false on HTTP/2 header validation errors (stream error).
+    fn decode_request_into(block: local &[u8], stream: H2Stream) bool !H2Error {
+        if this.failed : throw .compression
+        this.failed = true
+        if block.length > this.max_block_size : throw .limit
+        let pos: uint = 0
+        let len = block.length
+        let size: uint = 0
+        let fields_started = false
+        let method = ""
+        let path = ""
+        let authority = ""
+        let seen: u8 = 0
+        let regular = false
+        let path_star = false
+        let request_valid = true
+        let host: ?String = null
+        let expected_length: ?uint = null
+        let fields = stream.fields
+        while pos < len {
+            let first = block.byte(pos)
+            if (first & 224) == 32 {
+                if fields_started : throw .compression
+                let capacity, next_pos = hpack_slice_int(block, pos, 5) !>
+                pos = next_pos
+                if capacity > this.allowed_capacity || capacity > this.required_capacity : throw .compression
+                this.capacity = capacity
+                this.required_capacity = 0xffffffff
+                this.evict(capacity)
+                continue
+            }
+            if this.capacity > this.required_capacity : throw .compression
+            fields_started = true
+            let name = ""
+            let value = ""
+            let kind: u8 = HPACK_KIND_UNCHECKED
+            let never_index = false
+            if (first & 128) != 0 {
+                let index: uint = (first & 127).to(uint)
+                if index < 127 {
+                    pos++
+                } else {
+                    let parsed, next_pos = hpack_slice_int(block, pos, 7) !>
+                    index = parsed
+                    pos = next_pos
+                }
+                if index == 0 : throw .compression
+                if index <= 61 {
+                    let si = index - 1
+                    name = hpack_names[si]
+                    value = hpack_values[si]
+                    kind = hpack_static_kinds[si]
+                } else {
+                    let entry = this.entries.get(index - 62) ! throw .compression
+                    name = entry.name
+                    value = entry.value
+                    kind = entry.kind
+                }
+            } else {
+                let indexed = (first & 64) != 0
+                let index: uint = 0
+                if indexed {
+                    let v = (first & 63).to(uint)
+                    if v < 63 {
+                        index = v
+                        pos++
+                    } else {
+                        let parsed, next_pos = hpack_slice_int(block, pos, 6) !>
+                        index = parsed
+                        pos = next_pos
+                    }
+                } else {
+                    never_index = (first & 16) != 0
+                    let v = (first & 15).to(uint)
+                    if v < 15 {
+                        index = v
+                        pos++
+                    } else {
+                        let parsed, next_pos = hpack_slice_int(block, pos, 4) !>
+                        index = parsed
+                        pos = next_pos
+                    }
+                }
+                let val_flags: u8 = 0
+                if index == 0 {
+                    let parsed_name, after_name, _ = hpack_slice_str_flags(block, pos, this.max_header_size) !>
+                    name = parsed_name
+                    pos = after_name
+                    let parsed_val, after_val, vf = hpack_slice_str_flags(block, pos, this.max_header_size) !>
+                    value = parsed_val
+                    pos = after_val
+                    val_flags = vf
+                    kind = hpack_classify_request_field(name, value, val_flags)
+                } else if index <= 61 {
+                    name = hpack_names[index - 1]
+                    let parsed_val, after_val, vf = hpack_slice_str_flags(block, pos, this.max_header_size) !>
+                    value = parsed_val
+                    pos = after_val
+                    val_flags = vf
+                    kind = hpack_classify_static_name(index, value, val_flags)
+                } else {
+                    let entry = this.entries.get(index - 62) ! throw .compression
+                    name = entry.name
+                    let parsed_val, after_val, vf = hpack_slice_str_flags(block, pos, this.max_header_size) !>
+                    value = parsed_val
+                    pos = after_val
+                    val_flags = vf
+                    kind = hpack_classify_request_field(name, value, val_flags)
+                }
+                if indexed : this.insert_classified(name, value, kind)
+            }
+            let fsize = name.bytes + value.bytes + 32
+            if size > this.max_header_size || fsize > this.max_header_size - size : throw .limit
+            size += fsize
+            if !request_valid : continue
+            if kind == HPACK_KIND_PATH {
+                if regular || (seen & 4) != 0 {
+                    request_valid = false
+                } else {
+                    seen = seen | 4
+                    path = value
+                }
+            } else if kind == HPACK_KIND_METHOD {
+                if regular || (seen & 1) != 0 {
+                    request_valid = false
+                } else {
+                    seen = seen | 1
+                    method = value
+                }
+            } else if kind == HPACK_KIND_SCHEME {
+                if regular || (seen & 2) != 0 {
+                    request_valid = false
+                } else {
+                    seen = seen | 2
+                }
+            } else if kind == HPACK_KIND_AUTHORITY {
+                if regular || (seen & 8) != 0 {
+                    request_valid = false
+                } else {
+                    seen = seen | 8
+                    authority = value
+                }
+            } else if kind == HPACK_KIND_REGULAR {
+                regular = true
+                fields.append(HpackField { name: name, value: value, never_index: never_index, kind: HPACK_KIND_REGULAR })
+            } else if kind == HPACK_KIND_HOST {
+                regular = true
+                if isset(host) {
+                    request_valid = false
+                } else {
+                    host = value
+                    fields.append(HpackField { name: name, value: value, never_index: never_index, kind: HPACK_KIND_HOST })
+                }
+            } else if kind == HPACK_KIND_CL {
+                regular = true
+                if isset(expected_length) {
+                    request_valid = false
+                } else {
+                    let parsed_cl = hpack_parse_content_length(value) ! {
+                        request_valid = false
+                        continue
+                    }
+                    expected_length = parsed_cl
+                    fields.append(HpackField { name: name, value: value, never_index: never_index, kind: HPACK_KIND_CL })
+                }
+            } else if kind == HPACK_KIND_UNCHECKED {
+                // Only valid unchecked cases: empty `:authority` or `:path "*"`
+                if regular {
+                    request_valid = false
+                } else if name == ":authority" {
+                    if (seen & 8) != 0 : request_valid = false
+                    else : seen = seen | 8
+                } else if name == ":path" && value == "*" {
+                    if (seen & 4) != 0 {
+                        request_valid = false
+                    } else {
+                        seen = seen | 4
+                        path = value
+                        path_star = true
+                    }
+                } else {
+                    request_valid = false
+                }
+            } else {
+                request_valid = false
+            }
+        }
+        if this.capacity > this.required_capacity : throw .compression
+        this.required_capacity = 0xffffffff
+        this.failed = false
+        if !request_valid : return false
+        if (seen & 1) == 0 : return false
+        if isset(host) && authority.bytes > 0 && host != authority : return false
+        if method == "CONNECT" {
+            if authority.bytes == 0 || (seen & 6) != 0 : return false
+        } else {
+            if (seen & 6) != 6 : return false
+            if path_star && method != "OPTIONS" : return false
+            if authority.bytes == 0 && (!isset(host) || host.bytes == 0) : return false
+        }
+        stream.method = method
+        stream.target = path
+        stream.authority = authority
+        stream.expected_length = expected_length
+        return true
+    }
+
+    // Tiny-frame fast path for steady-state requests (single-byte indexed headers + Huffman-cached literal :path).
+    // Never mutates dynamic table state, so any non-fast byte cleanly restarts in `decode_fast_request_slow`.
+    fn decode_fast_request(block: local &[u8], out: mut &H2FastRequest) bool !H2Error {
+        if this.failed : throw .compression
+        let len = block.length
+        if len > this.max_block_size : throw .limit
+        if this.capacity > this.required_capacity : return this.decode_fast_request_slow(block, out) !>
+        let max_hdr = this.max_header_size
+        let pos: uint = 0
+        let size: uint = 0
+        let seen: u8 = 0
+        let regular = false
+        let data = block.data
+        let entries = this.entries
+        let elen = entries.length
+        while pos < len {
+            let first = @ptrv(data, u8, pos)
+            if (first & 128) != 0 {
+                if first == 0x82 {
+                    pos++
+                    if regular || (seen & 1) != 0 : break
+                    size += 42
+                    if size > max_hdr : throw .limit
+                    seen = seen | 1
+                    out.method = "GET"
+                    continue
+                }
+                if first == 0x86 {
+                    pos++
+                    if regular || (seen & 2) != 0 : break
+                    size += 43
+                    if size > max_hdr : throw .limit
+                    seen = seen | 2
+                    continue
+                }
+                if first == 0x87 {
+                    pos++
+                    if regular || (seen & 2) != 0 : break
+                    size += 44
+                    if size > max_hdr : throw .limit
+                    seen = seen | 2
+                    continue
+                }
+                if first == 0x83 {
+                    pos++
+                    if regular || (seen & 1) != 0 : break
+                    size += 43
+                    if size > max_hdr : throw .limit
+                    seen = seen | 1
+                    out.method = "POST"
+                    continue
+                }
+                if first >= 0xbe && first < 0xff {
+                    let di = (first - 0xbe).to(uint)
+                    if di >= elen : break
+                    pos++
+                    let entry = entries.get(di) ! break
+                    let fsize = entry.name.bytes + entry.value.bytes + 32
+                    if fsize > max_hdr - size : throw .limit
+                    size += fsize
+                    let kind = entry.kind
+                    if kind == HPACK_KIND_PATH {
+                        if regular || (seen & 4) != 0 : break
+                        seen = seen | 4
+                        out.target = entry.value
+                        continue
+                    }
+                    if kind == HPACK_KIND_AUTHORITY {
+                        if regular || (seen & 8) != 0 : break
+                        seen = seen | 8
+                        out.authority = entry.value
+                        continue
+                    }
+                    if kind == HPACK_KIND_REGULAR {
+                        regular = true
+                        out.add_regular(entry.name, entry.value, false, HPACK_KIND_REGULAR)
+                        continue
+                    }
+                    break
+                }
+                if first == 0x84 {
+                    pos++
+                    if regular || (seen & 4) != 0 : break
+                    size += 38
+                    if size > max_hdr : throw .limit
+                    seen = seen | 4
+                    out.target = "/"
+                    continue
+                }
+                break
+            }
+            // Literal without indexing for static `:path` (0x04) with Huffman-cached value
+            if first == 0x04 && !regular && (seen & 4) == 0 && pos + 2 < len {
+                let lb = @ptrv(data, u8, pos + 1)
+                if (lb & 128) != 0 {
+                    let slen = (lb & 127).to(uint)
+                    if slen > 0 && slen <= HPACK_HUFF_CACHE_MAX_RAW && pos + 2 + slen <= len {
+                        @unsafe
+                        let src = data.@offset(pos + 2)
+                        let slot = hpack_huff_hash(src, slen)
+                        if hpack_huff_len[slot].to(uint) == slen && (hpack_huff_flags[slot] & 2) != 0 {
+                            let cached_ptr = @ref(hpack_huff_raw[slot * HPACK_HUFF_CACHE_MAX_RAW]).@cast(ptr)
+                            if mem.equals_bytes(cached_ptr, src, slen) {
+                                let s = hpack_huff_decoded[slot]
+                                let fsize = 37 + s.bytes
+                                if fsize > max_hdr - size : throw .limit
+                                size += fsize
+                                seen = seen | 4
+                                out.target = s
+                                pos += 2 + slen
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            break
+        }
+        if pos == len && seen == 15 {
+            this.required_capacity = 0xffffffff
+            return true
+        }
+        // Reset stack output and run full spec-compliant slow decoder from pos = 0
+        out.method = ""
+        out.target = ""
+        out.authority = ""
+        out.expected_length = null
+        out.reg_count = 0
+        out.overflow = null
+        return this.decode_fast_request_slow(block, out) !>
+    }
+
+    fn decode_fast_request_slow(block: local &[u8], out: mut &H2FastRequest) bool !H2Error $noinline {
+        if this.failed : throw .compression
+        this.failed = true
+        let len = block.length
+        if len > this.max_block_size : throw .limit
+        let max_hdr = this.max_header_size
+        let need_resize = this.capacity > this.required_capacity
+        let pos: uint = 0
+        let size: uint = 0
+        let fields_started = false
+        let method = ""
+        let path = ""
+        let authority = ""
+        let seen: u8 = 0
+        let regular = false
+        let path_star = false
+        let request_valid = true
+        let host: ?String = null
+        let expected_length: ?uint = null
+        let data = block.data
+        while pos < len {
+            let first = @ptrv(data, u8, pos)
+            if (first & 128) != 0 {
+                if need_resize : throw .compression
+                fields_started = true
+                // Fast shortcuts for the 4 universal static pseudo-headers
+                if first == 0x82 {
+                    pos++
+                    if size > max_hdr || 42 > max_hdr - size : throw .limit
+                    size += 42
+                    if regular || (seen & 1) != 0 : request_valid = false
+                    else { seen = seen | 1; method = "GET" }
+                    continue
+                }
+                if first == 0x86 {
+                    pos++
+                    if size > max_hdr || 43 > max_hdr - size : throw .limit
+                    size += 43
+                    if regular || (seen & 2) != 0 : request_valid = false
+                    else : seen = seen | 2
+                    continue
+                }
+                if first == 0x87 {
+                    pos++
+                    if size > max_hdr || 44 > max_hdr - size : throw .limit
+                    size += 44
+                    if regular || (seen & 2) != 0 : request_valid = false
+                    else : seen = seen | 2
+                    continue
+                }
+                if first == 0x83 {
+                    pos++
+                    if size > max_hdr || 43 > max_hdr - size : throw .limit
+                    size += 43
+                    if regular || (seen & 1) != 0 : request_valid = false
+                    else { seen = seen | 1; method = "POST" }
+                    continue
+                }
+                let index: uint = (first & 127).to(uint)
+                if index < 127 {
+                    pos++
+                } else {
+                    let parsed, next_pos = hpack_slice_int(block, pos, 7) !>
+                    index = parsed
+                    pos = next_pos
+                }
+                if index == 0 : throw .compression
+                let name = ""
+                let value = ""
+                let kind: u8 = HPACK_KIND_UNCHECKED
+                if index <= 61 {
+                    let si = index - 1
+                    name = hpack_names[si]
+                    value = hpack_values[si]
+                    kind = hpack_static_kinds[si]
+                } else {
+                    let entry = this.entries.get(index - 62) ! throw .compression
+                    name = entry.name
+                    value = entry.value
+                    kind = entry.kind
+                }
+                let fsize = name.bytes + value.bytes + 32
+                if size > max_hdr || fsize > max_hdr - size : throw .limit
+                size += fsize
+                if !request_valid : continue
+                if kind == HPACK_KIND_PATH {
+                    if regular || (seen & 4) != 0 : request_valid = false
+                    else { seen = seen | 4; path = value }
+                } else if kind == HPACK_KIND_AUTHORITY {
+                    if regular || (seen & 8) != 0 : request_valid = false
+                    else { seen = seen | 8; authority = value }
+                } else if kind == HPACK_KIND_REGULAR {
+                    regular = true
+                    out.add_regular(name, value, false, HPACK_KIND_REGULAR)
+                } else if kind == HPACK_KIND_METHOD {
+                    if regular || (seen & 1) != 0 : request_valid = false
+                    else { seen = seen | 1; method = value }
+                } else if kind == HPACK_KIND_SCHEME {
+                    if regular || (seen & 2) != 0 : request_valid = false
+                    else : seen = seen | 2
+                } else if kind == HPACK_KIND_HOST {
+                    regular = true
+                    if isset(host) : request_valid = false
+                    else {
+                        host = value
+                        out.add_regular(name, value, false, HPACK_KIND_HOST)
+                    }
+                } else if kind == HPACK_KIND_CL {
+                    regular = true
+                    if isset(expected_length) : request_valid = false
+                    else {
+                        let parsed_cl = hpack_parse_content_length(value) ! {
+                            request_valid = false
+                            continue
+                        }
+                        expected_length = parsed_cl
+                        out.add_regular(name, value, false, HPACK_KIND_CL)
+                    }
+                } else if kind == HPACK_KIND_UNCHECKED {
+                    if regular {
+                        request_valid = false
+                    } else if name == ":authority" {
+                        if (seen & 8) != 0 : request_valid = false
+                        else : seen = seen | 8
+                    } else if name == ":path" && value == "*" {
+                        if (seen & 4) != 0 : request_valid = false
+                        else { seen = seen | 4; path = value; path_star = true }
+                    } else {
+                        request_valid = false
+                    }
+                } else {
+                    request_valid = false
+                }
+                continue
+            }
+            if (first & 224) == 32 {
+                if fields_started : throw .compression
+                let capacity, next_pos = hpack_slice_int(block, pos, 5) !>
+                pos = next_pos
+                if capacity > this.allowed_capacity || capacity > this.required_capacity : throw .compression
+                this.capacity = capacity
+                this.required_capacity = 0xffffffff
+                need_resize = false
+                this.evict(capacity)
+                continue
+            }
+            if need_resize : throw .compression
+            fields_started = true
+            let indexed = (first & 64) != 0
+            let never_index = false
+            let index: uint = 0
+            if indexed {
+                let v = (first & 63).to(uint)
+                if v < 63 {
+                    index = v
+                    pos++
+                } else {
+                    let parsed, next_pos = hpack_slice_int(block, pos, 6) !>
+                    index = parsed
+                    pos = next_pos
+                }
+            } else {
+                never_index = (first & 16) != 0
+                let v = (first & 15).to(uint)
+                if v < 15 {
+                    index = v
+                    pos++
+                } else {
+                    let parsed, next_pos = hpack_slice_int(block, pos, 4) !>
+                    index = parsed
+                    pos = next_pos
+                }
+            }
+            let name = ""
+            let value = ""
+            let kind: u8 = HPACK_KIND_UNCHECKED
+            if index == 0 {
+                let parsed_name, after_name, _ = hpack_slice_str_flags(block, pos, max_hdr) !>
+                name = parsed_name
+                pos = after_name
+                let parsed_val, after_val, vf = hpack_slice_str_flags(block, pos, max_hdr) !>
+                value = parsed_val
+                pos = after_val
+                kind = hpack_classify_request_field(name, value, vf)
+            } else if index <= 61 {
+                name = hpack_names[index - 1]
+                let parsed_val, after_val, vf = hpack_slice_str_flags(block, pos, max_hdr) !>
+                value = parsed_val
+                pos = after_val
+                kind = hpack_classify_static_name(index, value, vf)
+            } else {
+                let entry = this.entries.get(index - 62) ! throw .compression
+                name = entry.name
+                let parsed_val, after_val, vf = hpack_slice_str_flags(block, pos, max_hdr) !>
+                value = parsed_val
+                pos = after_val
+                kind = hpack_classify_request_field(name, value, vf)
+            }
+            if indexed : this.insert_classified(name, value, kind)
+            let fsize = name.bytes + value.bytes + 32
+            if size > max_hdr || fsize > max_hdr - size : throw .limit
+            size += fsize
+            if !request_valid : continue
+            if kind == HPACK_KIND_PATH {
+                if regular || (seen & 4) != 0 : request_valid = false
+                else { seen = seen | 4; path = value }
+            } else if kind == HPACK_KIND_AUTHORITY {
+                if regular || (seen & 8) != 0 : request_valid = false
+                else { seen = seen | 8; authority = value }
+            } else if kind == HPACK_KIND_REGULAR {
+                regular = true
+                out.add_regular(name, value, never_index, HPACK_KIND_REGULAR)
+            } else if kind == HPACK_KIND_METHOD {
+                if regular || (seen & 1) != 0 : request_valid = false
+                else { seen = seen | 1; method = value }
+            } else if kind == HPACK_KIND_SCHEME {
+                if regular || (seen & 2) != 0 : request_valid = false
+                else : seen = seen | 2
+            } else if kind == HPACK_KIND_HOST {
+                regular = true
+                if isset(host) : request_valid = false
+                else {
+                    host = value
+                    out.add_regular(name, value, never_index, HPACK_KIND_HOST)
+                }
+            } else if kind == HPACK_KIND_CL {
+                regular = true
+                if isset(expected_length) : request_valid = false
+                else {
+                    let parsed_cl = hpack_parse_content_length(value) ! {
+                        request_valid = false
+                        continue
+                    }
+                    expected_length = parsed_cl
+                    out.add_regular(name, value, never_index, HPACK_KIND_CL)
+                }
+            } else if kind == HPACK_KIND_UNCHECKED {
+                if regular {
+                    request_valid = false
+                } else if name == ":authority" {
+                    if (seen & 8) != 0 : request_valid = false
+                    else : seen = seen | 8
+                } else if name == ":path" && value == "*" {
+                    if (seen & 4) != 0 : request_valid = false
+                    else { seen = seen | 4; path = value; path_star = true }
+                } else {
+                    request_valid = false
+                }
+            } else {
+                request_valid = false
+            }
+        }
+        if need_resize : throw .compression
+        this.required_capacity = 0xffffffff
+        this.failed = false
+        if !request_valid : return false
+        if (seen & 1) == 0 : return false
+        if isset(host) && authority.bytes > 0 && host != authority : return false
+        if method == "CONNECT" {
+            if authority.bytes == 0 || (seen & 6) != 0 : return false
+        } else {
+            if (seen & 6) != 6 : return false
+            if path_star && method != "OPTIONS" : return false
+            if authority.bytes == 0 && (!isset(host) || host.bytes == 0) : return false
+        }
+        out.method = method
+        out.target = path
+        out.authority = authority
+        out.expected_length = expected_length
+        return true
     }
 }
 

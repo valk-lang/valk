@@ -4,6 +4,18 @@ class HpackEncoder {
     capacity: uint (4096)
     pending_min: uint (4096)
     changed: bool (false)
+    insert_seq: uint (0)
+    // O(1) dynamic-table sequence caches for the 7 indexable header kinds
+    ct_val: String ("")
+    ct_seq: uint (0)
+    alt_val: String ("")
+    alt_seq: uint (0)
+    ce_val: String ("")
+    ce_seq: uint (0)
+    vary_seq: uint (0)
+    ar_seq: uint (0)
+    grpc_ok_seq: uint (0)
+    small_cl_seq: [u32 x 64] ({ 0 ... })
 
     fn set_limit(limit: uint) {
         if limit > 4096 : limit = 4096
@@ -21,6 +33,260 @@ class HpackEncoder {
         }
     }
 
+    fn write_indexed(out: ByteBuffer, idx: uint) $inline {
+        if idx < 127 {
+            out.write_byte((128 | idx).to(u8))
+            return
+        }
+        hpack_write_integer(out, idx, 7, 128)
+    }
+
+    fn seq_to_index(seq: uint) uint $inline {
+        if seq == 0 : return 0
+        let age = this.insert_seq - seq
+        if age < this.entries.length : return age + 62
+        return 0
+    }
+
+    fn insert_entry(name: String, value: String, fsize: uint) uint {
+        this.evict(this.capacity - fsize)
+        this.entries.push_front(HpackField { name: name, value: value })
+        this.size += fsize
+        this.insert_seq++
+        return this.insert_seq
+    }
+
+    fn encode_indexable_slow(name_index: uint, name: String, value: String, out: ByteBuffer) uint $noinline {
+        each this.entries as entry, index {
+            if entry.name == name && entry.value == value {
+                this.write_indexed(out, index + 62)
+                return this.insert_seq - index
+            }
+        }
+        let fsize = name.bytes + value.bytes + 32
+        let insert = fsize <= this.capacity
+        hpack_write_integer(out, name_index, insert ? 6 : 4, insert ? 64 : 0)
+        if name_index == 0 {
+            hpack_write_integer(out, name.bytes, 7, 0)
+            out.write(name)
+        }
+        hpack_write_integer(out, value.bytes, 7, 0)
+        out.write(value)
+        if insert : return this.insert_entry(name, value, fsize)
+        return 0
+    }
+
+    fn encode_ct(ct: String, out: ByteBuffer) $inline {
+        if this.ct_seq != 0 && (this.ct_val.data == ct.data || this.ct_val == ct) {
+            let idx = this.seq_to_index(this.ct_seq)
+            if idx != 0 {
+                this.write_indexed(out, idx)
+                return
+            }
+        }
+        let seq = this.encode_indexable_slow(31, "content-type", ct, out)
+        if seq != 0 {
+            this.ct_val = ct
+            this.ct_seq = seq
+        }
+    }
+
+    fn encode_alt_svc(alt: String, out: ByteBuffer) $inline {
+        if this.alt_seq != 0 && (this.alt_val.data == alt.data || this.alt_val == alt) {
+            let idx = this.seq_to_index(this.alt_seq)
+            if idx != 0 {
+                this.write_indexed(out, idx)
+                return
+            }
+        }
+        let seq = this.encode_indexable_slow(0, "alt-svc", alt, out)
+        if seq != 0 {
+            this.alt_val = alt
+            this.alt_seq = seq
+        }
+    }
+
+    fn encode_vary_ae(out: ByteBuffer) $inline {
+        let idx = this.seq_to_index(this.vary_seq)
+        if idx != 0 {
+            this.write_indexed(out, idx)
+            return
+        }
+        let seq = this.encode_indexable_slow(59, "vary", "Accept-Encoding", out)
+        if seq != 0 : this.vary_seq = seq
+    }
+
+    fn encode_small_cl(n: uint, out: ByteBuffer) $inline {
+        let cached = this.small_cl_seq[n].to(uint)
+        if cached != 0 && this.insert_seq < 0xffffffff {
+            let idx = this.seq_to_index(cached)
+            if idx != 0 {
+                this.write_indexed(out, idx)
+                return
+            }
+        }
+        let seq = this.encode_indexable_slow(28, "content-length", h2_small_ints[n], out)
+        if seq != 0 && seq < 0xffffffff : this.small_cl_seq[n] = seq.to(u32)
+    }
+
+    fn encode_simple_into(status: u16, ct: String, alt_svc: String, add_vary: bool, cl: ?uint, max_size: uint, out: ByteBuffer) !H2Error {
+        // Compute exact RFC 7541 header list size before mutating compression state.
+        let total: uint = 42 // ":status" (7) + 3 + 32
+        if add_vary : total += 51 // "vary" (4) + "Accept-Encoding" (15) + 32
+        if ct.bytes > 0 : total += 44 + ct.bytes
+        if alt_svc.bytes > 0 : total += 39 + alt_svc.bytes
+        if isset(cl) : total += 46 + hpack_uint_digits(cl)
+        if total > max_size : throw .limit
+
+        // Ultra-fast path: steady-state 200 OK where all headers hit single-byte dynamic indices
+        if !this.changed && status == 200 && !add_vary && isset(cl) && cl < 64 && out.size - out.length >= 4 {
+            let elen = this.entries.length
+            let iseq = this.insert_seq
+            let ct_idx: uint = 0
+            let ct_ok = ct.bytes == 0
+            if !ct_ok && this.ct_seq != 0 && (this.ct_val.data == ct.data || this.ct_val == ct) {
+                let age = iseq - this.ct_seq
+                if age < elen && age + 62 < 127 {
+                    ct_idx = age + 62
+                    ct_ok = true
+                }
+            }
+            let alt_idx: uint = 0
+            let alt_ok = alt_svc.bytes == 0
+            if ct_ok && !alt_ok && this.alt_seq != 0 && (this.alt_val.data == alt_svc.data || this.alt_val == alt_svc) {
+                let age = iseq - this.alt_seq
+                if age < elen && age + 62 < 127 {
+                    alt_idx = age + 62
+                    alt_ok = true
+                }
+            }
+            if ct_ok && alt_ok && iseq < 0xffffffff {
+                let cl_n = cl ?? 0
+                let cseq = this.small_cl_seq[cl_n].to(uint)
+                if cseq != 0 {
+                    let age = iseq - cseq
+                    if age < elen && age + 62 < 127 {
+                        let dst = out.data
+                        let p = out.length
+                        @ptrv(dst, u8, p) = 0x88
+                        p++
+                        if ct_idx != 0 {
+                            @ptrv(dst, u8, p) = (128 | ct_idx).to(u8)
+                            p++
+                        }
+                        if alt_idx != 0 {
+                            @ptrv(dst, u8, p) = (128 | alt_idx).to(u8)
+                            p++
+                        }
+                        @ptrv(dst, u8, p) = (128 | (age + 62)).to(u8)
+                        p++
+                        out.skip(p - out.length)
+                        return
+                    }
+                }
+            }
+        }
+
+        if this.changed {
+            if this.pending_min < this.capacity : hpack_write_integer(out, this.pending_min, 5, 32)
+            hpack_write_integer(out, this.capacity, 5, 32)
+            this.changed = false
+        }
+
+        if status == 200 : out.write_byte(0x88)
+        else if status == 204 : out.write_byte(0x89)
+        else if status == 206 : out.write_byte(0x8a)
+        else if status == 304 : out.write_byte(0x8b)
+        else if status == 400 : out.write_byte(0x8c)
+        else if status == 404 : out.write_byte(0x8d)
+        else if status == 500 : out.write_byte(0x8e)
+        else {
+            out.write_byte(0x08)
+            out.write_byte(0x03)
+            out.write_byte(('0' + (status / 100)).to(u8))
+            out.write_byte(('0' + ((status / 10) % 10)).to(u8))
+            out.write_byte(('0' + (status % 10)).to(u8))
+        }
+
+        if add_vary : this.encode_vary_ae(out)
+        if ct.bytes > 0 : this.encode_ct(ct, out)
+        if alt_svc.bytes > 0 : this.encode_alt_svc(alt_svc, out)
+        if isset(cl) {
+            if cl < 64 : this.encode_small_cl(cl, out)
+            else : hpack_write_uint_literal(out, 28, cl)
+        }
+    }
+
+    // Zero-Array[HpackField] encoder for HTTP/2 static file responses (200 / 304).
+    fn encode_static_file_into(status: u16, plan: FilePlan, ct: String, alt_svc: String, cl: ?uint, max_size: uint, out: ByteBuffer) !H2Error {
+        let enc = plan.zstd ? "zstd" : (plan.gzip ? "gzip" : plan.encoding)
+        let total: uint = 42 // :status
+        total += 36 + plan.etag.bytes // etag (4) + 32
+        total += 45 + plan.last_modified.bytes // last-modified (13) + 32
+        if status != 304 : total += 50 // accept-ranges (13) + bytes (5) + 32
+        if plan.vary : total += 51 // vary (4) + Accept-Encoding (15) + 32
+        if enc.bytes > 0 : total += 48 + enc.bytes // content-encoding (16) + 32
+        if ct.bytes > 0 : total += 44 + ct.bytes
+        if isset(cl) : total += 46 + hpack_uint_digits(cl)
+        if alt_svc.bytes > 0 : total += 39 + alt_svc.bytes
+        if total > max_size : throw .limit
+
+        if this.changed {
+            if this.pending_min < this.capacity : hpack_write_integer(out, this.pending_min, 5, 32)
+            hpack_write_integer(out, this.capacity, 5, 32)
+            this.changed = false
+        }
+
+        if status == 200 : out.write_byte(0x88)
+        else if status == 304 : out.write_byte(0x8b)
+        else {
+            out.write_byte(0x08)
+            out.write_byte(0x03)
+            out.write_byte(('0' + (status / 100)).to(u8))
+            out.write_byte(('0' + ((status / 10) % 10)).to(u8))
+            out.write_byte(('0' + (status % 10)).to(u8))
+        }
+
+        // etag (static 34) - literal without indexing
+        hpack_write_integer(out, 34, 4, 0)
+        hpack_write_integer(out, plan.etag.bytes, 7, 0)
+        out.write(plan.etag)
+        // last-modified (static 44) - literal without indexing
+        hpack_write_integer(out, 44, 4, 0)
+        hpack_write_integer(out, plan.last_modified.bytes, 7, 0)
+        out.write(plan.last_modified)
+        if status != 304 {
+            let idx = this.seq_to_index(this.ar_seq)
+            if idx != 0 {
+                this.write_indexed(out, idx)
+            } else {
+                let seq = this.encode_indexable_slow(18, "accept-ranges", "bytes", out)
+                if seq != 0 : this.ar_seq = seq
+            }
+        }
+        if plan.vary : this.encode_vary_ae(out)
+        if enc.bytes > 0 {
+            if this.ce_seq != 0 && (this.ce_val.data == enc.data || this.ce_val == enc) {
+                let idx = this.seq_to_index(this.ce_seq)
+                if idx != 0 {
+                    this.write_indexed(out, idx)
+                } else {
+                    let seq = this.encode_indexable_slow(26, "content-encoding", enc, out)
+                    if seq != 0 { this.ce_val = enc; this.ce_seq = seq }
+                }
+            } else {
+                let seq = this.encode_indexable_slow(26, "content-encoding", enc, out)
+                if seq != 0 { this.ce_val = enc; this.ce_seq = seq }
+            }
+        }
+        if ct.bytes > 0 : this.encode_ct(ct, out)
+        if isset(cl) {
+            if cl < 64 : this.encode_small_cl(cl, out)
+            else : hpack_write_uint_literal(out, 28, cl)
+        }
+        if alt_svc.bytes > 0 : this.encode_alt_svc(alt_svc, out)
+    }
+
     fn encode(fields: Array[HpackField], max_size: uint, content_length: ?uint (null)) String !H2Error {
         let out = ByteBuffer.new()
         this.encode_into(fields, max_size, out, content_length) !>
@@ -31,8 +297,9 @@ class HpackEncoder {
         // Validate before changing the compression context.
         let size: uint = 0
         each fields as field {
-            if size > max_size || field.size() > max_size - size : throw .limit
-            size += field.size()
+            let fsize = field.size()
+            if size > max_size || fsize > max_size - size : throw .limit
+            size += fsize
         }
         if isset(content_length) {
             let cl_size = 14 + hpack_uint_digits(content_length) + 32
@@ -47,35 +314,69 @@ class HpackEncoder {
         each fields as field {
             let name_index, exact_index = hpack_static_indexes(field)
             if exact_index != 0 && !field.never_index {
-                hpack_write_integer(out, exact_index, 7, 128)
+                this.write_indexed(out, exact_index)
                 continue
             }
-            let indexable = !field.never_index && (name_index == 31 || name_index == 28 || name_index == 59 || name_index == 26 || name_index == 18 || (name_index == 0 && (field.name == "alt-svc" || field.name == "grpc-status")))
-            if indexable {
-                each this.entries as entry, index {
-                    if entry.name == field.name && entry.value == field.value {
-                        exact_index = index + 62
-                        break
-                    }
+            if !field.never_index {
+                if name_index == 31 {
+                    this.encode_ct(field.value, out)
+                    continue
                 }
-                if exact_index != 0 {
-                    hpack_write_integer(out, exact_index, 7, 128)
+                if name_index == 59 && field.value == "Accept-Encoding" {
+                    this.encode_vary_ae(out)
+                    continue
+                }
+                if name_index == 18 && field.value == "bytes" {
+                    let idx = this.seq_to_index(this.ar_seq)
+                    if idx != 0 {
+                        this.write_indexed(out, idx)
+                        continue
+                    }
+                    let seq = this.encode_indexable_slow(18, "accept-ranges", "bytes", out)
+                    if seq != 0 : this.ar_seq = seq
+                    continue
+                }
+                if name_index == 26 {
+                    if this.ce_seq != 0 && this.ce_val == field.value {
+                        let idx = this.seq_to_index(this.ce_seq)
+                        if idx != 0 {
+                            this.write_indexed(out, idx)
+                            continue
+                        }
+                    }
+                    let seq = this.encode_indexable_slow(26, "content-encoding", field.value, out)
+                    if seq != 0 {
+                        this.ce_val = field.value
+                        this.ce_seq = seq
+                    }
+                    continue
+                }
+                if name_index == 0 && field.name == "alt-svc" {
+                    this.encode_alt_svc(field.value, out)
+                    continue
+                }
+                if name_index == 0 && field.name == "grpc-status" && field.value == "0" {
+                    let idx = this.seq_to_index(this.grpc_ok_seq)
+                    if idx != 0 {
+                        this.write_indexed(out, idx)
+                        continue
+                    }
+                    let seq = this.encode_indexable_slow(0, "grpc-status", "0", out)
+                    if seq != 0 : this.grpc_ok_seq = seq
+                    continue
+                }
+                if name_index == 28 || name_index == 59 || name_index == 18 || (name_index == 0 && field.name == "grpc-status") {
+                    this.encode_indexable_slow(name_index, field.name, field.value, out)
                     continue
                 }
             }
-            let insert = indexable && field.size() <= this.capacity
-            hpack_write_integer(out, name_index, insert ? 6 : 4, insert ? 64 : (field.never_index ? 16 : 0))
+            hpack_write_integer(out, name_index, 4, field.never_index ? 16 : 0)
             if name_index == 0 {
                 hpack_write_integer(out, field.name.bytes, 7, 0)
                 out.write(field.name)
             }
             hpack_write_integer(out, field.value.bytes, 7, 0)
             out.write(field.value)
-            if insert {
-                this.evict(this.capacity - field.size())
-                this.entries.push_front(HpackField { name: field.name, value: field.value })
-                this.size += field.size()
-            }
         }
         if isset(content_length) {
             hpack_write_uint_literal(out, 28, content_length)

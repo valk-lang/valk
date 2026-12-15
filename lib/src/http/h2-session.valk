@@ -1,3 +1,5 @@
+use mem
+
 global h2_stream_pool: Array[H2Stream] (.new(64))
 global h2_out_pool: Array[ByteBuffer] (.{})
 global h2_small_out_pool: Array[ByteBuffer] (.{})
@@ -13,11 +15,12 @@ fn h2_recycle_stream(stream: H2Stream) {
     // Its header list went to a Request: both are left to the collector, which costs less
     // than refilling a pooled stream
     if stream.fields_shared : return
-    stream.method = ""
-    stream.target = ""
-    stream.fields.clear()
-    stream.trailers = null
-    stream.body = null
+    if stream.method.bytes > 0 : stream.method = ""
+    if stream.target.bytes > 0 : stream.target = ""
+    if stream.authority.bytes > 0 : stream.authority = ""
+    if stream.fields.length > 0 : stream.fields.clear()
+    if isset(stream.trailers) : stream.trailers = null
+    if isset(stream.body) : stream.body = null
     stream.expected_length = null
     if h2_stream_pool.length < H2_STREAM_POOL_MAX : h2_stream_pool.append(stream)
 }
@@ -94,6 +97,7 @@ class H2Stream {
     id: u32
     method: String ("")
     target: String ("")
+    authority: String ("")
     fields: Array[HpackField] (.new())
     fields_shared: bool (false)
     trailers: ?Array[HpackField]
@@ -386,61 +390,12 @@ class H2Session {
         if !this.header_block.accept_raw(kind, flags, stream_id, fragment) !> : return null
         let id = this.header_stream
         let existing = id <= this.last_stream ? (this.streams.get(id) !? null) : null
-        let pooled: ?H2Stream = null
-        let fields: Array[HpackField] = @undefined
-        if !isset(existing) && isset(this.out_buf) {
-            let p = h2_stream_pool.pop_last() !? null
-            if isset(p) {
-                p.fields.clear()
-                pooled = p
-                fields = p.fields
-            } else {
-                fields = Array[HpackField].new(8)
-            }
-        } else {
-            fields = Array[HpackField].new(8)
-        }
-        if single {
-            this.decoder.decode_into(fragment, fields) ! {
-                if isset(pooled) : h2_recycle_stream(pooled)
-                throw E
-            }
-        } else {
-            let buf = this.header_block.fragments
-            this.decoder.decode_into(buf, fields) ! {
-                buf.clear()
-                if isset(pooled) : h2_recycle_stream(pooled)
-                throw E
-            }
-            buf.clear()
-            if buf.size > 65_536 : buf.shrink_capacity(1024)
-        }
-        if id % 2 == 0 {
-            if isset(pooled) : h2_recycle_stream(pooled)
-            throw .protocol
-        }
-        let stream = existing
-        if !isset(stream) {
-            // RFC 9113 §5.1.1: a stream identifier that is not greater than the last
-            // one the peer opened is a connection error, whether it was used and
-            // closed, or skipped. A stream error here would let a reused id through
-            if id <= this.last_stream {
-                if isset(pooled) : h2_recycle_stream(pooled)
-                throw .protocol
-            }
-            this.last_stream = id
-            if this.draining || this.streams.length + extra_streams >= this.max_streams {
-                if isset(pooled) : h2_recycle_stream(pooled)
-                this.reset_stream(id, 7)
-                return null
-            }
+        if !isset(existing) {
             let init_win = this.peer.initial_window_size.to(int)
+            let stream: H2Stream = @undefined
+            let pooled = isset(this.out_buf) ? (h2_stream_pool.pop_last() !? null) : null
             if isset(pooled) {
                 pooled.id = id
-                pooled.method = ""
-                pooled.target = ""
-                pooled.trailers = null
-                pooled.body = null
                 pooled.send_window = init_win
                 pooled.receive_window = 65_535
                 pooled.remote_closed = false
@@ -455,16 +410,43 @@ class H2Session {
                 pooled.window_size = 0
                 stream = pooled
             } else {
-                stream = H2Stream { id: id, fields: fields, send_window: init_win, max_body_size: this.max_body_size }
+                stream = H2Stream { id: id, fields: Array[HpackField].new(4), send_window: init_win, max_body_size: this.max_body_size }
             }
-            let skip_map = defer_track && this.header_end_stream
-            if !skip_map {
-                stream.in_map = true
-                this.streams.set(id, stream)
-                this.receiving_streams++
+            let valid_req = false
+            if single {
+                valid_req = this.decoder.decode_request_into(fragment, stream) ! {
+                    if isset(pooled) : h2_recycle_stream(pooled)
+                    throw E
+                }
+            } else {
+                let buf = this.header_block.fragments
+                valid_req = this.decoder.decode_request_into(buf, stream) ! {
+                    buf.clear()
+                    if isset(pooled) : h2_recycle_stream(pooled)
+                    throw E
+                }
+                buf.clear()
+                if buf.size > 65_536 : buf.shrink_capacity(1024)
             }
-            h2_validate_request(stream) ! {
-                if skip_map && isset(pooled) : h2_recycle_stream(pooled)
+            if id % 2 == 0 {
+                if isset(pooled) : h2_recycle_stream(pooled)
+                throw .protocol
+            }
+            // RFC 9113 §5.1.1: a stream identifier that is not greater than the last
+            // one the peer opened is a connection error, whether it was used and
+            // closed, or skipped. A stream error here would let a reused id through
+            if id <= this.last_stream {
+                if isset(pooled) : h2_recycle_stream(pooled)
+                throw .protocol
+            }
+            this.last_stream = id
+            if this.draining || this.streams.length + extra_streams >= this.max_streams {
+                if isset(pooled) : h2_recycle_stream(pooled)
+                this.reset_stream(id, 7)
+                return null
+            }
+            if !valid_req {
+                if isset(pooled) : h2_recycle_stream(pooled)
                 this.reset_stream(id, 1)
                 return null
             }
@@ -476,10 +458,11 @@ class H2Session {
             }
             let expected = stream.expected_length
             if isset(expected) && expected > stream.max_body_size {
-                if skip_map && isset(pooled) : h2_recycle_stream(pooled)
+                if isset(pooled) : h2_recycle_stream(pooled)
                 this.reset_stream(id, 11)
                 return null
             }
+            let skip_map = defer_track && this.header_end_stream
             if skip_map {
                 if isset(expected) && expected != 0 {
                     if isset(pooled) : h2_recycle_stream(pooled)
@@ -489,24 +472,41 @@ class H2Session {
                 stream.remote_closed = true
                 return stream
             }
+            stream.in_map = true
+            this.streams.set(id, stream)
+            this.receiving_streams++
+            if !this.header_end_stream : return null
+            return this.end_request(stream)
+        }
+        let fields = Array[HpackField].new(4)
+        if single {
+            this.decoder.decode_into(fragment, fields) !>
         } else {
-            if stream.remote_closed {
-                this.reset_stream(id, 5)
-                return null
+            let buf = this.header_block.fragments
+            this.decoder.decode_into(buf, fields) ! {
+                buf.clear()
+                throw E
             }
-            if !this.header_end_stream {
+            buf.clear()
+            if buf.size > 65_536 : buf.shrink_capacity(1024)
+        }
+        if id % 2 == 0 : throw .protocol
+        let stream = existing
+        if stream.remote_closed {
+            this.reset_stream(id, 5)
+            return null
+        }
+        if !this.header_end_stream {
+            this.reset_stream(id, 1)
+            return null
+        }
+        each fields as field {
+            if field.kind != HPACK_KIND_REGULAR && (field.kind != HPACK_KIND_UNCHECKED || !h2_regular_field(field) || field.name == "content-length" || field.name == "host") {
                 this.reset_stream(id, 1)
                 return null
             }
-            each fields as field {
-                if !field.valid && (!h2_regular_field(field) || field.name == "content-length" || field.name == "host") {
-                    this.reset_stream(id, 1)
-                    return null
-                }
-            }
-            stream.trailers = fields
         }
-        if !this.header_end_stream : return null
+        stream.trailers = fields
         return this.end_request(stream)
     }
 
@@ -648,6 +648,165 @@ class H2Session {
         this.send_header_block[false](stream, fields, end_stream, content_length) !>
     }
 
+    // Zero-Array[HpackField] fast path for standard direct responses (no extra headers or trailers).
+    // Emits HEADERS and the first DATA frame directly into `out_buf`; returns body bytes written.
+    fn send_simple_response(stream: H2Stream, status: u16, ct: String, alt_svc: String, add_vary: bool, body: local &[u8], no_body: bool, emit_cl: bool) uint !H2Error {
+        if stream.cancelled || stream.local_closed || stream.headers_sent || stream.id > 0x7fffffff : throw .protocol
+        let limit = this.peer.max_header_list_size.to(uint)
+        if limit > 65_536 : limit = 65_536
+        let cl: ?uint = emit_cl ? body.length : null
+        let buf = this.out_buf
+        if isset(buf) {
+            let max_frame = this.peer.max_frame_size.to(uint)
+            let count: uint = 0
+            if !no_body {
+                count = body.length
+                if count > max_frame : count = max_frame
+                let credit = this.send_window < stream.send_window ? this.send_window : stream.send_window
+                if count > 0 {
+                    if credit <= 0 : count = 0
+                    else if count > credit.to(uint) : count = credit.to(uint)
+                }
+            }
+            let start_pos = buf.length
+            h2_ensure_out_cap(buf, start_pos + 128 + (count > 0 ? 9 + count : 0))
+            buf.skip(9)
+            this.encoder.encode_simple_into(status, ct, alt_svc, add_vary, cl, limit, buf) ! {
+                buf.truncate(start_pos)
+                throw E
+            }
+            let block_len = buf.length - start_pos - 9
+            if block_len <= max_frame {
+                @unsafe
+                let flags: u8 = (no_body ? 1 : 0) | 4
+                this.write_frame_header_at(buf.data, start_pos, H2_HEADERS, flags, stream.id, block_len)
+            } else {
+                let block = buf.range(start_pos + 9, block_len)
+                buf.truncate(start_pos)
+                this.emit_header_frames(stream.id, block, no_body)
+            }
+            stream.headers_sent = true
+            if no_body {
+                this.close_local(stream)
+                return 0
+            }
+            if count == 0 : return 0
+            let ended = count == body.length
+            let data_pos = buf.length
+            h2_ensure_out_cap(buf, data_pos + 9 + count)
+            @unsafe
+            let dst = buf.data
+            this.write_frame_header_at(dst, data_pos, H2_DATA, ended ? 1 : 0, stream.id, count)
+            mem.copy_bytes(body.data, dst.@offset(data_pos + 9), count)
+            buf.skip(9 + count)
+            this.send_window -= count.to(int)
+            stream.send_window -= count.to(int)
+            if ended : this.close_local(stream)
+            return count
+        }
+        let block = ByteBuffer.new(64)
+        this.encoder.encode_simple_into(status, ct, alt_svc, add_vary, cl, limit, block) !>
+        this.emit_header_frames(stream.id, block, no_body)
+        stream.headers_sent = true
+        if no_body {
+            this.close_local(stream)
+            return 0
+        }
+        return this.send_data_view(stream, body, true) !>
+    }
+
+    // Stream-object-free fast path for synchronous END_STREAM responses.
+    fn send_simple_response_id(stream_id: u32, status: u16, ct: String, alt_svc: String, add_vary: bool, body: local &[u8], no_body: bool, emit_cl: bool) uint !H2Error {
+        if stream_id > 0x7fffffff : throw .protocol
+        let limit = this.peer.max_header_list_size.to(uint)
+        if limit > 65_536 : limit = 65_536
+        let cl: ?uint = emit_cl ? body.length : null
+        let buf = this.out_buf
+        if !isset(buf) : throw .protocol
+        let max_frame = this.peer.max_frame_size.to(uint)
+        let count: uint = 0
+        if !no_body {
+            count = body.length
+            if count > max_frame : count = max_frame
+            let init_win = this.peer.initial_window_size.to(int)
+            let credit = this.send_window < init_win ? this.send_window : init_win
+            if count > 0 {
+                if credit <= 0 : count = 0
+                else if count > credit.to(uint) : count = credit.to(uint)
+            }
+        }
+        let start_pos = buf.length
+        h2_ensure_out_cap(buf, start_pos + 128 + (count > 0 ? 9 + count : 0))
+        buf.skip(9)
+        this.encoder.encode_simple_into(status, ct, alt_svc, add_vary, cl, limit, buf) ! {
+            buf.truncate(start_pos)
+            throw E
+        }
+        let block_len = buf.length - start_pos - 9
+        if block_len <= max_frame {
+            @unsafe
+            let flags: u8 = (no_body ? 1 : 0) | 4
+            this.write_frame_header_at(buf.data, start_pos, H2_HEADERS, flags, stream_id, block_len)
+        } else {
+            let block = buf.range(start_pos + 9, block_len)
+            buf.truncate(start_pos)
+            this.emit_header_frames(stream_id, block, no_body)
+        }
+        if no_body || count == 0 : return 0
+        let ended = count == body.length
+        let data_pos = buf.length
+        h2_ensure_out_cap(buf, data_pos + 9 + count)
+        @unsafe
+        let dst = buf.data
+        this.write_frame_header_at(dst, data_pos, H2_DATA, ended ? 1 : 0, stream_id, count)
+        if count <= 8 {
+            let src = body.data
+            let out_p = dst.@offset(data_pos + 9)
+            let i: uint = 0
+            while i < count {
+                @ptrv(out_p, u8, i) = @ptrv(src, u8, i)
+                i++
+            }
+        } else {
+            mem.copy_bytes(body.data, dst.@offset(data_pos + 9), count)
+        }
+        buf.skip(9 + count)
+        this.send_window -= count.to(int)
+        return count
+    }
+
+    fn send_static_headers(stream: H2Stream, status: u16, plan: FilePlan, ct: String, alt_svc: String, cl: ?uint, end_stream: bool) !H2Error {
+        if stream.cancelled || stream.local_closed || stream.headers_sent || stream.id > 0x7fffffff : throw .protocol
+        let limit = this.peer.max_header_list_size.to(uint)
+        if limit > 65_536 : limit = 65_536
+        let buf = this.out_buf
+        if isset(buf) {
+            let start_pos = buf.length
+            h2_ensure_out_cap(buf, start_pos + 192)
+            buf.skip(9)
+            this.encoder.encode_static_file_into(status, plan, ct, alt_svc, cl, limit, buf) ! {
+                buf.truncate(start_pos)
+                throw E
+            }
+            let block_len = buf.length - start_pos - 9
+            if block_len <= this.peer.max_frame_size.to(uint) {
+                @unsafe
+                let flags: u8 = (end_stream ? 1 : 0) | 4
+                this.write_frame_header_at(buf.data, start_pos, H2_HEADERS, flags, stream.id, block_len)
+            } else {
+                let block = buf.range(start_pos + 9, block_len)
+                buf.truncate(start_pos)
+                this.emit_header_frames(stream.id, block, end_stream)
+            }
+        } else {
+            let block = ByteBuffer.new(128)
+            this.encoder.encode_static_file_into(status, plan, ct, alt_svc, cl, limit, block) !>
+            this.emit_header_frames(stream.id, block, end_stream)
+        }
+        stream.headers_sent = true
+        if end_stream : this.close_local(stream)
+    }
+
     fn send_trailers(stream: H2Stream, fields: Array[HpackField]) !H2Error {
         this.send_header_block[true](stream, fields, true, null) !>
     }
@@ -698,7 +857,7 @@ fn h2_validate_request(stream: H2Stream) !H2Error {
     let regular = false
     let host: ?String = null
     each stream.fields as field {
-        if field.valid {
+        if field.kind == HPACK_KIND_REGULAR {
             regular = true
             continue
         }
