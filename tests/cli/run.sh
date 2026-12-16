@@ -80,9 +80,10 @@ echo "# Test build optimization flags"
 
 default_out=$(build) || { echo "$default_out"; exit 1; }
 opt_out=$(build --opt) || { echo "$opt_out"; exit 1; }
+release_fast_out=$(build --release-fast) || { echo "$release_fast_out"; exit 1; }
 release_out=$(build --release) || { echo "$release_out"; exit 1; }
 
-for stats_out in "$default_out" "$opt_out" "$release_out"; do
+for stats_out in "$default_out" "$opt_out" "$release_fast_out" "$release_out"; do
     check_stats "$stats_out"
     check_stat "$stats_out" "Compiled in " "s"
 done
@@ -97,8 +98,9 @@ check_stat "$object_out" "Compiled in " "s"
 
 default_cache=$(cache_dir "$default_out")
 opt_cache=$(cache_dir "$opt_out")
+release_fast_cache=$(cache_dir "$release_fast_out")
 release_cache=$(cache_dir "$release_out")
-if [ -z "$default_cache" ] || [ -z "$opt_cache" ] || [ -z "$release_cache" ]; then
+if [ -z "$default_cache" ] || [ -z "$opt_cache" ] || [ -z "$release_fast_cache" ] || [ -z "$release_cache" ]; then
     echo "# Missing cache directory output"
     exit 1
 fi
@@ -106,8 +108,12 @@ if [ "$default_cache" = "$opt_cache" ]; then
     echo "# Default builds unexpectedly enable optimization"
     exit 1
 fi
-if [ "$opt_cache" != "$release_cache" ]; then
-    echo "# --release did not enable optimization"
+if [ "$opt_cache" != "$release_fast_cache" ]; then
+    echo "# --release-fast did not enable optimization"
+    exit 1
+fi
+if [ "$release_cache" = "$default_cache" ] || [ "$release_cache" = "$opt_cache" ]; then
+    echo "# --release should have its own LTO cache directory"
     exit 1
 fi
 
@@ -2019,7 +2025,7 @@ if printf '%s\n' "$fp_build5" | grep -q "Build fingerprint cache hit"; then
     exit 1
 fi
 
-echo "> Sharded --release build links interfaces, generics, and shard-local globals"
+echo "> Sharded --release-fast build links interfaces, generics, and shard-local globals, while --release enables whole-program LTO"
 rs_dir="$workdir/release-shard"
 mkdir -p "$rs_dir"
 rs_out="$rs_dir/app"
@@ -2065,27 +2071,39 @@ fn main() {
     println(replaced + ":" + total)
 }
 EOF
-rs_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --no-warn -c -vvv -o "$rs_out" 2>&1) || { echo "$rs_build"; exit 1; }
-rs_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# Sharded release binary failed"; exit 1; }
+rs_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release-fast --no-warn -c -vvv -o "$rs_out" 2>&1) || { echo "$rs_build"; exit 1; }
+rs_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# Sharded --release-fast binary failed"; exit 1; }
 if [ "$rs_run" != "v[42]:45" ]; then
-    echo "# Sharded release binary printed unexpected output: $rs_run"
+    echo "# Sharded --release-fast binary printed unexpected output: $rs_run"
     exit 1
 fi
-rs_lto_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --lto --no-warn -vvv -o "$rs_out" 2>&1) || { echo "$rs_lto_build"; exit 1; }
+if [ "$(uname -s)" = Linux ] && command -v readelf >/dev/null 2>&1; then
+    if readelf -S "$rs_out$EXE_SUFFIX" | grep -q '\.symtab'; then
+        echo "# --release-fast kept the symbol table"
+        exit 1
+    fi
+fi
+rs_lto_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --no-warn -vvv -o "$rs_out" 2>&1) || { echo "$rs_lto_build"; exit 1; }
 if printf '%s\n' "$rs_lto_build" | grep -q "Build fingerprint cache hit"; then
-    echo "# Toggling --lto unexpectedly hit the build fingerprint cache"
+    echo "# Toggling between --release-fast and --release unexpectedly hit the build fingerprint cache"
     echo "$rs_lto_build"
     exit 1
 fi
 rs_lto_cache=$(cache_dir "$rs_lto_build")
 if ls "$rs_lto_cache"/valk-release_s*.o > /dev/null 2>&1; then
-    echo "# --release --lto should optimize a single whole-program module without pre-opt sharding"
+    echo "# --release should optimize a single whole-program module without pre-opt sharding"
     ls -la "$rs_lto_cache"
     exit 1
 fi
-rs_lto_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# LTO release binary failed"; exit 1; }
+rs_lto_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# LTO --release binary failed"; exit 1; }
 if [ "$rs_lto_run" != "v[42]:45" ]; then
-    echo "# LTO release binary printed unexpected output: $rs_lto_run"
+    echo "# LTO --release binary printed unexpected output: $rs_lto_run"
+    exit 1
+fi
+rs_both_build=$("$VALK" build "$rs_dir/main.valk" "$rs_dir/worker.valk" --release --release-fast --no-warn -c -vvv -o "$rs_out" 2>&1) || { echo "$rs_both_build"; exit 1; }
+rs_both_run=$($TIMEOUT "$rs_out$EXE_SUFFIX") || { echo "# --release --release-fast binary failed"; exit 1; }
+if [ "$rs_both_run" != "v[42]:45" ]; then
+    echo "# --release --release-fast binary printed unexpected output: $rs_both_run"
     exit 1
 fi
 
