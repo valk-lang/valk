@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.11.1
+
 + Release 0.11.0
 + Language ergonomics:
   + Inferred `match` expression result types (`match x { ... }` without `: Type`), including `null` arm widening to `?T` and untyped numeric literal reconciliation, plus `<{ ... }` value-scope `null` first-return widening
