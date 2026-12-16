@@ -4,7 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.11.1
++ Release 0.11.1
++ Performance (`compress`): replaced DEFLATE fast levels (1–3) with cache-local 2-way/4-way associative hash tables, 1-step lazy match peeks on short matches, boundary hashing, and incompressible skip-ahead; added epoch-based hash table reuse in `Deflater.begin` / `slide` to avoid per-call hash clearing; and streamlined Huffman length assignment and symbol bit packing for tighter gzip/DEFLATE output and faster throughput across HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and `valk.compress` APIs
 
 + Release 0.11.0
 + Language ergonomics:
