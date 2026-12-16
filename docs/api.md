@@ -4878,7 +4878,7 @@ alias Fd for i32
 
 ```js
 // Parses JSON text into a `Value`.
-+ fn decode(json: String | local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) Value !ParseError
++ fn decode(json: $S, max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) Value !ParseError
 // Parses JSON text directly into `T`, without building an intermediate `Value`.
 + fn decode_to[T](json: String | local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) T !DecodeError
 // Returns the empty value of a kind: `null`, `""`, `false`, `0`, `0.0`, `[]` or `{}`.
@@ -4886,7 +4886,7 @@ alias Fd for i32
 // Returns `data` encoded as JSON text; `pretty` adds newlines and four-space indentation.
 + fn encode(data: $T, pretty: bool (false)) String
 // Writes `data` encoded as JSON to `out` and returns the bytes written; see `encode`.
-+ fn encode_into(data: $T, out: Writer, pretty: bool (false)) uint !io:IoError
++ fn encode_into(data: $T, out: $W, pretty: bool (false)) uint !io:IoError
 // Converts `data` to a JSON value.
 + fn from(data: $T) Value
 // Returns a JSON array holding `values`, or an empty array when `values` is `null`.
@@ -4929,7 +4929,7 @@ alias Fd for i32
     // Returns the last parsed document encoded as JSON text.
     + fn encode(pretty: bool (false)) String
     // Writes the last parsed document encoded as JSON text to `out` and returns the bytes written.
-    + fn encode_into(out: Writer, pretty: bool (false)) uint !io:IoError
+    + fn encode_into(out: $W, pretty: bool (false)) uint !io:IoError
     // Creates an empty reusable JSON document.
     + static fn new() Document
     // Parses JSON text into this document and returns its root `View`.
@@ -4979,7 +4979,7 @@ alias Fd for i32
     // Returns the value encoded as JSON text; see `json.encode`.
     + fn encode(pretty: bool (false)) String
     // Writes the value encoded as JSON to `out` and returns the bytes written; see `json.encode_into`.
-    + fn encode_into(out: Writer, pretty: bool (false)) uint !io:IoError
+    + fn encode_into(out: $W, pretty: bool (false)) uint !io:IoError
     // Returns the number held as a float, or `0.0` when the value is not a number.
     + get float: float
     // Returns the number held as a float; an integer is converted.
@@ -5085,7 +5085,7 @@ alias Fd for i32
     // Returns the value encoded as JSON text; see `json.encode`.
     + fn encode(pretty: bool (false)) String
     // Writes the value encoded as JSON text to `out` and returns the bytes written.
-    + fn encode_into(out: Writer, pretty: bool (false)) uint !io:IoError
+    + fn encode_into(out: $W, pretty: bool (false)) uint !io:IoError
     // Returns the number held as a float, or `0.0` when the value is not a number.
     + get float: float
     // Returns the number held as a float; an integer is converted.

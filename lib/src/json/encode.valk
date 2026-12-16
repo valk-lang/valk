@@ -8,24 +8,83 @@ use mem
 /// nested 1000 levels deep as `"(too deep)"`. A container that appears several times
 /// without a cycle, such as one array held by two members, is written in full each time.
 + fn encode(data: $T, pretty: bool (false)) String {
-    if encode_stack_busy {
+    if encode_buffer_busy {
         let output = ByteBuffer.new()
         write_document(data, pretty, output)
         return output.into_string()
     }
+    encode_buffer_busy = true
     let output = encode_buffer
     output.clear()
     write_document(data, pretty, output)
     let res = output.to_string()
     if output.size > 262_144 : output.shrink_capacity(4096)
+    encode_buffer_busy = false
     return res
 }
 
-// The containers being written, reused by every encode on this thread; an encode that
-// starts while another runs (from a `to_json_string`/`to_json_value` hook) gets its own
-global encode_stack: Array[uint] (.{})
+// Reused by `encode()` on this thread; a re-entrant `encode()` from a `to_json_string` /
+// `to_json_value` hook gets its own buffer.
 global encode_buffer: ByteBuffer (.new(4096))
-global encode_stack_busy: bool (false)
+global encode_buffer_busy: bool (false)
+
+local struct EncodeStack {
+    items: [uint x 32] ({ 0... })
+    len: uint (0)
+    overflow: ?Array[uint] (null)
+
+    fn contains(node: uint) bool $inline {
+        let n = this.len
+        let inline_n = n < 32 ? n : 32
+        let i: uint = 0
+        while i < inline_n {
+            if this.items[i] == node : return true
+            i++
+        }
+        if n > 32 {
+            let ov = this.overflow
+            if isset(ov) : return ov.contains(node)
+        }
+        return false
+    }
+
+    fn push(node: uint) $inline {
+        let n = this.len
+        if n < 32 {
+            this.items[n] = node
+            this.len = n + 1
+            return
+        }
+        this.push_slow(node)
+    }
+
+    fn push_slow(node: uint) $noinline {
+        let ov = this.overflow
+        if !isset(ov) {
+            let arr = Array[uint]{}
+            arr.append(node)
+            this.overflow = arr
+        } else {
+            ov.append(node)
+        }
+        this.len++
+    }
+
+    fn pop() $inline {
+        let n = this.len
+        if n <= 32 {
+            this.len = n - 1
+            return
+        }
+        this.pop_slow()
+    }
+
+    fn pop_slow() $noinline {
+        let ov = this.overflow
+        if isset(ov) : ov.pop_last() _
+        this.len--
+    }
+}
 
 value JSON_DIGIT_PAIRS ("00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
 
@@ -70,14 +129,12 @@ struct JsonBuf {
         this.write_byte_unchecked(ch)
     }
 
-    fn write_bytes_unchecked(src: ptr, len: uint) $inline {
-        @unsafe
-        json_copy_short(src, this.data.@offset(this.pos), len)
+    fn write_bytes_unchecked(src: *[u8], len: uint) $inline {
+        json_copy_short(src, this.data.@offset(this.pos).@cast(*[u8]), len)
         this.pos += len
     }
 
     fn write_str(output: ByteBuffer, s: String) $inline {
-        @unsafe
         let n = s.length
         this.ensure(output, n)
         this.write_bytes_unchecked(s.data, n)
@@ -177,6 +234,32 @@ struct JsonBuf {
             this.pos += 8
             return
         }
+        if v < 10_000_000_000 {
+            let hi = v / 100_000_000
+            let rem = v - hi * 100_000_000
+            let mid = rem / 10_000
+            let lo = rem - mid * 10_000
+            let m_hi = (mid / 100) * 2
+            let m_lo = (mid % 100) * 2
+            let l_hi = (lo / 100) * 2
+            let l_lo = (lo % 100) * 2
+            if hi < 10 {
+                @ptrv(at, u8, 0) = '0' + hi.to(u8)
+                @ptrv(at.@offset(1), u16) = @ptrv(pairs.@offset(m_hi), u16)
+                @ptrv(at.@offset(3), u16) = @ptrv(pairs.@offset(m_lo), u16)
+                @ptrv(at.@offset(5), u16) = @ptrv(pairs.@offset(l_hi), u16)
+                @ptrv(at.@offset(7), u16) = @ptrv(pairs.@offset(l_lo), u16)
+                this.pos += 9
+                return
+            }
+            @ptrv(at, u16) = @ptrv(pairs.@offset(hi * 2), u16)
+            @ptrv(at.@offset(2), u16) = @ptrv(pairs.@offset(m_hi), u16)
+            @ptrv(at.@offset(4), u16) = @ptrv(pairs.@offset(m_lo), u16)
+            @ptrv(at.@offset(6), u16) = @ptrv(pairs.@offset(l_hi), u16)
+            @ptrv(at.@offset(8), u16) = @ptrv(pairs.@offset(l_lo), u16)
+            this.pos += 10
+            return
+        }
         this.write_uint_large_unchecked(v)
     }
 
@@ -200,7 +283,7 @@ struct JsonBuf {
             @ptrv(bp.@offset(p), u16) = @ptrv(pairs.@offset(v * 2), u16)
         }
         let digits = 24 - p
-        mem.copy_bytes(bp.@offset(p), this.data.@offset(this.pos), digits)
+        mem.copy_bytes(bp.@offset(p).@cast(*[u8]), this.data.@offset(this.pos).@cast(*[u8]), digits)
         this.pos += digits
     }
 
@@ -232,13 +315,12 @@ struct JsonBuf {
     }
 
     fn write_prop_key_unchecked(name: String, comma: bool) $inline {
-        @unsafe
         let n = name.length
         let p = this.data.@offset(this.pos)
         let at: uint = 0
         if comma : @ptrv(p, u8, at++) = ','
         @ptrv(p, u8, at++) = '"'
-        json_copy_short(name.data, p.@offset(at), n)
+        json_copy_short(name.data.@cast(*[u8]), p.@offset(at).@cast(*[u8]), n)
         at += n
         @ptrv(p, u8, at++) = '"'
         @ptrv(p, u8, at++) = ':'
@@ -246,7 +328,7 @@ struct JsonBuf {
     }
 }
 
-fn json_copy_short(src: ptr, dst: ptr, n: uint) $inline {
+fn json_copy_short(src: *[u8], dst: *[u8], n: uint) $inline {
     @unsafe
     if n >= 8 {
         if n <= 16 {
@@ -272,20 +354,10 @@ fn json_copy_short(src: ptr, dst: ptr, n: uint) $inline {
 
 fn write_document(data: $T, pretty: bool, output: ByteBuffer) {
     let jb = JsonBuf.from(output)
-    if encode_stack_busy {
-        let stack = Array[uint]{}
-        if pretty : write_typed[true](data, @ref(jb), output, 0, stack)
-        else : write_typed[false](data, @ref(jb), output, 0, stack)
-        jb.flush(output)
-        return
-    }
-    encode_stack_busy = true
-    let stack = encode_stack
-    if pretty : write_typed[true](data, @ref(jb), output, 0, stack)
-    else : write_typed[false](data, @ref(jb), output, 0, stack)
+    let stack = EncodeStack {}
+    if pretty : write_typed[true](data, &jb, output, 0, &stack)
+    else : write_typed[false](data, &jb, output, 0, &stack)
     jb.flush(output)
-    stack.clear()
-    encode_stack_busy = false
 }
 
 global encode_into_scratch: ?ByteBuffer (null)
@@ -310,8 +382,14 @@ fn return_encode_into_scratch(buf: ByteBuffer) {
 ///
 /// A `ByteBuffer` is written directly; any other writer receives the document in one
 /// write. Throws when `out` fails.
-+ fn encode_into(data: $T, out: io.Writer, pretty: bool (false)) uint !io.IoError {
-    match out {
++ fn encode_into(data: $T, out: $W, pretty: bool (false)) uint !io.IoError {
+    #if W.$is_type_of(ByteBuffer)
+    let before = out.length
+    write_document(data, pretty, out)
+    return out.length - before
+    #else
+    let writer: io.Writer = out
+    match writer {
         ByteBuffer as buf => {
             let before = buf.length
             write_document(data, pretty, buf)
@@ -319,13 +397,17 @@ fn return_encode_into_scratch(buf: ByteBuffer) {
         }
         default => {
             let buf = take_encode_into_scratch()
-            defer return_encode_into_scratch(buf)
             write_document(data, pretty, buf)
             let len = buf.length
-            io.write_all(out, buf) !>
+            io.write_all(writer, buf) ! {
+                return_encode_into_scratch(buf)
+                throw E
+            }
+            return_encode_into_scratch(buf)
             return len
         }
     }
+    #end
 }
 
 fn json_is_scalar_or_leaf_array[T]() bool $inline {
@@ -390,7 +472,7 @@ fn json_field_is_fixed_scalar[T]() bool $inline {
     #end
 }
 
-fn write_typed_unchecked_scalar(data: $T, jb: *JsonBuf) $inline {
+fn write_typed_unchecked_scalar(data: $T, jb: local mut &JsonBuf) $inline {
     if !isset(data) {
         jb.write_null_unchecked()
         return
@@ -410,7 +492,7 @@ fn write_typed_unchecked_scalar(data: $T, jb: *JsonBuf) $inline {
     #end
 }
 
-fn write_typed[const PRETTY: bool](data: $T, jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+fn write_typed[const PRETTY: bool](data: $T, jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) {
     if !isset(data) {
         jb.ensure(output, 4)
         jb.write_null_unchecked()
@@ -465,11 +547,11 @@ fn write_typed[const PRETTY: bool](data: $T, jb: *JsonBuf, output: ByteBuffer, d
     #end
     if can_cycle {
         let node = json_pointer_identity(data)
-        if stack.length > 0 && stack.contains(node) {
+        if stack.len > 0 && stack.contains(node) {
             jb.write_str(output, "\"(recursion)\"")
             return
         }
-        stack.append(node)
+        stack.push(node)
     }
     #end
 
@@ -541,13 +623,13 @@ fn write_typed[const PRETTY: bool](data: $T, jb: *JsonBuf, output: ByteBuffer, d
     #end
 
     #if T.$is_pointer
-    if can_cycle : stack.pop_last() _
+    if can_cycle : stack.pop()
     #end
     #end
 }
 
 extend Array[JSON_WRITE_ITEM] {
-    - fn write_json_auto[const PRETTY: bool](jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_json_auto[const PRETTY: bool](jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) {
         #if PRETTY
         jb.write_byte(output, '[')
         depth++
@@ -579,7 +661,7 @@ extend Array[JSON_WRITE_ITEM] {
 // written around the current one (write_value pops after writing), so "(recursion)" marks
 // a real cycle and a container shared by two parents is written in full under both, the
 // same as the typed path.
-fn enter_value(node: uint, stack: Array[uint], jb: *JsonBuf, output: ByteBuffer, depth: uint) bool {
+fn enter_value(node: uint, stack: local mut &EncodeStack, jb: local mut &JsonBuf, output: ByteBuffer, depth: uint) bool $inline {
     if depth >= JSON_MAX_DEPTH_CEILING {
         jb.write_str(output, "\"(too deep)\"")
         return false
@@ -588,16 +670,12 @@ fn enter_value(node: uint, stack: Array[uint], jb: *JsonBuf, output: ByteBuffer,
         jb.write_str(output, "\"(recursion)\"")
         return false
     }
-    stack.append(node)
+    stack.push(node)
     return true
 }
 
-fn write_value[const PRETTY: bool](data: Value, jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+fn write_value[const PRETTY: bool](data: Value, jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) $inline {
     match data {
-        null => {
-            jb.ensure(output, 4)
-            jb.write_null_unchecked()
-        }
         String as text => write_json_string_buf(text, jb, output)
         int as number => {
             jb.ensure(output, 24)
@@ -611,22 +689,17 @@ fn write_value[const PRETTY: bool](data: Value, jb: *JsonBuf, output: ByteBuffer
             jb.ensure(output, 5)
             jb.write_bool_unchecked(enabled)
         }
-        Array[Value] as array => {
-            if enter_value(json_pointer_identity(array), stack, jb, output, depth) {
-                write_array[PRETTY](array, jb, output, depth, stack)
-                stack.pop_last() _
-            }
+        null => {
+            jb.ensure(output, 4)
+            jb.write_null_unchecked()
         }
-        Map[Value] as object => {
-            if enter_value(json_pointer_identity(object), stack, jb, output, depth) {
-                write_object[PRETTY](object, jb, output, depth, stack)
-                stack.pop_last() _
-            }
-        }
+        Array[Value] as array => write_array_checked[PRETTY](array, jb, output, depth, stack)
+        Map[Value] as object => write_object_checked[PRETTY](object, jb, output, depth, stack)
     }
 }
 
-fn write_array[const PRETTY: bool](values: Array[Value], jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+fn write_array_checked[const PRETTY: bool](values: Array[Value], jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) $noinline {
+    if !enter_value(json_pointer_identity(values), stack, jb, output, depth) : return
     jb.write_byte(output, '[')
     depth++
     each values as value, i {
@@ -641,21 +714,90 @@ fn write_array[const PRETTY: bool](values: Array[Value], jb: *JsonBuf, output: B
     if values.length > 0 : indent_newline(jb, output, depth)
     #end
     jb.write_byte(output, ']')
+    stack.pop()
 }
 
-fn write_object[const PRETTY: bool](values: Map[Value], jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+fn write_json_key_compact(key: String, comma: bool, jb: local mut &JsonBuf, output: ByteBuffer) $inline {
+    @unsafe
+    let bytes = key.bytes
+    if bytes < 16 {
+        jb.ensure(output, bytes + 4)
+        let dst = jb.data.@offset(jb.pos)
+        let off: uint = 0
+        if comma : @ptrv(dst, u8, off++) = ','
+        @ptrv(dst, u8, off++) = '"'
+        let out_p: *[u8] = dst.@offset(off)
+        let p: *[u8] = key.data
+        if bytes >= 8 {
+            let w0 = @ptrv(p, u64)
+            let w1 = @ptrv(p.@offset(bytes - 8), u64)
+            if !json_swar_has_special(w0) && !json_swar_has_special(w1) {
+                @ptrv(out_p, u64) = w0
+                @ptrv(out_p.@offset(bytes - 8), u64) = w1
+                @ptrv(out_p, u8, bytes) = '"'
+                @ptrv(out_p, u8, bytes + 1) = ':'
+                jb.pos += off + bytes + 2
+                return
+            }
+        } else if bytes >= 4 {
+            let w0 = @ptrv(p, u32)
+            let w1 = @ptrv(p.@offset(bytes - 4), u32)
+            if !json_swar_has_special(w0.to(u64) | (w1.to(u64) << 32)) {
+                @ptrv(out_p, u32) = w0
+                @ptrv(out_p.@offset(bytes - 4), u32) = w1
+                @ptrv(out_p, u8, bytes) = '"'
+                @ptrv(out_p, u8, bytes + 1) = ':'
+                jb.pos += off + bytes + 2
+                return
+            }
+        } else if bytes == 0 {
+            @ptrv(out_p, u8, 0) = '"'
+            @ptrv(out_p, u8, 1) = ':'
+            jb.pos += off + 2
+            return
+        } else {
+            let c0 = @ptrv(p, u8, 0)
+            let bad = json_byte_is_special(c0)
+            @ptrv(out_p, u8, 0) = c0
+            if bytes >= 2 {
+                let c1 = @ptrv(p, u8, 1)
+                bad = bad || json_byte_is_special(c1)
+                @ptrv(out_p, u8, 1) = c1
+                if bytes == 3 {
+                    let c2 = @ptrv(p, u8, 2)
+                    bad = bad || json_byte_is_special(c2)
+                    @ptrv(out_p, u8, 2) = c2
+                }
+            }
+            if !bad {
+                @ptrv(out_p, u8, bytes) = '"'
+                @ptrv(out_p, u8, bytes + 1) = ':'
+                jb.pos += off + bytes + 2
+                return
+            }
+        }
+        if comma : jb.pos++
+        write_json_string_buf(key, jb, output)
+        jb.write_byte(output, ':')
+        return
+    }
+    if comma : jb.write_byte(output, ',')
+    write_json_string_buf(key, jb, output)
+    jb.write_byte(output, ':')
+}
+
+fn write_object_checked[const PRETTY: bool](values: Map[Value], jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) $noinline {
+    if !enter_value(json_pointer_identity(values), stack, jb, output, depth) : return
     jb.write_byte(output, '{')
     depth++
     each values as value, key, i {
+        #if PRETTY
         if i > 0 : jb.write_byte(output, ',')
-        #if PRETTY
         indent_newline(jb, output, depth)
-        #end
         write_json_string_buf(key, jb, output)
-        #if PRETTY
         jb.write_str(output, ": ")
         #else
-        jb.write_byte(output, ':')
+        write_json_key_compact(key, i > 0, jb, output)
         #end
         write_value[PRETTY](value, jb, output, depth, stack)
     }
@@ -664,9 +806,10 @@ fn write_object[const PRETTY: bool](values: Map[Value], jb: *JsonBuf, output: By
     if values.length > 0 : indent_newline(jb, output, depth)
     #end
     jb.write_byte(output, '}')
+    stack.pop()
 }
 
-fn indent_newline(jb: *JsonBuf, output: ByteBuffer, depth: uint) {
+fn indent_newline(jb: local mut &JsonBuf, output: ByteBuffer, depth: uint) {
     jb.ensure(output, 1 + depth * 4)
     jb.write_byte_unchecked('\n')
     let remaining = depth
@@ -680,8 +823,7 @@ fn indent_newline(jb: *JsonBuf, output: ByteBuffer, depth: uint) {
     }
 }
 
-fn write_json_prop_key_pretty(jb: *JsonBuf, output: ByteBuffer, name: String, comma: bool, depth: uint) $inline {
-    @unsafe
+fn write_json_prop_key_pretty(jb: local mut &JsonBuf, output: ByteBuffer, name: String, comma: bool, depth: uint) $inline {
     if comma : jb.write_byte(output, ',')
     indent_newline(jb, output, depth)
     let n = name.bytes
@@ -693,7 +835,7 @@ fn write_json_prop_key_pretty(jb: *JsonBuf, output: ByteBuffer, name: String, co
     jb.write_byte_unchecked(' ')
 }
 
-fn write_json_tagged_key[const PRETTY: bool](jb: *JsonBuf, output: ByteBuffer, name: String, comma: bool, depth: uint) $inline {
+fn write_json_tagged_key[const PRETTY: bool](jb: local mut &JsonBuf, output: ByteBuffer, name: String, comma: bool, depth: uint) $inline {
     if comma : jb.write_byte(output, ',')
     #if PRETTY
     indent_newline(jb, output, depth)
@@ -710,34 +852,7 @@ fn write_json_tagged_key[const PRETTY: bool](jb: *JsonBuf, output: ByteBuffer, n
 //   1..127   = short escape char ('n', 'r', 't', 'f', 'b', '\\', '"')
 //   254      = other control char (< 0x20) -> \u00xx
 //   255      = non-ASCII byte (>= 0x80)    -> UTF-8 validate / \ufffd
-global json_escape_class_ready: bool (false)
-global json_escape_class: [u8 x 256] ({ 0... })
-
-fn get_json_escape_class() *[u8 x 256] $inline {
-    if !json_escape_class_ready : init_json_escape_class()
-    return @ref(json_escape_class)
-}
-
-fn init_json_escape_class() {
-    let i: uint = 0
-    while i < 32 {
-        json_escape_class[i] = 254
-        i++
-    }
-    json_escape_class['\n'] = 'n'
-    json_escape_class['\r'] = 'r'
-    json_escape_class['\t'] = 't'
-    json_escape_class['\f'] = 'f'
-    json_escape_class['\b'] = 'b'
-    json_escape_class['\\'] = '\\'
-    json_escape_class['"'] = '"'
-    i = 128
-    while i < 256 {
-        json_escape_class[i] = 255
-        i++
-    }
-    json_escape_class_ready = true
-}
+value JSON_ESCAPE_CLASS ("\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfebtn\xfefr\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe\x00\x00\"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\\\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")
 
 fn write_json_float(number: float, output: ByteBuffer) {
     let jb = JsonBuf.from(output)
@@ -748,7 +863,7 @@ fn write_json_float(number: float, output: ByteBuffer) {
 
 fn write_json_string(value: local &[u8], output: ByteBuffer) {
     let jb = JsonBuf.from(output)
-    write_json_string_buf(value, @ref(jb), output)
+    write_json_string_buf(value, &jb, output)
     jb.flush(output)
 }
 
@@ -764,14 +879,56 @@ fn json_byte_is_special(ch: u8) bool $inline {
     return ch < 32 || ch == '"' || ch == '\\' || ch >= 0x80
 }
 
-fn write_json_string_buf(value: local &[u8], jb: *JsonBuf, output: ByteBuffer) {
+// Writes the escape or UTF-8 sequence starting at `p[idx]` into `dst[o..]`.
+// Returns `(in_advance) | (out_advance << 8)` in one integer to avoid tuple spills.
+fn write_json_special_byte(p: *[u8], bytes: uint, idx: uint, dst: *[u8], o: uint, cls: u8) uint $inline {
+    if cls == 255 {
+        let seq = utf8_sequence_bytes_ptr(p, bytes, idx)
+        if seq == 2 {
+            @ptrv(dst.@offset(o), u16) = @ptrv(p.@offset(idx), u16)
+            return 2 | (2 << 8)
+        }
+        if seq == 3 {
+            @ptrv(dst.@offset(o), u16) = @ptrv(p.@offset(idx), u16)
+            @ptrv(dst, u8, o + 2) = @ptrv(p, u8, idx + 2)
+            return 3 | (3 << 8)
+        }
+        if seq == 4 {
+            @ptrv(dst.@offset(o), u32) = @ptrv(p.@offset(idx), u32)
+            return 4 | (4 << 8)
+        }
+        @ptrv(dst, u8, o) = '\\'
+        @ptrv(dst, u8, o + 1) = 'u'
+        @ptrv(dst, u8, o + 2) = 'f'
+        @ptrv(dst, u8, o + 3) = 'f'
+        @ptrv(dst, u8, o + 4) = 'f'
+        @ptrv(dst, u8, o + 5) = 'd'
+        return 1 | (6 << 8)
+    }
+    if cls == 254 {
+        let ch = @ptrv(p, u8, idx)
+        let hex = "0123456789abcdef".data
+        @ptrv(dst, u8, o) = '\\'
+        @ptrv(dst, u8, o + 1) = 'u'
+        @ptrv(dst, u8, o + 2) = '0'
+        @ptrv(dst, u8, o + 3) = '0'
+        @ptrv(dst, u8, o + 4) = @ptrv(hex, u8, (ch >> 4).to(uint))
+        @ptrv(dst, u8, o + 5) = @ptrv(hex, u8, (ch & 15).to(uint))
+        return 1 | (6 << 8)
+    }
+    @ptrv(dst, u8, o) = '\\'
+    @ptrv(dst, u8, o + 1) = cls
+    return 1 | (2 << 8)
+}
+
+fn write_json_string_buf(value: local &[u8], jb: local mut &JsonBuf, output: ByteBuffer) {
     @unsafe
     let bytes = value.length
     jb.ensure(output, bytes + 2)
     let dst = jb.data.@offset(jb.pos)
     @ptrv(dst, u8, 0) = '"'
-    let out_p = dst.@offset(1)
-    let p = value.data
+    let out_p: *[u8] = dst.@offset(1)
+    let p: *[u8] = value.data
 
     if bytes < 16 {
         if bytes >= 8 {
@@ -818,136 +975,184 @@ fn write_json_string_buf(value: local &[u8], jb: *JsonBuf, output: ByteBuffer) {
                 return
             }
         }
-        // Slow fallback for short strings containing an escape or non-ASCII byte
-        let tbl = get_json_escape_class()
-        let i: uint = 0
-        while i < bytes {
-            let ch = @ptrv(p, u8, i)
-            if tbl[ch] != 0 : break
-            @ptrv(out_p, u8, i) = ch
-            i++
-        }
-        write_json_string_slow(value, i, jb, output)
+        write_json_string_slow(value, 0, jb, output)
         return
     }
 
-    // Long string (>= 16 bytes): 16-byte SIMD loop + overlapping 16-byte tail
+    // Long string (>= 16 bytes): 32-byte + 16-byte SIMD speculative copy + overlapping tail
+    let i: uint = 0
+    if bytes >= 32 {
+        let c32_32 = $splat[i8x32](32)
+        let q32 = $splat[u8x32]('"')
+        let s32 = $splat[u8x32]('\\')
+        while bytes - i >= 32 {
+            let src_chunk = [u8]{ owner: null, data: p.@offset(i), length: 32 }
+            let dst_chunk = [u8]{ owner: null, data: out_p.@offset(i), length: 32 }
+            let block = $load[u8x32](src_chunk, 0)
+            $store(dst_chunk, 0, block)
+            let special = $lt($bitcast[i8x32](block), c32_32) | $eq(block, q32) | $eq(block, s32)
+            let hits = $mask_bits(special)
+            if hits != 0 {
+                write_json_string_slow(value, i + hits.trailing_zeros(), jb, output)
+                return
+            }
+            i += 32
+        }
+    }
     let c32 = $splat[i8x16](32)
     let quote = $splat[u8x16]('"')
     let slash = $splat[u8x16]('\\')
-    let i: uint = 0
-    while bytes - i >= 16 {
-        let block = $load[u8x16](value, i)
+    if bytes - i >= 16 {
+        let src_chunk = [u8]{ owner: null, data: p.@offset(i), length: 16 }
+        let dst_chunk = [u8]{ owner: null, data: out_p.@offset(i), length: 16 }
+        let block = $load[u8x16](src_chunk, 0)
+        $store(dst_chunk, 0, block)
         let special = $lt($bitcast[i8x16](block), c32) | $eq(block, quote) | $eq(block, slash)
         let hits = $mask_bits(special)
         if hits != 0 {
-            let clean = hits.trailing_zeros()
-            if clean > 0 {
-                json_copy_short(p.@offset(i), out_p.@offset(i), clean)
-                i += clean
-            }
-            write_json_string_slow(value, i, jb, output)
+            write_json_string_slow(value, i + hits.trailing_zeros(), jb, output)
             return
         }
-        mem.copy_bytes(p.@offset(i), out_p.@offset(i), 16)
         i += 16
     }
     if i < bytes {
         let tail_off = bytes - 16
-        let block = $load[u8x16](value, tail_off)
+        let src_chunk = [u8]{ owner: null, data: p.@offset(tail_off), length: 16 }
+        let block = $load[u8x16](src_chunk, 0)
         let special = $lt($bitcast[i8x16](block), c32) | $eq(block, quote) | $eq(block, slash)
         let hits = $mask_bits(special)
         if hits != 0 {
-            // Find first special byte at or after i
-            let tbl = get_json_escape_class()
+            let tbl: *[u8] = JSON_ESCAPE_CLASS.data
             while i < bytes {
                 let ch = @ptrv(p, u8, i)
-                if tbl[ch] != 0 : break
+                if @ptrv(tbl, u8, ch) != 0 : break
                 @ptrv(out_p, u8, i) = ch
                 i++
             }
             write_json_string_slow(value, i, jb, output)
             return
         }
-        mem.copy_bytes(p.@offset(tail_off), out_p.@offset(tail_off), 16)
+        let dst_chunk = [u8]{ owner: null, data: out_p.@offset(tail_off), length: 16 }
+        $store(dst_chunk, 0, block)
     }
     @ptrv(out_p, u8, bytes) = '"'
     jb.pos += bytes + 2
 }
 
-fn write_json_string_slow(value: local &[u8], clean_prefix: uint, jb: *JsonBuf, output: ByteBuffer) {
+fn write_json_string_slow(value: local &[u8], clean_prefix: uint, jb: local mut &JsonBuf, output: ByteBuffer) $noinline {
+    @unsafe
     let bytes = value.length
-    let p = value.data
-    let tbl = get_json_escape_class()
+    let p: *[u8] = value.data
+    let tbl: *[u8] = JSON_ESCAPE_CLASS.data
 
     // Opening quote and clean_prefix are already written in jb.data[jb.pos .. jb.pos + 1 + clean_prefix].
-    // Advance jb.pos first so a buffer growth preserves them.
     jb.pos += 1 + clean_prefix
 
-    let tail_size: uint = 1 // closing '"'
     let i = clean_prefix
-    while i < bytes {
-        let ch = @ptrv(p, u8, i)
-        let cls = tbl[ch]
-        if cls == 0 {
-            tail_size++
-        } else if cls == 254 {
-            tail_size += 6
-        } else if cls == 255 {
-            let sequence_bytes = utf8_sequence_bytes[local &[u8]](value, bytes, i)
-            if sequence_bytes == 0 : tail_size += 6
-            else : tail_size += sequence_bytes
-            i += sequence_bytes > 0 ? sequence_bytes : 1
-            continue
-        } else {
-            tail_size += 2
-        }
-        i++
-    }
-
-    jb.ensure(output, tail_size)
-    let hex = "0123456789abcdef".data
-    let dst = jb.data.@offset(jb.pos)
-    let offset: uint = 0
-    i = clean_prefix
-    while i < bytes {
-        let ch = @ptrv(p, u8, i)
-        let cls = tbl[ch]
-        if cls == 0 {
-            @ptrv(dst, u8, offset++) = ch
-        } else if cls == 254 {
-            @ptrv(dst, u8, offset++) = '\\'
-            @ptrv(dst, u8, offset++) = 'u'
-            @ptrv(dst, u8, offset++) = '0'
-            @ptrv(dst, u8, offset++) = '0'
-            @ptrv(dst, u8, offset++) = @ptrv(hex, u8, (ch >> 4).to(uint))
-            @ptrv(dst, u8, offset++) = @ptrv(hex, u8, (ch & 15).to(uint))
-        } else if cls == 255 {
-            let sequence_bytes = utf8_sequence_bytes[local &[u8]](value, bytes, i)
-            if sequence_bytes == 0 {
-                @ptrv(dst, u8, offset++) = '\\'
-                @ptrv(dst, u8, offset++) = 'u'
-                @ptrv(dst, u8, offset++) = 'f'
-                @ptrv(dst, u8, offset++) = 'f'
-                @ptrv(dst, u8, offset++) = 'f'
-                @ptrv(dst, u8, offset++) = 'd'
-            } else {
-                let n: uint = 0
-                while n < sequence_bytes {
-                    @ptrv(dst, u8, offset++) = @ptrv(p, u8, i + n)
-                    n++
-                }
+    let rem = bytes - i
+    if rem < 16 {
+        jb.ensure(output, rem * 6 + 4)
+        let dst: *[u8] = jb.data.@offset(jb.pos)
+        let out: uint = 0
+        while i < bytes {
+            let ch = @ptrv(p, u8, i)
+            let cls = @ptrv(tbl, u8, ch)
+            if cls == 0 {
+                @ptrv(dst, u8, out++) = ch
+                i++
+                continue
             }
-            i += sequence_bytes > 0 ? sequence_bytes : 1
-            continue
-        } else {
-            @ptrv(dst, u8, offset++) = '\\'
-            @ptrv(dst, u8, offset++) = cls
+            let adv = write_json_special_byte(p, bytes, i, dst, out, cls)
+            i += adv & 0xFF
+            out += adv >> 8
         }
-        i++
+        @ptrv(dst, u8, out++) = '"'
+        jb.pos += out
+        return
     }
-    @ptrv(dst, u8, offset++) = '"'
-    jb.pos += offset
+    write_json_string_slow_long(value, i, jb, output)
+}
+
+fn write_json_string_slow_long(value: local &[u8], start: uint, jb: local mut &JsonBuf, output: ByteBuffer) $noinline {
+    @unsafe
+    let bytes = value.length
+    let p: *[u8] = value.data
+    let tbl: *[u8] = JSON_ESCAPE_CLASS.data
+    let i = start
+    while i < bytes {
+        let rem = bytes - i
+        let chunk_len = rem > 512 ? 512 : rem
+        let chunk_end = i + chunk_len
+        // 6x max expansion per input byte + 36 bytes for speculative 32B store, UTF-8 straddle and closing '"'
+        jb.ensure(output, chunk_len * 6 + 36)
+        let dst: *[u8] = jb.data.@offset(jb.pos)
+        let out: uint = 0
+
+        if i + 32 <= chunk_end {
+            let c32_32 = $splat[i8x32](32)
+            let q32 = $splat[u8x32]('"')
+            let s32 = $splat[u8x32]('\\')
+            while i + 32 <= chunk_end {
+                let src_chunk = [u8]{ owner: null, data: p.@offset(i), length: 32 }
+                let dst_chunk = [u8]{ owner: null, data: dst.@offset(out), length: 32 }
+                let block = $load[u8x32](src_chunk, 0)
+                $store(dst_chunk, 0, block)
+                let special = $lt($bitcast[i8x32](block), c32_32) | $eq(block, q32) | $eq(block, s32)
+                let hits = $mask_bits(special)
+                if hits == 0 {
+                    i += 32
+                    out += 32
+                    continue
+                }
+                let tz = hits.trailing_zeros()
+                i += tz
+                out += tz
+                let cls = @ptrv(tbl, u8, @ptrv(p, u8, i))
+                let adv = write_json_special_byte(p, bytes, i, dst, out, cls)
+                i += adv & 0xFF
+                out += adv >> 8
+            }
+        }
+        if i + 16 <= chunk_end {
+            let c32_16 = $splat[i8x16](32)
+            let q16 = $splat[u8x16]('"')
+            let s16 = $splat[u8x16]('\\')
+            while i + 16 <= chunk_end {
+                let src_chunk = [u8]{ owner: null, data: p.@offset(i), length: 16 }
+                let dst_chunk = [u8]{ owner: null, data: dst.@offset(out), length: 16 }
+                let block = $load[u8x16](src_chunk, 0)
+                $store(dst_chunk, 0, block)
+                let special = $lt($bitcast[i8x16](block), c32_16) | $eq(block, q16) | $eq(block, s16)
+                let hits = $mask_bits(special)
+                if hits == 0 {
+                    i += 16
+                    out += 16
+                    continue
+                }
+                let tz = hits.trailing_zeros()
+                i += tz
+                out += tz
+                let cls = @ptrv(tbl, u8, @ptrv(p, u8, i))
+                let adv = write_json_special_byte(p, bytes, i, dst, out, cls)
+                i += adv & 0xFF
+                out += adv >> 8
+            }
+        }
+        while i < chunk_end {
+            let ch = @ptrv(p, u8, i)
+            let cls = @ptrv(tbl, u8, ch)
+            if cls == 0 {
+                @ptrv(dst, u8, out++) = ch
+                i++
+                continue
+            }
+            let adv = write_json_special_byte(p, bytes, i, dst, out, cls)
+            i += adv & 0xFF
+            out += adv >> 8
+        }
+        jb.pos += out
+    }
+    jb.write_byte(output, '"')
 }
 
 fn json_swar_has_escape(word: u64) bool $inline {
@@ -964,14 +1169,14 @@ fn json_byte_needs_escape(ch: u8) bool $inline {
 
 // Encodes valid UTF-8 bytes as a JSON string: escapes control chars, '"' and '\\',
 // and copies valid non-ASCII UTF-8 bytes directly through the SIMD/SWAR fast paths.
-fn write_json_valid_utf8_buf(value: local &[u8], jb: *JsonBuf, output: ByteBuffer) {
+fn write_json_valid_utf8_buf(value: local &[u8], jb: local mut &JsonBuf, output: ByteBuffer) {
     @unsafe
     let bytes = value.length
     jb.ensure(output, bytes + 2)
     let dst = jb.data.@offset(jb.pos)
     @ptrv(dst, u8, 0) = '"'
-    let out_p = dst.@offset(1)
-    let p = value.data
+    let out_p: *[u8] = dst.@offset(1)
+    let p: *[u8] = value.data
 
     if bytes < 16 {
         if bytes >= 8 {
@@ -1070,15 +1275,15 @@ fn write_json_valid_utf8_buf(value: local &[u8], jb: *JsonBuf, output: ByteBuffe
     jb.pos += bytes + 2
 }
 
-fn write_json_valid_utf8_slow(p: *[u8], bytes: uint, clean_prefix: uint, jb: *JsonBuf, output: ByteBuffer) {
-    let tbl = get_json_escape_class()
+fn write_json_valid_utf8_slow(p: *[u8], bytes: uint, clean_prefix: uint, jb: local mut &JsonBuf, output: ByteBuffer) {
+    let tbl: *[u8] = JSON_ESCAPE_CLASS.data
     jb.pos += 1 + clean_prefix
 
     let tail_size: uint = 1
     let i = clean_prefix
     while i < bytes {
         let ch = @ptrv(p, u8, i)
-        let cls = tbl[ch]
+        let cls = @ptrv(tbl, u8, ch)
         if cls == 0 || cls == 255 : tail_size++
         else if cls == 254 : tail_size += 6
         else : tail_size += 2
@@ -1092,7 +1297,7 @@ fn write_json_valid_utf8_slow(p: *[u8], bytes: uint, clean_prefix: uint, jb: *Js
     i = clean_prefix
     while i < bytes {
         let ch = @ptrv(p, u8, i)
-        let cls = tbl[ch]
+        let cls = @ptrv(tbl, u8, ch)
         if cls == 0 || cls == 255 {
             @ptrv(dst, u8, offset++) = ch
         } else if cls == 254 {
@@ -1115,15 +1320,14 @@ fn write_json_valid_utf8_slow(p: *[u8], bytes: uint, clean_prefix: uint, jb: *Js
 // Maps, sets and deques write their members directly, without building a Value copy first
 extend HashMap[JSON_WRITE_KEY, JSON_WRITE_VALUE] {
     #if JSON_WRITE_KEY.$is_type_of(String) || (JSON_WRITE_KEY.$is_integer && !JSON_WRITE_KEY.$is_enum)
-    - fn write_json_auto[const PRETTY: bool](jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_json_auto[const PRETTY: bool](jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) {
         jb.write_byte(output, '{')
         depth++
         let index: uint = 0
         each this as item, key {
-            if index++ > 0 : jb.write_byte(output, ',')
             #if PRETTY
+            if index++ > 0 : jb.write_byte(output, ',')
             indent_newline(jb, output, depth)
-            #end
             #if JSON_WRITE_KEY.$is_type_of(String)
             write_json_string_buf(key, jb, output)
             #else
@@ -1136,10 +1340,22 @@ extend HashMap[JSON_WRITE_KEY, JSON_WRITE_VALUE] {
             #end
             jb.write_byte_unchecked('"')
             #end
-            #if PRETTY
             jb.write_str(output, ": ")
             #else
-            jb.write_byte(output, ':')
+            #if JSON_WRITE_KEY.$is_type_of(String)
+            write_json_key_compact(key, index++ > 0, jb, output)
+            #else
+            if index++ > 0 : jb.write_byte(output, ',')
+            jb.ensure(output, 27)
+            jb.write_byte_unchecked('"')
+            #if JSON_WRITE_KEY.$is_signed
+            jb.write_int_unchecked(key.to(int))
+            #else
+            jb.write_uint_unchecked(key.to(uint))
+            #end
+            jb.write_byte_unchecked('"')
+            jb.write_byte_unchecked(':')
+            #end
             #end
             write_typed[PRETTY](item, jb, output, depth, stack)
         }
@@ -1154,20 +1370,18 @@ extend HashMap[JSON_WRITE_KEY, JSON_WRITE_VALUE] {
 
 extend FlatMap[JSON_WRITE_FLAT_KEY, JSON_WRITE_FLAT_VALUE] {
     #if JSON_WRITE_FLAT_KEY.$is_type_of(String)
-    - fn write_json_auto[const PRETTY: bool](jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_json_auto[const PRETTY: bool](jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) {
         jb.write_byte(output, '{')
         depth++
         let index: uint = 0
         each this as item, key {
+            #if PRETTY
             if index++ > 0 : jb.write_byte(output, ',')
-            #if PRETTY
             indent_newline(jb, output, depth)
-            #end
             write_json_string_buf(key, jb, output)
-            #if PRETTY
             jb.write_str(output, ": ")
             #else
-            jb.write_byte(output, ':')
+            write_json_key_compact(key, index++ > 0, jb, output)
             #end
             write_typed[PRETTY](item, jb, output, depth, stack)
         }
@@ -1180,7 +1394,7 @@ extend FlatMap[JSON_WRITE_FLAT_KEY, JSON_WRITE_FLAT_VALUE] {
     #end
 }
 
-fn write_json_seq[T, const PRETTY: bool](seq: T, jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+fn write_json_seq[T, const PRETTY: bool](seq: T, jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) {
     jb.write_byte(output, '[')
     depth++
     let index: uint = 0
@@ -1199,13 +1413,13 @@ fn write_json_seq[T, const PRETTY: bool](seq: T, jb: *JsonBuf, output: ByteBuffe
 }
 
 extend HashSet[JSON_WRITE_SET_ITEM] {
-    - fn write_json_auto[const PRETTY: bool](jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_json_auto[const PRETTY: bool](jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) {
         write_json_seq[SELF, PRETTY](this, jb, output, depth, stack)
     }
 }
 
 extend Deque[JSON_WRITE_DEQUE_ITEM] {
-    - fn write_json_auto[const PRETTY: bool](jb: *JsonBuf, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    - fn write_json_auto[const PRETTY: bool](jb: local mut &JsonBuf, output: ByteBuffer, depth: uint, stack: local mut &EncodeStack) {
         write_json_seq[SELF, PRETTY](this, jb, output, depth, stack)
     }
 }
