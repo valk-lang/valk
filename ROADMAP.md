@@ -4,7 +4,7 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.11.0
++ Release 0.11.0
 + Language ergonomics:
   + Inferred `match` expression result types (`match x { ... }` without `: Type`), including `null` arm widening to `?T` and untyped numeric literal reconciliation, plus `<{ ... }` value-scope `null` first-return widening
   + Arrow closures (`fn(x) => expr`), standalone closure return-type inference, error-type inheritance (`!Err`), callable-union arity disambiguation, and improved closure parameter inference in `[T]` and `$T` generic calls
@@ -12,13 +12,17 @@
   + Struct/class field shorthand (`Point { x, y }`, `.{ x, y }`), bare `return { x, y }`, zero-alloc empty `.{}` for `local &[T]`, owned slice `.{ ... }` initializers, and union `.{ ... }` inference
   + Dot shorthand everywhere context knows the type: LHS of `==`/`!=` (`.green == col`), ternary `then`-branches, chained `.new().add(5)`, `is .variant`, type unions, multi-variable typed `let`, and flow-narrowed nullable tuple destructuring
   + Null-comparison narrowing (`x != null` / `x == null` narrow identically to `isset(x)`), duplicate `_` wildcards in `each`, and automatic temporary-to-read-only `local &T` borrowing
++ Compiler & build performance:
+  + Sped up debug, release, and incremental builds with build-fingerprint caching, parallel sharded release compilation, and fast non-optimized codegen (`LLVMCodeGenLevelLess` + `always-inline`)
+  + `--release` now enables whole-program LTO by default for maximum performance; added `--release-fast` for faster parallel sharded release builds without whole-program LTO, and `--lto` for explicit whole-program optimization
 + Standard library API & performance (`docs/guidelines.md`):
   + Accepted `local &[u8]` across read-only text/byte APIs (`core`, `log`, `time`, `crypto`, `fs`, `regex`, `template`, `validate`, `http`, `net`, `HashMap`, `HashSet`, `FlatMap`, `BTreeMap`, `BTreeSet`, and `ResponseWriter.send`/`PendingResponse.send` `content_type`), accepted `local &[T]` in `Array.{append_many, prepend_many}`, and added zero-allocation `char.to_bytes() $auto` and `u8.to_ascii_string()`
   + Replaced `""` optional defaults with `?local &[u8] (null)` in `String.{is_alpha, is_alpha_numeric}`, `fs.create_temp_file`, and `regex.Regex.new`; renamed `DateTime.{new_in, now_in, from_format_in}` to `*_in_zone` (freeing `_in` for buffer writers), renamed `Cidr.new(addr, prefix_bits)` and `ByteBuffer.starts_with(part)`, aligned `http.Response.{file, stream}` parameter order with `ResponseWriter.{send_file, send_stream}`, and hid `net.Ssl.custom_error` and `HashMap.*_for_test`
-  + Expanded `&[T]` (`is_empty`, `first`, `last`, `contains`, `index_of`), `&[u8]` (`ends_with`, `contains`, `contains_byte`, `index_of`, `last_index_of`, `last_index_of_byte`, zero-copy `trim`/`ltrim`/`rtrim`), `ByteBuffer` (`is_empty`, `equals`, `ends_with`, `contains`), `Array` (`find_index`, `count`, `flat_map`, `join()` default divider), and `http.{ResponseWriter, PendingResponse}.send_json`
+  + Expanded `&[T]` (`is_empty`, `first`, `last`, `contains`, `index_of`), `&[u8]` (`ends_with`, `contains`, `contains_byte`, `index_of`, `last_index_of`, `last_index_of_byte`, zero-copy `trim`/`ltrim`/`rtrim`), `ByteBuffer` (`is_empty`, `equals`, `ends_with`, `contains`), `Array` (`find_index`, `count`, `flat_map`, `join()` default divider), `http.{ResponseWriter, PendingResponse}.send_json`, `coro.makeway`, and generic `thread.run` with configurable CPU-scaled task pool (`thread.task_limit`/`set_task_limit`)
   + Added `_in`/`_into` variants across `String` (`lower_into`, `upper_into`, `replace_into`, `repeat_into`, `pad_left_into`, `pad_right_into`, `escape_into`, `unescape_into`), `Number` (`to_string_in/into`, `to_hex_in/into`), `DateTime` (`to_string_in/into`), `crypto.Blake2b` (`is Hasher` + `hash/hash_in/hash_into`), `crypto.argon2id_hash_in`, `url` (`host_with_port_into`, `remove_dot_segments_into`), `http.CookieJar.header_for_into`, and `net.Ssl.peer_certificate_sha256_in/into`
   + Added `reset()` to `io.LineReader`, `compress.Compressor`, and `compress.Decompressor`, and `$to` on `net.SocketAddress.to_string()`
-  + Fixed `coro.temp_buffer()` aliasing and short-write bugs across `crypto`, `json`, `time`, `net`, `core`, `fs`, `html`, and `template`; made `DateTime.format_in` allocation-free; eliminated hot-path and loop allocations, switched queues to `Deque`, and added `ByteBuffer` fast paths across the standard library
+  + Optimized JSON DOM round-trip (`json.decode`/`encode_into` generic specialization preserving caller region allocation for `local &[u8]` and `ByteBuffer`, single-pass `u8x32`/`u8x16` SIMD string encoding, in-place UTF-8 validation, stack `EncodeStack`, pre-sized containers, fast `String` hashing & `HashMap` key comparison), HTTP/2 inline request handling & HPACK decode/encode, HTML SIMD escaping, template `@each` rendering, byte-slice comparisons, and `Array.sort`
+  + Fixed `coro.temp_buffer()` aliasing and short-write bugs across stdlib, made `DateTime.format_in` allocation-free, eliminated hot-path and loop allocations, switched queues to `Deque`, fixed `valk fmt` handling of `local struct`, and kept fixed-input buffers alive across `compress.decompress` / `decompress_into`
 
 + Release 0.10.15
 + Standard library (`json`, `crypto`): added reusable `json.Document`, in-place `json.View` array mutations (`swap`, `reverse_range`), and direct `View` encoding; added reusable keyed `crypto.Aead`, zero-allocation `crypto.{encrypt_in, decrypt_in, seal_in, unseal_in}`, and `crypto.Blake2b.reset`
