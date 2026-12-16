@@ -2,7 +2,7 @@
 .DEFAULT_GOAL := valk
 .DELETE_ON_ERROR:
 
-VERSION := 0.11.1
+VERSION := 0.11.2
 
 SRC := $(wildcard src/*.valk src/*/*.valk)
 LIB_SRC := $(wildcard lib/src/*.valk lib/src/*/*.valk lib/src/*/*/*.valk lib/src/*/*/*/*.valk)
