@@ -58,15 +58,35 @@ fn deflate_init_tables() {
     deflate_tables_ready = true
 }
 
-// Adds `pos` to its hash chain and returns the previous head (position + 1)
-fn deflate_insert(data: ptr, head: ptr, prev: ptr, shift: uint, pos: uint) uint $inline {
+// Adds `pos` to its hash chain and returns the previous head (position + base, or < base if empty)
+fn deflate_insert(data: ptr, head: ptr, prev: ptr, shift: uint, pos: uint, base: uint) uint $inline {
     let h = ((@ptrv(data.@offset(pos), u32).to(uint) * 2654435761) & 0xffffffff) >> shift
-    let first = @ptrv(head, u32, h)
+    let first = @ptrv(head, u32, h).to(uint)
+    let cur = pos + base
     // The distance back to the previous position, 0 when none is in reach
-    let d = pos + 1 - first.to(uint)
-    @ptrv(prev, u16, pos & deflate_window_mask) = (first == 0 || d > deflate_window) ? 0 : d.to(u16)
-    @ptrv(head, u32, h) = (pos + 1).to(u32)
-    return first.to(uint)
+    let d = first >= base ? cur - first : 0
+    @ptrv(prev, u16, pos & deflate_window_mask) = (d == 0 || d > deflate_window) ? 0 : d.to(u16)
+    @ptrv(head, u32, h) = cur.to(u32)
+    return first
+}
+
+// Measures match length >= 4 between `other` and `scan`, up to `limit`
+fn deflate_match_len(other: ptr, scan: ptr, limit: uint) uint $inline {
+    let n: uint = 4
+    while true {
+        if n + 8 > limit {
+            while n < limit && @ptrv(other, u8, n) == @ptrv(scan, u8, n) : n++
+            return n
+        }
+        let diff = @ptrv(other.@offset(n), u64) ^ @ptrv(scan.@offset(n), u64)
+        if diff != 0 : return n + (diff.trailing_zeros() >> 3)
+        n += 8
+    }
+    return n
+}
+
+fn deflate_hash4(word: u32, shift: uint) uint $inline {
+    return (word * 2654435761).to(uint) >> shift
 }
 
 // Records a match as symbol `n`: (1 << 31) | (length code << 26) |
@@ -124,15 +144,18 @@ struct Codes {
     // Length-limited Huffman code lengths from symbol frequencies
     fn assign_lengths(freq: ptr, n: uint, max_length: uint) {
         @unsafe
-        mem.clear_bytes(@ref(this.lengths).@cast(ptr), 288)
+        mem.clear_bytes(@ref(this.lengths).@cast(ptr), n)
         mem.clear_bytes(@ref(this.counts).@cast(ptr), 32)
         // Used symbols sorted by frequency, ties by symbol. Frequencies fit
         // 16 bits: a block has at most deflate_block_symbols symbols
         let order: [u16 x 288] = @undefined
         let used: uint = 0
+        let max_freq: u32 = 0
         let i: uint = 0
         while i < n {
-            if @ptrv(freq, u32, i) != 0 {
+            let f = @ptrv(freq, u32, i)
+            if f != 0 {
+                if f > max_freq : max_freq = f
                 order[used] = i.to(u16)
                 used++
             }
@@ -144,6 +167,8 @@ struct Codes {
             this.counts[1] = 1
             return
         }
+        let sorted = @ref(order).@cast(ptr)
+        let other: [u16 x 288] = @undefined
         if used <= 32 {
             // Insertion sort
             i = 1
@@ -158,9 +183,36 @@ struct Codes {
                 order[k] = sym
                 i++
             }
+        } else if max_freq < 256 {
+            // Single-pass counting sort over 0..max_freq
+            let range = max_freq.to(uint) + 1
+            let buckets: [u16 x 256] = @undefined
+            mem.clear_bytes(@ref(buckets).@cast(ptr), range * 2)
+            i = 0
+            while i < used {
+                let b = @ptrv(freq, u32, order[i].to(uint)).to(uint)
+                buckets[b] = buckets[b] + 1
+                i++
+            }
+            let sum: u16 = 0
+            i = 0
+            while i < range {
+                let c = buckets[i]
+                buckets[i] = sum
+                sum += c
+                i++
+            }
+            i = 0
+            while i < used {
+                let sym = order[i]
+                let b = @ptrv(freq, u32, sym.to(uint)).to(uint)
+                other[buckets[b].to(uint)] = sym
+                buckets[b] = buckets[b] + 1
+                i++
+            }
+            sorted = @ref(other).@cast(ptr)
         } else {
-            // Stable radix sort on the low, then the high byte
-            let other: [u16 x 288] = @undefined
+            // Two-pass stable radix sort on low then high byte
             let from = @ref(order).@cast(ptr)
             let to = @ref(other).@cast(ptr)
             let shift: uint = 0
@@ -193,47 +245,42 @@ struct Codes {
                 to = t
                 shift += 8
             }
-            // Two passes leave the result back in `order`
+            sorted = from
         }
-        // Huffman tree: leaves are items 0..used, internal nodes follow.
-        // Both the sorted leaves and the created nodes form queues in
-        // increasing weight, so the two lightest items are at the fronts
-        let weights: [uint x 576] = @undefined
+        // Huffman tree: leaves are 0..used, internal nodes are used..next_node.
+        // Both ranges are monotonic in weight, so the two lightest sit at their fronts.
+        let weights: [u32 x 576] = @undefined
         let parent: [u16 x 576] = @undefined
         i = 0
         while i < used {
-            weights[i] = @ptrv(freq, u32, order[i].to(uint)).to(uint)
+            weights[i] = @ptrv(freq, u32, @ptrv(sorted, u16, i).to(uint))
             i++
         }
-        let queue: [u16 x 288] = @undefined
-        let queue_head: uint = 0
-        let queue_len: uint = 0
         let leaf: uint = 0
+        let node_head = used
         let next_node = used
-        while (used - leaf) + (queue_len - queue_head) >= 2 {
-            let picked: [uint x 2] = @undefined
-            let p: uint = 0
-            while p < 2 {
-                let take_leaf = leaf < used
-                if take_leaf && queue_head < queue_len {
-                    take_leaf = weights[leaf] <= weights[queue[queue_head].to(uint)]
-                }
-                if take_leaf {
-                    picked[p] = leaf
-                    leaf++
-                } else {
-                    picked[p] = queue[queue_head].to(uint)
-                    queue_head++
-                }
-                p++
+        while (used - leaf) + (next_node - node_head) >= 2 {
+            let a: uint = 0
+            if leaf < used && (node_head == next_node || weights[leaf] <= weights[node_head]) {
+                a = leaf
+                leaf++
+            } else {
+                a = node_head
+                node_head++
+            }
+            let b: uint = 0
+            if leaf < used && (node_head == next_node || weights[leaf] <= weights[node_head]) {
+                b = leaf
+                leaf++
+            } else {
+                b = node_head
+                node_head++
             }
             let node = next_node
             next_node++
-            weights[node] = weights[picked[0]] + weights[picked[1]]
-            parent[picked[0]] = node.to(u16)
-            parent[picked[1]] = node.to(u16)
-            queue[queue_len] = node.to(u16)
-            queue_len++
+            weights[node] = weights[a] + weights[b]
+            parent[a] = node.to(u16)
+            parent[b] = node.to(u16)
         }
         // Depths top down: a node's parent was created after it. Leaf depths are capped at max_length
         let depths: [u16 x 576] = @undefined
@@ -278,7 +325,7 @@ struct Codes {
                 length--
                 remaining = count[length]
             }
-            this.lengths[order[i].to(uint)] = length.to(u8)
+            this.lengths[@ptrv(sorted, u16, i).to(uint)] = length.to(u8)
             remaining--
             i++
         }
@@ -340,13 +387,15 @@ class Deflater {
     lazy: uint (0)
     nice: uint (0)
     max_chain: uint (0)
-    // Hash chains: the last position + 1 per hash (0 is empty), and per
-    // window slot the u16 distance to the previous position with the same
-    // hash (0 is none). Only the first 1 << (32 - hash_shift) heads are used
+    // Hash tables: positions are stored as `pos + base` (entries < `base` are stale,
+    // so `begin` rarely clears memory). Levels 1-3 use `head` as 2-way or 4-way
+    // buckets; levels 4-9 use 1-way `head` + `prev` hash chains.
     head: ptr (mem.calloc((1 << deflate_hash_bits) * 4))
     prev: ptr (mem.calloc(deflate_window * 2))
     hash_shift: uint (32 - deflate_hash_bits)
-    // Positions before this one are in the hash chains
+    base: uint (1)
+    next_base: uint (1)
+    // Positions before this one are in the hash tables
     hashed: uint (0)
     // Block symbols: literal < 256, or a match as `deflate_tally_match` stores it
     symbols: ptr (mem.calloc(deflate_block_symbols * 4))
@@ -388,6 +437,12 @@ class Deflater {
         mem.free(this.header_symbols)
     }
 
+    fn hash_max_bits() uint {
+        if this.level <= 1 : return deflate_hash_bits - 1
+        if this.level <= 3 : return deflate_hash_bits - 2
+        return deflate_hash_bits
+    }
+
     fn set_level(level: uint) {
         if level > 9 : level = 9
         this.level = level
@@ -396,31 +451,39 @@ class Deflater {
         this.nice = deflate_nice[level].to(uint)
         this.max_chain = deflate_chain[level].to(uint)
         this.switch_chains = level >= 4
+        this.hash_shift = 32 - this.hash_max_bits()
     }
 
-    // Empties the hash chains for new input of `length` bytes (uint.$max when
-    // unknown). Short inputs use fewer heads, so less is cleared and probed.
-    // The previous-position table needs no clearing: chains start at a head
-    // and every entry they reach was written for the current input
+    // Prepares hash tables for a new input of `length` bytes by advancing `base`
+    // so older entries read as stale without clearing memory.
     fn begin(length: uint) {
         @unsafe
+        let max_bits = this.hash_max_bits()
         let bits: uint = 9
-        while bits < deflate_hash_bits && (1 << bits) < length : bits++
+        while bits < max_bits && (1 << bits) < length : bits++
         this.hash_shift = 32 - bits
         this.hashed = 0
-        if this.level > 0 : mem.clear_bytes(this.head, (1 << bits) * 4)
+        if length >= 0x40000000 || this.next_base + length + 65536 >= 0x7fffffff {
+            if this.level > 0 : mem.clear_bytes(this.head, (1 << deflate_hash_bits) * 4)
+            this.base = 1
+            this.next_base = 1
+        } else {
+            this.base = this.next_base
+        }
+        this.next_base = this.base + 1
     }
 
-    // Moves the hash chains `shift` bytes down, after the caller dropped that
-    // many bytes from the front of its buffer
+    // Moves hash entries `shift` bytes down after dropping the front of the buffer
     fn slide(shift: uint) {
         let s = shift.to(u32)
-        let i: uint = 0
-        let heads: uint = 1 << (32 - this.hash_shift)
+        let min_val = (this.base + shift).to(u32)
+        let ways: uint = this.level == 1 ? 2 : ((this.level >= 2 && this.level <= 3) ? 4 : 1)
+        let heads: uint = (1 << (32 - this.hash_shift)) * ways
         let head = this.head
+        let i: uint = 0
         while i < heads {
             let v = @ptrv(head, u32, i)
-            @ptrv(head, u32, i) = v > s ? v - s : 0
+            @ptrv(head, u32, i) = v >= min_val ? v - s : 0
             i++
         }
         this.hashed = this.hashed > shift ? this.hashed - shift : 0
@@ -435,58 +498,221 @@ class Deflater {
             return
         }
         if !deflate_tables_ready : deflate_init_tables()
+        let base = this.base
+        if this.next_base <= base + length : this.next_base = base + length + 1
         // History positions take part in matching
         let pos = this.hashed
-        while pos < start && pos + deflate_min_match <= length {
-            deflate_insert(data, this.head, this.prev, this.hash_shift, pos)
-            pos++
+        if this.level == 1 {
+            let head = this.head
+            let shift = this.hash_shift
+            while pos < start && pos + deflate_min_match <= length {
+                let word = @ptrv(data.@offset(pos), u32)
+                let h4 = deflate_hash4(word, shift)
+                let pair = @ptrv(head, u64, h4)
+                @ptrv(head, u64, h4) = (pair << 32) | (pos + base).to(u64)
+                pos++
+            }
+            this.compress_ht2(data, length, start, final)
+        } else if this.level <= 3 {
+            let head = this.head
+            let shift = this.hash_shift
+            while pos < start && pos + deflate_min_match <= length {
+                let word = @ptrv(data.@offset(pos), u32)
+                let h4 = deflate_hash4(word, shift)
+                let b = head.@offset(h4 << 4)
+                let lo = @ptrv(b, u64)
+                let hi = @ptrv(b.@offset(8), u64)
+                @ptrv(b, u64) = (lo << 32) | (pos + base).to(u64)
+                @ptrv(b.@offset(8), u64) = (hi << 32) | (lo >> 32)
+                pos++
+            }
+            this.compress_ht4(data, length, start, final)
+        } else {
+            while pos < start && pos + deflate_min_match <= length {
+                deflate_insert(data, this.head, this.prev, this.hash_shift, pos, base)
+                pos++
+            }
+            this.compress_lazy(data, length, start, final)
         }
-        if this.level == 1 : this.compress_single(data, length, start, final)
-        else if this.level <= 3 : this.compress_fast(data, length, start, final)
-        else : this.compress_lazy(data, length, start, final)
         this.hashed = length >= deflate_min_match ? length - deflate_min_match + 1 : 0
     }
 
-    // Greedy matching: each position takes the longest match found there.
-    // The hot loops keep the symbol count and tables in locals
-    fn compress_fast(data: ptr, length: uint, start: uint, final: bool) {
+    // Level 1: 2-way associative 4-byte hash table + 1-step lazy peek
+    fn compress_ht2(data: ptr, length: uint, start: uint, final: bool) {
         @unsafe
         let pos = start
         let block_start = start
-        let max_insert = this.lazy
         let head = this.head
-        let prev = this.prev
         let shift = this.hash_shift
+        let base = this.base
         let symbols = this.symbols
         let lit_freq = this.lit_freq
         let dist_freq = this.dist_freq
         let n = this.symbol_count
-        while pos < length {
+        let max_distance = this.max_distance
+        let end_match = length >= deflate_min_match ? length - deflate_min_match + 1 : 0
+        let misses: uint = 0
+        while pos < end_match {
             let left = length - pos
-            let len: uint = 0
-            if left >= deflate_min_match {
-                let cur = deflate_insert(data, head, prev, shift, pos)
-                if cur != 0 : len = this.longest_match(data, pos, cur, deflate_min_match - 1, left > deflate_max_match ? deflate_max_match : left)
-            }
-            if len != 0 {
-                deflate_tally_match(symbols, n, lit_freq, dist_freq, len, this.match_distance)
-                n++
-                let end = pos + len
-                pos++
-                if len <= max_insert {
-                    while pos < end && pos + deflate_min_match <= length {
-                        deflate_insert(data, head, prev, shift, pos)
-                        pos++
+            let scan = data.@offset(pos)
+            let word = @ptrv(scan, u32)
+            let h4 = deflate_hash4(word, shift)
+            let pair = @ptrv(head, u64, h4)
+            let cur = pos + base
+            @ptrv(head, u64, h4) = (pair << 32) | cur.to(u64)
+
+            let limit = left > deflate_max_match ? deflate_max_match : left
+            let best: uint = 0
+            let best_dist: uint = 0
+
+            let s0 = (pair & 0xffffffff).to(uint)
+            if s0 >= base {
+                let d0 = cur - s0
+                if d0 <= max_distance {
+                    let o0 = data.@offset(s0 - base)
+                    if @ptrv(o0, u32) == word {
+                        best = deflate_match_len(o0, scan, limit)
+                        best_dist = d0
                     }
                 }
-                pos = end
+            }
+            if best < 32 {
+                let s1 = (pair >> 32).to(uint)
+                if s1 >= base {
+                    let d1 = cur - s1
+                    if d1 <= max_distance {
+                        let o1 = data.@offset(s1 - base)
+                        if best == 0 {
+                            if @ptrv(o1, u32) == word {
+                                best = deflate_match_len(o1, scan, limit)
+                                best_dist = d1
+                            }
+                        } else if @ptrv(o1.@offset(best - 3), u32) == @ptrv(scan.@offset(best - 3), u32) && @ptrv(o1, u32) == word {
+                            let l1 = deflate_match_len(o1, scan, limit)
+                            if l1 > best {
+                                best = l1
+                                best_dist = d1
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best != 0 {
+                misses = 0
+                // Cheap 1-step lazy check on short matches; also hashes pos+1 for free
+                if best <= 12 && pos + best + 1 < length {
+                    let npos = pos + 1
+                    let nleft = length - npos
+                    let nscan = data.@offset(npos)
+                    let nword = @ptrv(nscan, u32)
+                    let nh4 = deflate_hash4(nword, shift)
+                    let npair = @ptrv(head, u64, nh4)
+                    let ncur = npos + base
+                    @ptrv(head, u64, nh4) = (npair << 32) | ncur.to(u64)
+
+                    let nlimit = nleft > deflate_max_match ? deflate_max_match : nleft
+                    let nbest = best
+                    let ndist: uint = 0
+                    let ns0 = (npair & 0xffffffff).to(uint)
+                    if ns0 >= base {
+                        let d0 = ncur - ns0
+                        if d0 <= max_distance {
+                            let o0 = data.@offset(ns0 - base)
+                            if @ptrv(o0.@offset(nbest - 3), u32) == @ptrv(nscan.@offset(nbest - 3), u32) && @ptrv(o0, u32) == nword {
+                                let l0 = deflate_match_len(o0, nscan, nlimit)
+                                if l0 > nbest {
+                                    nbest = l0
+                                    ndist = d0
+                                }
+                            }
+                        }
+                    }
+                    let ns1 = (npair >> 32).to(uint)
+                    if ns1 >= base && nbest < 32 && nbest < nlimit {
+                        let d1 = ncur - ns1
+                        if d1 <= max_distance {
+                            let o1 = data.@offset(ns1 - base)
+                            if @ptrv(o1.@offset(nbest - 3), u32) == @ptrv(nscan.@offset(nbest - 3), u32) && @ptrv(o1, u32) == nword {
+                                let l1 = deflate_match_len(o1, nscan, nlimit)
+                                if l1 > nbest {
+                                    nbest = l1
+                                    ndist = d1
+                                }
+                            }
+                        }
+                    }
+                    if ndist != 0 {
+                        let byte = @ptrv(scan, u8)
+                        @ptrv(symbols, u32, n) = byte.to(u32)
+                        n++
+                        @ptrv(lit_freq, u32, byte) = @ptrv(lit_freq, u32, byte) + 1
+                        pos = npos
+                        best = nbest
+                        best_dist = ndist
+                        if n >= deflate_block_symbols {
+                            this.symbol_count = n
+                            this.write_block(data, block_start, pos, false)
+                            n = 0
+                            block_start = pos
+                        }
+                    }
+                } else if pos + 1 < end_match {
+                    let npos = pos + 1
+                    let nword = @ptrv(data.@offset(npos), u32)
+                    let nh4 = deflate_hash4(nword, shift)
+                    let npair = @ptrv(head, u64, nh4)
+                    @ptrv(head, u64, nh4) = (npair << 32) | (npos + base).to(u64)
+                }
+
+                deflate_tally_match(symbols, n, lit_freq, dist_freq, best, best_dist)
+                n++
+                // Hash the tail boundary of the match so overlapping patterns are found
+                let tail = pos + best - 2
+                if tail < end_match {
+                    let tword = @ptrv(data.@offset(tail), u32)
+                    let th4 = deflate_hash4(tword, shift)
+                    let tpair = @ptrv(head, u64, th4)
+                    @ptrv(head, u64, th4) = (tpair << 32) | (tail + base).to(u64)
+                }
+                pos += best
             } else {
-                let byte = @ptrv(data, u8, pos)
+                let byte = @ptrv(scan, u8)
                 @ptrv(symbols, u32, n) = byte.to(u32)
                 n++
                 @ptrv(lit_freq, u32, byte) = @ptrv(lit_freq, u32, byte) + 1
                 pos++
+                misses++
+                if misses >= 128 {
+                    let extra: uint = misses >> 7
+                    if pos + extra > end_match : extra = end_match - pos
+                    let room = deflate_block_symbols - n
+                    if extra > room : extra = room
+                    let k: uint = 0
+                    while k < extra {
+                        let b = @ptrv(data, u8, pos + k)
+                        @ptrv(symbols, u32, n) = b.to(u32)
+                        n++
+                        @ptrv(lit_freq, u32, b) = @ptrv(lit_freq, u32, b) + 1
+                        k++
+                    }
+                    pos += extra
+                    misses += extra
+                }
             }
+            if n >= deflate_block_symbols {
+                this.symbol_count = n
+                this.write_block(data, block_start, pos, false)
+                n = 0
+                block_start = pos
+            }
+        }
+        while pos < length {
+            let byte = @ptrv(data, u8, pos)
+            @ptrv(symbols, u32, n) = byte.to(u32)
+            n++
+            @ptrv(lit_freq, u32, byte) = @ptrv(lit_freq, u32, byte) + 1
+            pos++
             if n >= deflate_block_symbols {
                 this.symbol_count = n
                 this.write_block(data, block_start, pos, false)
@@ -498,60 +724,274 @@ class Deflater {
         this.write_block(data, block_start, length, final)
     }
 
-    // Level 1: greedy, one candidate per hash and no chains
-    fn compress_single(data: ptr, length: uint, start: uint, final: bool) {
+    // Levels 2-3: 4-way associative 4-byte hash table + 1-step lazy peek
+    fn compress_ht4(data: ptr, length: uint, start: uint, final: bool) {
         @unsafe
         let pos = start
         let block_start = start
         let head = this.head
         let shift = this.hash_shift
+        let base = this.base
         let symbols = this.symbols
         let lit_freq = this.lit_freq
         let dist_freq = this.dist_freq
         let n = this.symbol_count
         let max_distance = this.max_distance
-        while pos < length {
+        let lvl = this.level
+        let lazy_limit: uint = lvl == 2 ? 16 : 32
+        let nice: uint = lvl == 2 ? 32 : 64
+        let end_match = length >= deflate_min_match ? length - deflate_min_match + 1 : 0
+        let misses: uint = 0
+        while pos < end_match {
             let left = length - pos
-            let len: uint = 0
-            let distance: uint = 0
-            if left >= deflate_min_match {
-                let word = @ptrv(data.@offset(pos), u32)
-                let h = ((word.to(uint) * 2654435761) & 0xffffffff) >> shift
-                let cur = @ptrv(head, u32, h).to(uint)
-                @ptrv(head, u32, h) = (pos + 1).to(u32)
-                if cur != 0 {
-                    distance = pos + 1 - cur
-                    let other = data.@offset(cur - 1)
-                    if distance <= max_distance && @ptrv(other, u32) == word {
-                        let scan = data.@offset(pos)
-                        let limit = left > deflate_max_match ? deflate_max_match : left
-                        len = 4
-                        while true {
-                            if len + 8 > limit {
-                                while len < limit && @ptrv(other, u8, len) == @ptrv(scan, u8, len) : len++
-                                break
+            let scan = data.@offset(pos)
+            let word = @ptrv(scan, u32)
+            let h4 = deflate_hash4(word, shift)
+            let b = head.@offset(h4 << 4)
+            let lo = @ptrv(b, u64)
+            let hi = @ptrv(b.@offset(8), u64)
+            let cur = pos + base
+            @ptrv(b, u64) = (lo << 32) | cur.to(u64)
+            @ptrv(b.@offset(8), u64) = (hi << 32) | (lo >> 32)
+
+            let limit = left > deflate_max_match ? deflate_max_match : left
+            let best: uint = 0
+            let best_dist: uint = 0
+
+            // Unrolled 4-way probe over the single 16-byte cache-line bucket
+            let s0 = (lo & 0xffffffff).to(uint)
+            if s0 >= base {
+                let d0 = cur - s0
+                if d0 <= max_distance {
+                    let o0 = data.@offset(s0 - base)
+                    if @ptrv(o0, u32) == word {
+                        best = deflate_match_len(o0, scan, limit)
+                        best_dist = d0
+                    }
+                    let s1 = (lo >> 32).to(uint)
+                    if best < nice && s1 >= base {
+                        let d1 = cur - s1
+                        if d1 <= max_distance {
+                            let o1 = data.@offset(s1 - base)
+                            if best == 0 {
+                                if @ptrv(o1, u32) == word {
+                                    best = deflate_match_len(o1, scan, limit)
+                                    best_dist = d1
+                                }
+                            } else if @ptrv(o1.@offset(best - 3), u32) == @ptrv(scan.@offset(best - 3), u32) && @ptrv(o1, u32) == word {
+                                let l1 = deflate_match_len(o1, scan, limit)
+                                if l1 > best {
+                                    best = l1
+                                    best_dist = d1
+                                }
                             }
-                            let diff = @ptrv(other.@offset(len), u64) ^ @ptrv(scan.@offset(len), u64)
-                            if diff != 0 {
-                                len += diff.trailing_zeros() >> 3
-                                break
+                            let s2 = (hi & 0xffffffff).to(uint)
+                            if best < nice && s2 >= base {
+                                let d2 = cur - s2
+                                if d2 <= max_distance {
+                                    let o2 = data.@offset(s2 - base)
+                                    if best == 0 {
+                                        if @ptrv(o2, u32) == word {
+                                            best = deflate_match_len(o2, scan, limit)
+                                            best_dist = d2
+                                        }
+                                    } else if @ptrv(o2.@offset(best - 3), u32) == @ptrv(scan.@offset(best - 3), u32) && @ptrv(o2, u32) == word {
+                                        let l2 = deflate_match_len(o2, scan, limit)
+                                        if l2 > best {
+                                            best = l2
+                                            best_dist = d2
+                                        }
+                                    }
+                                    let s3 = (hi >> 32).to(uint)
+                                    if best < nice && s3 >= base {
+                                        let d3 = cur - s3
+                                        if d3 <= max_distance {
+                                            let o3 = data.@offset(s3 - base)
+                                            if best == 0 {
+                                                if @ptrv(o3, u32) == word {
+                                                    best = deflate_match_len(o3, scan, limit)
+                                                    best_dist = d3
+                                                }
+                                            } else if @ptrv(o3.@offset(best - 3), u32) == @ptrv(scan.@offset(best - 3), u32) && @ptrv(o3, u32) == word {
+                                                let l3 = deflate_match_len(o3, scan, limit)
+                                                if l3 > best {
+                                                    best = l3
+                                                    best_dist = d3
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            len += 8
                         }
                     }
                 }
             }
-            if len != 0 {
-                deflate_tally_match(symbols, n, lit_freq, dist_freq, len, distance)
+
+            if best != 0 {
+                misses = 0
+                let hashed_next = false
+                if best <= lazy_limit && pos + best + 1 < length {
+                    let npos = pos + 1
+                    let nleft = length - npos
+                    let nscan = data.@offset(npos)
+                    let nword = @ptrv(nscan, u32)
+                    let nh4 = deflate_hash4(nword, shift)
+                    let nb = head.@offset(nh4 << 4)
+                    let nlo = @ptrv(nb, u64)
+                    let nhi = @ptrv(nb.@offset(8), u64)
+                    let ncur = npos + base
+                    @ptrv(nb, u64) = (nlo << 32) | ncur.to(u64)
+                    @ptrv(nb.@offset(8), u64) = (nhi << 32) | (nlo >> 32)
+                    hashed_next = true
+
+                    let nlimit = nleft > deflate_max_match ? deflate_max_match : nleft
+                    let ncap = nice < nlimit ? nice : nlimit
+                    let nbest = best
+                    let ndist: uint = 0
+                    let ns0 = (nlo & 0xffffffff).to(uint)
+                    if ns0 >= base {
+                        let d0 = ncur - ns0
+                        if d0 <= max_distance {
+                            let o0 = data.@offset(ns0 - base)
+                            if @ptrv(o0.@offset(nbest - 3), u32) == @ptrv(nscan.@offset(nbest - 3), u32) && @ptrv(o0, u32) == nword {
+                                let l0 = deflate_match_len(o0, nscan, nlimit)
+                                if l0 > nbest {
+                                    nbest = l0
+                                    ndist = d0
+                                }
+                            }
+                            let ns1 = (nlo >> 32).to(uint)
+                            if nbest < ncap && ns1 >= base {
+                                let d1 = ncur - ns1
+                                if d1 <= max_distance {
+                                    let o1 = data.@offset(ns1 - base)
+                                    if @ptrv(o1.@offset(nbest - 3), u32) == @ptrv(nscan.@offset(nbest - 3), u32) && @ptrv(o1, u32) == nword {
+                                        let l1 = deflate_match_len(o1, nscan, nlimit)
+                                        if l1 > nbest {
+                                            nbest = l1
+                                            ndist = d1
+                                        }
+                                    }
+                                    let ns2 = (nhi & 0xffffffff).to(uint)
+                                    if nbest < ncap && ns2 >= base {
+                                        let d2 = ncur - ns2
+                                        if d2 <= max_distance {
+                                            let o2 = data.@offset(ns2 - base)
+                                            if @ptrv(o2.@offset(nbest - 3), u32) == @ptrv(nscan.@offset(nbest - 3), u32) && @ptrv(o2, u32) == nword {
+                                                let l2 = deflate_match_len(o2, nscan, nlimit)
+                                                if l2 > nbest {
+                                                    nbest = l2
+                                                    ndist = d2
+                                                }
+                                            }
+                                            let ns3 = (nhi >> 32).to(uint)
+                                            if nbest < ncap && ns3 >= base {
+                                                let d3 = ncur - ns3
+                                                if d3 <= max_distance {
+                                                    let o3 = data.@offset(ns3 - base)
+                                                    if @ptrv(o3.@offset(nbest - 3), u32) == @ptrv(nscan.@offset(nbest - 3), u32) && @ptrv(o3, u32) == nword {
+                                                        let l3 = deflate_match_len(o3, nscan, nlimit)
+                                                        if l3 > nbest {
+                                                            nbest = l3
+                                                            ndist = d3
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ndist != 0 {
+                        let byte = @ptrv(scan, u8)
+                        @ptrv(symbols, u32, n) = byte.to(u32)
+                        n++
+                        @ptrv(lit_freq, u32, byte) = @ptrv(lit_freq, u32, byte) + 1
+                        pos = npos
+                        best = nbest
+                        best_dist = ndist
+                        hashed_next = false
+                        if n >= deflate_block_symbols {
+                            this.symbol_count = n
+                            this.write_block(data, block_start, pos, false)
+                            n = 0
+                            block_start = pos
+                        }
+                    }
+                }
+
+                deflate_tally_match(symbols, n, lit_freq, dist_freq, best, best_dist)
                 n++
-                pos += len
+                // Insert interior positions for short matches, or boundaries for long ones
+                let end = pos + best
+                let p = hashed_next ? pos + 2 : pos + 1
+                if best <= 8 || lvl == 3 {
+                    let stop = lvl == 3 ? (best <= 16 ? end : pos + 4) : end
+                    if stop > end_match : stop = end_match
+                    while p < stop {
+                        let pword = @ptrv(data.@offset(p), u32)
+                        let ph4 = deflate_hash4(pword, shift)
+                        let pb = head.@offset(ph4 << 4)
+                        let plo = @ptrv(pb, u64)
+                        let phi = @ptrv(pb.@offset(8), u64)
+                        let pcur = p + base
+                        @ptrv(pb, u64) = (plo << 32) | pcur.to(u64)
+                        @ptrv(pb.@offset(8), u64) = (phi << 32) | (plo >> 32)
+                        p++
+                    }
+                }
+                if end - 2 >= p && end - 2 < end_match {
+                    let tail = end - 2
+                    let tword = @ptrv(data.@offset(tail), u32)
+                    let th4 = deflate_hash4(tword, shift)
+                    let tb = head.@offset(th4 << 4)
+                    let tlo = @ptrv(tb, u64)
+                    let thi = @ptrv(tb.@offset(8), u64)
+                    let tcur = tail + base
+                    @ptrv(tb, u64) = (tlo << 32) | tcur.to(u64)
+                    @ptrv(tb.@offset(8), u64) = (thi << 32) | (tlo >> 32)
+                }
+                pos = end
             } else {
-                let byte = @ptrv(data, u8, pos)
+                let byte = @ptrv(scan, u8)
                 @ptrv(symbols, u32, n) = byte.to(u32)
                 n++
                 @ptrv(lit_freq, u32, byte) = @ptrv(lit_freq, u32, byte) + 1
                 pos++
+                misses++
+                if misses >= 128 {
+                    let extra: uint = misses >> 7
+                    if pos + extra > end_match : extra = end_match - pos
+                    let room = deflate_block_symbols - n
+                    if extra > room : extra = room
+                    let k: uint = 0
+                    while k < extra {
+                        let b = @ptrv(data, u8, pos + k)
+                        @ptrv(symbols, u32, n) = b.to(u32)
+                        n++
+                        @ptrv(lit_freq, u32, b) = @ptrv(lit_freq, u32, b) + 1
+                        k++
+                    }
+                    pos += extra
+                    misses += extra
+                }
             }
+            if n >= deflate_block_symbols {
+                this.symbol_count = n
+                this.write_block(data, block_start, pos, false)
+                n = 0
+                block_start = pos
+            }
+        }
+        while pos < length {
+            let byte = @ptrv(data, u8, pos)
+            @ptrv(symbols, u32, n) = byte.to(u32)
+            n++
+            @ptrv(lit_freq, u32, byte) = @ptrv(lit_freq, u32, byte) + 1
+            pos++
             if n >= deflate_block_symbols {
                 this.symbol_count = n
                 this.write_block(data, block_start, pos, false)
@@ -573,6 +1013,7 @@ class Deflater {
         let head = this.head
         let prev = this.prev
         let shift = this.hash_shift
+        let base = this.base
         let symbols = this.symbols
         let lit_freq = this.lit_freq
         let dist_freq = this.dist_freq
@@ -585,8 +1026,8 @@ class Deflater {
             let left = length - pos
             let len: uint = 0
             if left >= deflate_min_match {
-                let cur = deflate_insert(data, head, prev, shift, pos)
-                if cur != 0 && prev_length < max_lazy {
+                let cur = deflate_insert(data, head, prev, shift, pos, base)
+                if cur >= base && prev_length < max_lazy {
                     let limit = left > deflate_max_match ? deflate_max_match : left
                     let best = prev_length < deflate_min_match ? deflate_min_match - 1 : prev_length
                     if best < limit : len = this.longest_match(data, pos, cur, best, limit)
@@ -599,7 +1040,7 @@ class Deflater {
                 let end = pos - 1 + prev_length
                 pos++
                 while pos < end && pos + deflate_min_match <= length {
-                    deflate_insert(data, head, prev, shift, pos)
+                    deflate_insert(data, head, prev, shift, pos, base)
                     pos++
                 }
                 pos = end
@@ -649,11 +1090,12 @@ class Deflater {
         let max_distance = this.max_distance
         let switch_chains = this.switch_chains
         let prev = this.prev
+        let base = this.base
         let scan = data.@offset(pos)
         let first = @ptrv(scan, u32)
         let found: uint = 0
         // The chain walked holds `node`; candidates start `offset` bytes before it
-        let node = cur - 1
+        let node = cur - base
         let offset: uint = 0
         while true {
             let candidate = node - offset
@@ -709,10 +1151,10 @@ class Deflater {
                         let end_offset = n - 3
                         let h = ((@ptrv(scan.@offset(end_offset), u32).to(uint) * 2654435761) & 0xffffffff) >> this.hash_shift
                         let newest = @ptrv(this.head, u32, h).to(uint)
-                        if newest > end_offset {
-                            let start = newest - 1 - end_offset
+                        if newest >= base + end_offset {
+                            let start = newest - base - end_offset
                             if start < next_start {
-                                node = newest - 1
+                                node = newest - base
                                 offset = end_offset
                             }
                         }
@@ -759,12 +1201,35 @@ class Deflater {
         let lit_end = this.lit_freq.@offset(deflate_end_of_block * 4)
         @ptrv(lit_end, u32) = 1
 
-        // Dynamic code lengths and their cost
+        // Dynamic code lengths and their cost vs fixed codes in a single scan
         this.lit_codes.assign_lengths(this.lit_freq, 286, 15)
         this.dist_codes.assign_lengths(this.dist_freq, 30, 15)
-        let dynamic_symbols = this.symbol_bits(@ref(this.lit_codes), @ref(this.dist_codes))
+        let dynamic_symbols: uint = 0
+        let fixed_symbols: uint = 0
+        let dyn_lit = @ref(this.lit_codes.lengths).@cast(ptr)
+        let fix_lit = @ref(deflate_fixed_lit.lengths).@cast(ptr)
+        let i: uint = 0
+        while i < 286 {
+            let f = @ptrv(this.lit_freq, u32, i).to(uint)
+            if f != 0 {
+                let extra: uint = i >= 257 ? length_extra[i - 257].to(uint) : 0
+                dynamic_symbols += f * (@ptrv(dyn_lit, u8, i).to(uint) + extra)
+                fixed_symbols += f * (@ptrv(fix_lit, u8, i).to(uint) + extra)
+            }
+            i++
+        }
+        let dyn_dist = @ref(this.dist_codes.lengths).@cast(ptr)
+        i = 0
+        while i < 30 {
+            let f = @ptrv(this.dist_freq, u32, i).to(uint)
+            if f != 0 {
+                let extra = dist_extra[i].to(uint)
+                dynamic_symbols += f * (@ptrv(dyn_dist, u8, i).to(uint) + extra)
+                fixed_symbols += f * (5 + extra)
+            }
+            i++
+        }
         let dynamic_bits = this.plan_dynamic_header() + dynamic_symbols
-        let fixed_symbols = this.symbol_bits(@ref(deflate_fixed_lit), @ref(deflate_fixed_dist))
         let fixed_bits = 3 + fixed_symbols
         let stored_bits = (end - start) * 8 + 40 * ((end - start) / 65535 + 1)
 
@@ -787,30 +1252,7 @@ class Deflater {
         mem.clear_bytes(this.dist_freq, 32 * 4)
     }
 
-    // Bits the symbols take with these codes
-    fn symbol_bits(lit: *Codes, dist: *Codes) uint {
-        let bits: uint = 0
-        let lengths = @ref(lit.lengths).@cast(ptr)
-        let i: uint = 0
-        while i < 286 {
-            let f = @ptrv(this.lit_freq, u32, i).to(uint)
-            if f != 0 {
-                bits += f * @ptrv(lengths, u8, i).to(uint)
-                if i >= 257 : bits += f * length_extra[i - 257].to(uint)
-            }
-            i++
-        }
-        lengths = @ref(dist.lengths).@cast(ptr)
-        i = 0
-        while i < 30 {
-            let f = @ptrv(this.dist_freq, u32, i).to(uint)
-            if f != 0 : bits += f * (@ptrv(lengths, u8, i).to(uint) + dist_extra[i].to(uint))
-            i++
-        }
-        return bits
-    }
-
-    // `bits_needed` is what the symbols take with these codes (see `symbol_bits`)
+    // `bits_needed` is what the symbols take with these codes
     fn write_symbols(lit: *Codes, dist: *Codes, bits_needed: uint) {
         let count = this.symbol_count
         let out = this.writer.out
@@ -837,20 +1279,21 @@ class Deflater {
                 let lc = (s >> 26) & 31
                 let ds = (s >> 21) & 31
                 let sym = 257 + lc
-                bits = bits | (@ptrv(lit_code, u16, sym).to(uint) << (nbits & 63))
-                nbits += @ptrv(lit_len, u8, sym).to(uint)
-                bits = bits | ((s & 31) << (nbits & 63))
-                nbits += @ptrv(len_extra, u8, lc).to(uint)
-                // At most 31 + 15 + 5 bits: make room for the distance
+                let ll = @ptrv(lit_len, u8, sym).to(uint)
+                let lbits = @ptrv(lit_code, u16, sym).to(uint) | ((s & 31) << (ll & 63))
+                let llen = ll + @ptrv(len_extra, u8, lc).to(uint)
+                let dl = @ptrv(dist_len, u8, ds).to(uint)
+                let dbits = @ptrv(dist_code, u16, ds).to(uint) | (((s >> 5) & 0x1fff) << (dl & 63))
+                let dlen = dl + @ptrv(d_extra, u8, ds).to(uint)
+                bits = bits | (lbits << (nbits & 63))
+                nbits += llen
                 @ptrv(dst.@offset(written), u64) = bits.to(u64)
                 let bytes = nbits >> 3
                 written += bytes
                 bits = bits >> ((bytes << 3) & 63)
                 nbits = nbits & 7
-                bits = bits | (@ptrv(dist_code, u16, ds).to(uint) << nbits)
-                nbits += @ptrv(dist_len, u8, ds).to(uint)
-                bits = bits | (((s >> 5) & 0x1fff) << (nbits & 63))
-                nbits += @ptrv(d_extra, u8, ds).to(uint)
+                bits = bits | (dbits << nbits)
+                nbits += dlen
             }
             if nbits >= 32 {
                 @ptrv(dst.@offset(written), u64) = bits.to(u64)
