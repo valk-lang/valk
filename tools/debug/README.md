@@ -1,6 +1,8 @@
 # Valk Debugger Pretty-Printers (GDB & LLDB)
 
-Pretty-printers for Valk programs compiled with `--debug`.
+Pretty-printers for Valk programs compiled with `--debug` (`-d`).
+
+These scripts ship inside every Valk release under `tools/debug/`. When you manage Valk with `vman`, `~/.vman/current` always points to the active compiler version.
 
 Supported types:
 - `String` (`"hello valk"`)
@@ -12,23 +14,19 @@ Supported types:
 
 ## GDB
 
-Load in a GDB session:
+Load in a GDB session (or add to `~/.gdbinit`):
 
 ```gdb
-source /path/to/valk/tools/debug/valk_gdb.py
+source ~/.vman/current/tools/debug/valk_gdb.py
 ```
-
-Or add that line to `~/.gdbinit`.
 
 ## LLDB
 
-Load in an LLDB session:
+Load in an LLDB session (or add to `~/.lldbinit`):
 
 ```lldb
-command script import /path/to/valk/tools/debug/valk_lldb.py
+command script import ~/.vman/current/tools/debug/valk_lldb.py
 ```
-
-Or add that line to `~/.lldbinit`.
 
 ## VS Code (`launch.json`)
 
@@ -41,7 +39,7 @@ With CodeLLDB:
   "name": "Debug Valk",
   "program": "${workspaceFolder}/app",
   "initCommands": [
-    "command script import /path/to/valk/tools/debug/valk_lldb.py"
+    "command script import ~/.vman/current/tools/debug/valk_lldb.py"
   ]
 }
 ```
@@ -56,7 +54,7 @@ With C/C++ (GDB):
   "program": "${workspaceFolder}/app",
   "MIMode": "gdb",
   "setupCommands": [
-    { "text": "source /path/to/valk/tools/debug/valk_gdb.py" }
+    { "text": "source ~/.vman/current/tools/debug/valk_gdb.py" }
   ]
 }
 ```
