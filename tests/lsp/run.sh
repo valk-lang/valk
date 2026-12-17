@@ -866,6 +866,102 @@ check "0.9.0: definition on named union variant in is .variant" \
     '"line":27,"character":' \
     "$(request textDocument/definition v0810.valk 55 24)"
 
+# 0.11 features: local struct, arrow closures, field shorthand, dot shorthand, inferred match, RwLock
+check "0.11: hover on local struct variable usage" \
+    'SliceSpan' \
+    "$(request textDocument/hover v011.valk 32 18)"
+
+check "0.11: hover on arrow closure parameter" \
+    '"value":"```valk\nint\n```"' \
+    "$(request textDocument/hover v011.valk 30 38)"
+
+check "0.11: hover on variable after arrow closure generic call" \
+    '"value":"```valk\nArray[int]\n```"' \
+    "$(request textDocument/hover v011.valk 31 18)"
+
+check "0.11: hover on struct field shorthand variable" \
+    '"value":"```valk\nint\n```"' \
+    "$(request textDocument/hover v011.valk 33 25)"
+
+check "0.11: hover on explicit struct init field name" \
+    'local &[u8]' \
+    "$(request textDocument/hover v011.valk 29 28)"
+
+check "0.11: definition on explicit struct init field name" \
+    '"line":1,"character":' \
+    "$(request textDocument/definition v011.valk 29 28)"
+
+check "0.11: hover on dot-shorthand enum item" \
+    '"value":"```valk\nLight\n```"' \
+    "$(request textDocument/hover v011.valk 37 22)"
+
+check "0.11: hover on lock mut binding for RwLock" \
+    'RwCounter' \
+    "$(request textDocument/hover v011.valk 35 10)"
+
+check "0.11: hover on inferred match result variable" \
+    '"value":"```valk\nString\n```"' \
+    "$(request textDocument/hover v011.valk 44 40)"
+
+check "0.11: inlayHint reports inferred match and arrow closure variable types" \
+    '"label":": String"' \
+    "$(notify_open v011.valk)" "$(inlay_request v011.valk 28 46)"
+
+# 0.11 codeAction narrowed typo fixes (static method, instance method, struct field, named arg, enum item, union variant)
+mkdir -p "$workdir/typo-011/src"
+printf '{}\n' > "$workdir/typo-011/valk.json"
+cat > "$workdir/typo-011/src/main.valk" <<'EOF'
+use valk.time
+
+struct Pt {
+    x_pos: int
+    y_pos: int
+}
+enum Col { red, green }
+union St { ok, invalid_input }
+fn greet(first_name: String) String { return first_name }
+
+fn check_typos() {
+    let z = time.utc()
+    let _ = time.DateTime.new_in(z, 2026, 1, 1) !!
+    let s = "hi"
+    let _ = s.startsWith("h")
+    let _ = Pt { x_pos: 1, y_ps: 2 }
+    let _ = Col.gren
+    let st = St.ok
+    let _ = st is .invalid_inpt
+    let _ = greet(first_nam: "Ada")
+}
+EOF
+count=$((count + 1))
+echo "> 0.11: codeAction narrows typo replacement spans for methods, fields, enums, variants, and named args"
+open_t11=$(notify_open_path "$workdir/typo-011/src/main.valk")
+ca_t11=$(printf '{"jsonrpc":"2.0","id":31,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file://%s"},"range":{"start":{"line":10,"character":0},"end":{"line":21,"character":0}},"context":{"diagnostics":[]}}}' "$workdir/typo-011/src/main.valk")
+out=$(printf '%s%s%s' "$(frame "$init")" "$(frame "$open_t11")" "$(frame "$ca_t11")" | $TIMEOUT "$VALK" lsp run 2>&1)
+for needle in \
+    '"newText":"new_in_zone"' \
+    '"start":{"line":12,"character":26},"end":{"line":12,"character":32}' \
+    '"newText":"starts_with"' \
+    '"start":{"line":14,"character":14},"end":{"line":14,"character":24}' \
+    '"newText":"y_pos"' \
+    '"start":{"line":15,"character":27},"end":{"line":15,"character":31}' \
+    '"newText":"green"' \
+    '"start":{"line":16,"character":16},"end":{"line":16,"character":20}' \
+    '"newText":"invalid_input"' \
+    '"start":{"line":18,"character":19},"end":{"line":18,"character":31}' \
+    '"newText":"first_name"' \
+    '"start":{"line":19,"character":18},"end":{"line":19,"character":27}'; do
+    case "$out" in
+        *"$needle"*) ;;
+        *)
+            echo "# 0.11 codeAction narrowed typo test missing: $needle"
+            echo "$out" | head -c 4000
+            failed=1
+            break
+            ;;
+    esac
+done
+
 # ########################################
 # Workspace symbol search
 # ########################################
