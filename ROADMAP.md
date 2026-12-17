@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.11.3
+
 + Release 0.11.2
 + Fix (build cache): preserved cached `--run` executables stored inside the object cache directory during build-fingerprint cache hits (fixing intermittent exit code 127 on consecutive `valk build --run` / `valk run` / `valk test` invocations)
 + Language ergonomics (`local &[u8]`): supported `local &[u8]` directly in `String + slice`, `slice + String`, `slice + slice`, and string interpolation (`%slice`, `%{slice}`, `%{slice:spec}`) without intermediate copies
