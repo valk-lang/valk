@@ -5,6 +5,9 @@
 
 ```
 - Release 0.11.3
++ Language (`Struct { @undefined }`): allowed `@undefined` in struct/class initializers to leave the entire value (`User { @undefined }`, `.{ @undefined }`) or all unspecified fields (`User { id: 1, @undefined }`) uninitialized without running defaults or requiring omitted fields (skipping zero-fill for pure non-GC structs while keeping GC-reference fields safely zeroed)
++ Tooling (`valk check --watch`): allowed `--watch` / `-w` with `valk check` / `--lint` for live typechecking on file changes (while keeping `--fix --watch` disallowed)
++ Formatter (`valk fmt`): fixed missing space after `,` before dot-shorthand `.variant` (`.red, .green`, `.{ .red, .blue }`) and over-indented `=>` yield lines inside `<{ ... }` value scopes
 
 + Release 0.11.2
 + Fix (build cache): preserved cached `--run` executables stored inside the object cache directory during build-fingerprint cache hits (fixing intermittent exit code 127 on consecutive `valk build --run` / `valk run` / `valk test` invocations)
@@ -602,7 +605,6 @@
 ```
 - Complete libc integration
 - WASM support
-- Allow @undefined for entire struct. E.g. let user = User { @undefined }
 - @stack(StructName) -> stackalloc StructName { ... }
 -- This is the same as `let x : <StructName> = { ... }`
 -- but stackalloc can be used as a value, e.g. in function arguments

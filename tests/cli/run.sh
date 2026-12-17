@@ -448,7 +448,7 @@ fi
 
 lint_output_out=$("$VALK" build "$lint_input" --lint -o "$output" 2>&1)
 status=$?
-if [ "$status" -eq 0 ] || [[ "$lint_output_out" != *"'--lint' cannot produce, run, or watch an output"* ]]; then
+if [ "$status" -eq 0 ] || [[ "$lint_output_out" != *"'--lint' cannot produce or run an output"* ]]; then
     echo "# --lint accepted an output path"
     echo "$lint_output_out"
     exit 1
@@ -2418,5 +2418,90 @@ fix_check=$(cd "$fix_dir" && "$valk_abs" check --deny-warnings 2>&1) || {
     exit 1
 }
 
+echo "> valk fix --watch is rejected"
+set +e
+fix_watch_out=$(cd "$fix_dir" && "$valk_abs" fix --watch 2>&1)
+fix_watch_status=$?
+set -e
+if [ "$fix_watch_status" -eq 0 ] || [[ "$fix_watch_out" != *"'--fix' cannot be combined with '--watch'"* ]]; then
+    echo "# valk fix --watch should fail cleanly:"
+    echo "$fix_watch_out"
+    exit 1
+fi
+
+echo "> valk check --watch re-checks on file edits"
+chk_watch_dir="$workdir/check-watch-pkg"
+mkdir -p "$chk_watch_dir/src"
+printf '{ "namespaces": { "main": "src" } }\n' > "$chk_watch_dir/valk.json"
+cat > "$chk_watch_dir/src/main.valk" <<'EOF'
+fn main() {
+    let x: int = 1
+    println("%x")
+}
+EOF
+chk_watch_log="$workdir/check-watch.log"
+"$VALK" check "$chk_watch_dir" --watch --no-warn > "$chk_watch_log" 2>&1 &
+chk_watch_pid=$!
+cleanup_chk_watch() {
+    kill "$chk_watch_pid" 2>/dev/null || true
+    wait "$chk_watch_pid" 2>/dev/null || true
+}
+chk_ok=0
+for _ in $(seq 1 200); do
+    if grep -q "Lint passed" "$chk_watch_log" 2>/dev/null; then
+        chk_ok=1
+        break
+    fi
+    sleep 0.05
+done
+if [ "$chk_ok" -ne 1 ]; then
+    cleanup_chk_watch
+    echo "# valk check --watch did not complete initial check:"
+    cat "$chk_watch_log" 2>/dev/null || true
+    exit 1
+fi
+sleep 0.15
+cat > "$chk_watch_dir/src/main.valk" <<'EOF'
+fn main() {
+    let x: int = "not-an-int"
+    println("%x")
+}
+EOF
+chk_err_ok=0
+for _ in $(seq 1 200); do
+    if grep -q "Files changed - recheck" "$chk_watch_log" 2>/dev/null && grep -q "not-an-int\|Cannot\|incompatible\|String" "$chk_watch_log" 2>/dev/null; then
+        chk_err_ok=1
+        break
+    fi
+    sleep 0.05
+done
+if [ "$chk_err_ok" -ne 1 ]; then
+    cleanup_chk_watch
+    echo "# valk check --watch did not report error after edit:"
+    cat "$chk_watch_log" 2>/dev/null || true
+    exit 1
+fi
+sleep 0.15
+cat > "$chk_watch_dir/src/main.valk" <<'EOF'
+fn main() {
+    let x: int = 2
+    println("%x")
+}
+EOF
+chk_recover_ok=0
+for _ in $(seq 1 200); do
+    if [ "$(grep -c "Lint passed" "$chk_watch_log" 2>/dev/null || echo 0)" -ge 2 ]; then
+        chk_recover_ok=1
+        break
+    fi
+    sleep 0.05
+done
+cleanup_chk_watch
+if [ "$chk_recover_ok" -ne 1 ]; then
+    echo "# valk check --watch did not recover after fixing edit:"
+    cat "$chk_watch_log" 2>/dev/null || true
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 102"
+echo "# Test count: 104"
