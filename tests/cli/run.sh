@@ -2107,5 +2107,123 @@ if [ "$rs_both_run" != "v[42]:45" ]; then
     exit 1
 fi
 
+echo "> valk test auto-discovers ./tests, supports -f, and runs tests"
+vt_dir="$workdir/valk-test-pkg"
+mkdir -p "$vt_dir/src" "$vt_dir/tests"
+cat > "$vt_dir/valk.json" <<'EOF'
+{ "name": "vtdemo" }
+EOF
+cat > "$vt_dir/src/math.valk" <<'EOF'
++ fn add(a: int, b: int) int { return a + b }
+EOF
+cat > "$vt_dir/tests/valk.json" <<'EOF'
+{
+    "src": ".",
+    "dependencies": {
+        "vtdemo": { "src": "../" }
+    }
+}
+EOF
+cat > "$vt_dir/tests/math_test.valk" <<'EOF'
+use vtdemo
+
+test "alpha add" {
+    assert(vtdemo.add(2, 3) == 5)
+}
+
+test "beta add" {
+    assert(vtdemo.add(10, 20) == 30)
+}
+EOF
+vt_help=$("$VALK" test --help 2>&1) || { echo "# valk test --help failed"; exit 1; }
+if [[ "$vt_help" != *"Usage: valk test"* ]]; then
+    echo "# valk test --help missing usage:"
+    echo "$vt_help"
+    exit 1
+fi
+vt_valk="$(cd "$(dirname "$VALK")" && pwd)/$(basename "$VALK")"
+vt_all=$(cd "$vt_dir" && $TIMEOUT "$vt_valk" test --no-warn 2>&1) || { echo "# valk test auto-discovery failed:"; echo "$vt_all"; exit 1; }
+if [[ "$vt_all" != *"> alpha add"* ]] || [[ "$vt_all" != *"> beta add"* ]] || [[ "$vt_all" != *"Tests: 2"* ]]; then
+    echo "# valk test auto-discovery unexpected output:"
+    echo "$vt_all"
+    exit 1
+fi
+# Running a second time exercises the build fingerprint cache hit for --run executables
+vt_all2=$(cd "$vt_dir" && $TIMEOUT "$vt_valk" test --no-warn 2>&1) || { echo "# valk test cached second run failed:"; echo "$vt_all2"; exit 1; }
+if [[ "$vt_all2" != *"Tests: 2"* ]]; then
+    echo "# valk test cached second run unexpected output:"
+    echo "$vt_all2"
+    exit 1
+fi
+vt_filt=$(cd "$vt_dir" && $TIMEOUT "$vt_valk" test -f "beta" --no-warn 2>&1) || { echo "# valk test -f failed:"; echo "$vt_filt"; exit 1; }
+if [[ "$vt_filt" != *"> beta add"* ]] || [[ "$vt_filt" == *"> alpha add"* ]] || [[ "$vt_filt" != *"Tests: 1"* ]]; then
+    echo "# valk test -f unexpected output:"
+    echo "$vt_filt"
+    exit 1
+fi
+
+echo "> --error-format json emits structured diagnostics on lint pass, errors, and bad flags"
+jf_dir="$workdir/json-fmt"
+mkdir -p "$jf_dir"
+cat > "$jf_dir/ok.valk" <<'EOF'
+fn main() {
+    println("ok")
+}
+EOF
+jf_ok=$("$VALK" build "$jf_dir/ok.valk" --lint --error-format json 2>&1) || { echo "# --error-format json lint pass failed:"; echo "$jf_ok"; exit 1; }
+if [[ "$jf_ok" != *'"ok":true'* ]] || [[ "$jf_ok" != *'"diagnostics":[]'* ]]; then
+    echo "# --error-format json lint pass unexpected output:"
+    echo "$jf_ok"
+    exit 1
+fi
+cat > "$jf_dir/bad.valk" <<'EOF'
+use valk.time
+
+struct Point {
+    x_pos: int
+    y_pos: int
+}
+
+enum Color { red, green, blue }
+
+union Status { ok, invalid_input }
+
+fn greet(first_name: String) String {
+    return first_name
+}
+
+fn main() {
+    let z = time.utc()
+    let _ = time.DateTime.new_in(z, 2026, 1, 1) !!
+    let s = "hi"
+    let _ = s.startsWith("h")
+    let _ = Point { x_pos: 1, y_ps: 2 }
+    let _ = Color.gren
+    let st = Status.ok
+    let _ = st is .invalid_inpt
+    let _ = greet(first_nam: "Ada")
+}
+EOF
+jf_err=$("$VALK" build "$jf_dir/bad.valk" --lint --error-format json 2>&1)
+jf_rc=$?
+if [ "$jf_rc" -eq 0 ]; then
+    echo "# --error-format json must fail on bad.valk"
+    exit 1
+fi
+for needle in '"ok":false' '"severity":"error"' "Did you mean 'new_in_zone'?" "Did you mean 'starts_with'?" "Did you mean 'y_pos'?" "Did you mean 'green'?" "Did you mean 'invalid_input'?" "Did you mean 'first_name'?"; do
+    if [[ "$jf_err" != *"$needle"* ]]; then
+        echo "# --error-format json / Did-you-mean output is missing: $needle"
+        echo "$jf_err"
+        exit 1
+    fi
+done
+jf_badflag=$("$VALK" build "$jf_dir/ok.valk" --error-format json --not-a-real-flag 2>&1)
+jf_badrc=$?
+if [ "$jf_badrc" -eq 0 ] || [[ "$jf_badflag" != *'"ok":false'* ]] || [[ "$jf_badflag" != *'Unknown build argument'* ]]; then
+    echo "# --error-format json bad flag output unexpected:"
+    echo "$jf_badflag"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 97"
+echo "# Test count: 99"

@@ -5,6 +5,9 @@
 
 ```
 - Release 0.11.2
++ Fix (build cache): preserved cached `--run` executables stored inside the object cache directory during build-fingerprint cache hits (fixing intermittent exit code 127 on consecutive `valk build --run` / `valk run` / `valk test` invocations)
++ Tooling (`valk test`): added first-class `valk test` command with automatic `./tests` (or `./src`/`.`) discovery, `-f`/`--filter` shorthand, `--watch`, `--coverage`, and shell completion support
++ Diagnostics (`--error-format json` & suggestions): added `--error-format text|json` structured diagnostic output (including spans, labels, notes, and fixes) and "Did you mean?" suggestions (covering typos, camelCase/snake_case mismatches, and `_`-suffixed renames like `new_in` -> `new_in_zone`) across static functions, instance properties/methods, struct/class initializers, match patterns, enum items, union variants, and named arguments
 
 + Release 0.11.1
 + Performance (`compress`): replaced DEFLATE fast levels (1–3) with cache-local 2-way/4-way associative hash tables, 1-step lazy match peeks on short matches, boundary hashing, and incompressible skip-ahead; added epoch-based hash table reuse in `Deflater.begin` / `slide` to avoid per-call hash clearing; and streamlined Huffman length assignment and symbol bit packing for tighter gzip/DEFLATE output and faster throughput across HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and `valk.compress` APIs
