@@ -2297,5 +2297,85 @@ EOF
     done
 fi
 
+echo "> valk check, valk bench auto-discovery, valk doc valk.<ns>, missing-import hints, and examples check"
+chk_dir="$workdir/check-bench-test"
+mkdir -p "$chk_dir/src" "$chk_dir/bench"
+cat > "$chk_dir/valk.json" <<'EOF'
+{
+    "name": "chkdemo"
+}
+EOF
+cat > "$chk_dir/src/main.valk" <<'EOF'
+fn main() {
+    println("ok")
+}
+EOF
+cat > "$chk_dir/bench/add.valk" <<'EOF'
+bench "tiny add" (b) {
+    let s = 0
+    while b.loop() {
+        s += 1
+    }
+}
+EOF
+valk_abs="$(cd "$(dirname "$VALK")" && pwd)/$(basename "$VALK")"
+chk_out=$(cd "$chk_dir" && "$valk_abs" check 2>&1) || { echo "# valk check failed:"; echo "$chk_out"; exit 1; }
+if [[ "$chk_out" != *"Lint passed"* ]]; then
+    echo "# valk check unexpected output: $chk_out"
+    exit 1
+fi
+chk_json=$(cd "$chk_dir" && "$valk_abs" check --error-format json 2>&1) || { echo "# valk check --error-format json failed:"; echo "$chk_json"; exit 1; }
+if [[ "$chk_json" != *'"ok":true'* ]]; then
+    echo "# valk check json unexpected output: $chk_json"
+    exit 1
+fi
+bench_help=$("$VALK" bench -h 2>&1) || { echo "# valk bench -h failed:"; echo "$bench_help"; exit 1; }
+if [[ "$bench_help" != *"Usage: valk bench"* ]]; then
+    echo "# valk bench -h missing usage: $bench_help"
+    exit 1
+fi
+doc_out=$("$VALK" doc valk.json.decode 2>&1) || { echo "# valk doc valk.json.decode failed:"; echo "$doc_out"; exit 1; }
+if [[ "$doc_out" != *"fn decode"* ]]; then
+    echo "# valk doc valk.json.decode unexpected output: $doc_out"
+    exit 1
+fi
+
+# Missing-import and qualified/type Did-you-mean CLI hints
+hint_dir="$workdir/import-hints"
+mkdir -p "$hint_dir"
+cat > "$hint_dir/main.valk" <<'EOF'
+use valk.time
+
+fn bad_type(t: time.Datetime) {}
+fn bad_core(s: Strng) {}
+
+fn bad_body() {
+    let _ = json.decode("{}")
+    let _ = time.utcc()
+}
+EOF
+hint_out=$("$VALK" check "$hint_dir/main.valk" --error-format json 2>&1)
+hint_rc=$?
+if [ "$hint_rc" -eq 0 ]; then
+    echo "# expected hint test to fail"
+    exit 1
+fi
+for needle in \
+    "Did you mean 'DateTime'?" \
+    "Did you mean 'String'?" \
+    "Did you forget 'use valk.json'?" \
+    "Did you mean 'utc'?"; do
+    if [[ "$hint_out" != *"$needle"* ]]; then
+        echo "# Missing CLI diagnostic hint: $needle"
+        echo "$hint_out"
+        exit 1
+    fi
+done
+
+# All top-level examples pass valk check --deny-warnings
+for ex in examples/*.valk; do
+    ex_out=$("$VALK" check "$ex" --deny-warnings 2>&1) || { echo "# Example failed check: $ex"; echo "$ex_out"; exit 1; }
+done
+
 echo "# CLI tests passed"
-echo "# Test count: 100"
+echo "# Test count: 101"
