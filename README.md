@@ -13,7 +13,7 @@ Valk is a programming language aimed to be fast & simple at the same time. The s
 
 Language performance: [benchmarks](#benchmarks) | [Nr.1 on http-arena](https://http-arena.com/board/overall/#rescale=1&type=emerging,experimental,flagship)
 
-Extensions: [vscode](https://marketplace.visualstudio.com/items?itemName=valk-lang.valk) | [vim](https://github.com/valk-lang/valk-vim)
+Extensions: [vscode](https://marketplace.visualstudio.com/items?itemName=valk-lang.valk) | [zed](https://github.com/valk-lang/zed-valk) | [vim](https://github.com/valk-lang/valk-vim)
 
 ## Install
 

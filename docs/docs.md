@@ -178,7 +178,8 @@ OS-specific modules (`valk.fs`, `valk.net`, `valk.http`, `valk.signal`, `valk.th
 ciphers/keys are not available on `wasm-wasm64`.
 
 Editors talk to `valk lsp run`, a language server over stdin and stdout. The
-[VS Code extension](https://github.com/valk-lang/valk-vscode) starts it for you.
+[VS Code](https://github.com/valk-lang/valk-vscode) and
+[Zed](https://github.com/valk-lang/zed-valk) extensions start it for you.
 Besides diagnostics, it answers hover, go to definition, completion, signature
 help, formatting, the outline, find references, rename and workspace symbols.
 
