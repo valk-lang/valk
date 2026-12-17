@@ -57,3 +57,9 @@ Note: `fs.write` has filepath first, content: second. even though filepath could
   - Don't materialize full arrays/maps (`headers()`, `keys()`, `to_array()`) just to look up one item or iterate/compare collections.
 - **Cache expensive setup:**
   - Reuse shared/thread-local heavy resources (e.g., default `SSL_CTX`, parsed config files keyed by mtime, reusable C/OpenSSL contexts) instead of rebuilding or reading from disk per operation.
+
+## Stateful Objects & Flags
+
+- **No accidental one-way latches:** Whenever a flag or counter disables a fast path, grows a buffer/read size, or switches to a fallback on a long-lived object (connections, workers, caches, compiled regexes), define how and when it turns back off (decay, cooldown, or per-item check). Make sure the recovery/decay path actually runs while the fast path is disabled — don't put decay logic inside the disabled path itself.
+- **Separate unsupported features from transient errors:** Only latch off an OS/kernel optimization (e.g., GSO, `io_uring`, inotify) on errors proving the feature itself is unsupported (`EINVAL`, `EOPNOTSUPP`, `ENOSYS`, etc.), never on transient or single-peer errors (`EINTR`, `ENOBUFS`, `EMSGSIZE`, `EHOSTUNREACH`, queue overflows).
+- **Reset every field on pooled/reusable objects in the right order:** When adding state to a pooled or `reset()`-able type, update every `reset()`, `reuse()`, and pool-pop path (and every fallback branch in loops). Clear membership/in-use flags (like `in_send_queue` or `input_signaled`) *before* calling cleanup, recycle, or I/O helpers that inspect them.
