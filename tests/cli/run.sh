@@ -2225,5 +2225,77 @@ if [ "$jf_badrc" -eq 0 ] || [[ "$jf_badflag" != *'"ok":false'* ]] || [[ "$jf_bad
     exit 1
 fi
 
+echo "> GDB pretty-printers format Valk String, Array, Map, ByteBuffer, slice, and named union"
+if command -v gdb > /dev/null 2>&1; then
+    dbg_dir="$workdir/debug-pp"
+    mkdir -p "$dbg_dir"
+    cat > "$dbg_dir/main.valk" <<'EOF'
+union ResultVal {
+    ok(int)
+    err(String)
+    empty
+}
+
+fn inspect_all(
+    s: String,
+    arr: Array[int],
+    sarr: Array[String],
+    m: Map[int],
+    buf: ByteBuffer,
+    sl: local &[u8],
+    u1: ResultVal,
+    u2: ResultVal,
+    u3: ResultVal
+) int {
+    return s.length.to(int) + arr.length.to(int) + sarr.length.to(int) + m.length.to(int) + buf.length.to(int) + sl.length.to(int)
+}
+
+fn main() {
+    let s = "hello valk"
+    let arr = Array[int]{ 10, 20, 30 }
+    let sarr = Array[String]{ "alpha", "beta" }
+    let m = Map[int]{ "one" => 1, "two" => 2 }
+    let buf = ByteBuffer.new(16)
+    buf.write("buf-text")
+    let u1 = ResultVal.ok(42)
+    let u2 = ResultVal.err("boom")
+    let u3 = ResultVal.empty
+    println(inspect_all(s, arr, sarr, m, buf, "raw-slice", u1, u2, u3))
+}
+EOF
+    dbg_bin="$dbg_dir/app"
+    dbg_build=$("$VALK" build "$dbg_dir/main.valk" --debug -o "$dbg_bin" 2>&1) || { echo "$dbg_build"; exit 1; }
+    gdb_out=$(gdb -batch \
+        -ex "source $PWD/tools/debug/valk_gdb.py" \
+        -ex "b $dbg_dir/main.valk:18" \
+        -ex "run" \
+        -ex "p s" \
+        -ex "p arr" \
+        -ex "p sarr" \
+        -ex "p m" \
+        -ex "p buf" \
+        -ex "p sl" \
+        -ex "p u1" \
+        -ex "p u2" \
+        -ex "p u3" \
+        "$dbg_bin" 2>&1)
+    for needle in \
+        '$1 = "hello valk"' \
+        'Array[int](len=3) = {10, 20, 30}' \
+        'Array[String](len=2) = {"alpha", "beta"}' \
+        'Map[int](len=2) = {["one"] = 1, ["two"] = 2}' \
+        'ByteBuffer(len=8, cap=32) = "buf-text"' \
+        'local &[u8](len=9) = "raw-slice"' \
+        'ResultVal.ok(42)' \
+        'ResultVal.err("boom")' \
+        'ResultVal.empty'; do
+        if [[ "$gdb_out" != *"$needle"* ]]; then
+            echo "# GDB pretty-printer output missing: $needle"
+            echo "$gdb_out"
+            exit 1
+        fi
+    done
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 99"
+echo "# Test count: 100"
