@@ -45,7 +45,6 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 + fn compress_into(data: local &[u8], format: Format, out: Writer, level: ?uint (null)) uint !io:IoError
 // Returns the CRC-32 (IEEE 802.3, as in gzip, zip and PNG) of `data`.
 + fn crc32(data: local &[u8], crc: u32 (0)) u32
-// Returns the decompressed contents of `data`, which must be in `format`.
 + fn decompress(data: local &[u8], format: Format, max_size: uint (0)) String !CompressError
 // Writes the decompressed contents of `data` to `out` and returns the bytes written.
 + fn decompress_into(data: local &[u8], format: Format, out: Writer, max_size: uint (0)) uint !CompressError

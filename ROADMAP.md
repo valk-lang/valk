@@ -8,6 +8,9 @@
 + Language (`Struct { @undefined }`): allowed `@undefined` in struct/class initializers to leave the entire value (`User { @undefined }`, `.{ @undefined }`) or all unspecified fields (`User { id: 1, @undefined }`) uninitialized without running defaults or requiring omitted fields (skipping zero-fill for pure non-GC structs while keeping GC-reference fields safely zeroed)
 + Tooling (`valk check --watch`): allowed `--watch` / `-w` with `valk check` / `--lint` for live typechecking on file changes (while keeping `--fix --watch` disallowed)
 + Formatter (`valk fmt`): fixed missing space after `,` before dot-shorthand `.variant` (`.red, .green`, `.{ .red, .blue }`) and over-indented `=>` yield lines inside `<{ ... }` value scopes
++ Protocol compliance & resilience (`http`, `compress`): fixed HTTP/2 trailer `HEADERS` frames on open streams hitting the new-stream inline fast path (`h2spec` `generic/4/4`); added 8-byte RLE short-distance (`1`/`2`/`4`) decoding in DEFLATE `inflate` and reusable bounded scratch buffers in `compress.decompress` to eliminate decompression-bomb GC/memory amplification; prioritized small fresh body-less HTTP/1.1 requests directly in `watch_direct`/`watch_parked` under body-flood load so liveness probes are not starved behind large-body queues
++ Compiler & stdlib performance: aligned functions to 64 bytes and loops to 32 bytes in optimized builds to eliminate code-layout branch-prediction jitter; extended counted slice loop bounds-check elimination to signed `int` counters with pre-loop non-negative/no-overflow guards; made `HashMap.update` single-probe with re-entrant mutation safety
++ LSP: added `textDocument/prepareRename`, inferred parameter type inlay hints on untyped arrow closures (`fn(x) => ...`), shorthand-aware struct field references and rename (`Point { x }` -> `nx: x` / `x: lx`, fixing property declaration reference lookup), and semantic tokens for dot-shorthand members, union variants, match variant patterns, and struct initializer fields
 
 + Release 0.11.2
 + Fix (build cache): preserved cached `--run` executables stored inside the object cache directory during build-fingerprint cache hits (fixing intermittent exit code 127 on consecutive `valk build --run` / `valk run` / `valk test` invocations)
@@ -598,21 +601,7 @@
 + Fix isset on union containing null
 + HTTP/1.0 support
 + HTTP/2.0 optimizations
-```
 
-## Maybe
-
-```
-- Complete libc integration
-- WASM support
-- @stack(StructName) -> stackalloc StructName { ... }
--- This is the same as `let x : <StructName> = { ... }`
--- but stackalloc can be used as a value, e.g. in function arguments
-```
-
-## Done
-
-```
 + Release 0.6.3
 + Optimize GC (transfer refs)
 + Remove void pointers from the escape analysis

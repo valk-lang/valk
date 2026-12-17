@@ -703,17 +703,25 @@ esac
 check "generic errors point at the instantiation" "\"message\":\"while instantiating 'Box[String]' here\"" \
     "$(notify_open generic-chain.valk)"
 count=$((count + 1))
-check "initialize advertises references, rename and workspace symbols" '"referencesProvider":true,"renameProvider":true,"workspaceSymbolProvider":true'
+check "initialize advertises references, rename and workspace symbols" '"referencesProvider":true,"renameProvider":{"prepareProvider":true},"workspaceSymbolProvider":true'
 
 # `helper` is declared on line 0 and used on lines 7 and 45 (0-based)
 refs_request() {
     printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"file://%s"},"position":{"line":%s,"character":%s},"context":{"includeDeclaration":true}}}' \
         "$DIR/$1" "$2" "$3"
 }
+prepare_rename_request() {
+    printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file://%s"},"position":{"line":%s,"character":%s}}}' \
+        "$DIR/$1" "$2" "$3"
+}
 rename_request() {
     printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{"textDocument":{"uri":"file://%s"},"position":{"line":%s,"character":%s},"newName":"%s"}}' \
         "$DIR/$1" "$2" "$3" "$4"
 }
+check "prepareRename returns range and placeholder for local symbol" '"placeholder":"helper"' \
+    "$(prepare_rename_request nav.valk 7 14)"
+check "prepareRename refuses a name from the standard library" 'cannot be renamed here' \
+    "$(prepare_rename_request nav.valk 8 5)"
 check "references of a function include its declaration" '"start":{"line":0,"character":3},"end":{"line":0,"character":9}' \
     "$(refs_request nav.valk 7 14)"
 check "references of a function include a use in another function" '"start":{"line":45,"character":11}' \
@@ -906,6 +914,26 @@ check "0.11: hover on inferred match result variable" \
 check "0.11: inlayHint reports inferred match and arrow closure variable types" \
     '"label":": String"' \
     "$(notify_open v011.valk)" "$(inlay_request v011.valk 28 46)"
+
+check "0.11: inlayHint shows inferred arrow closure parameter type" \
+    '"position":{"line":30,"character":32},"label":": int","kind":1' \
+    "$(notify_open v011.valk)" "$(inlay_request v011.valk 28 35)"
+
+check "0.11: references on struct field include field shorthand site" \
+    '"start":{"line":33,"character":23},"end":{"line":33,"character":28}' \
+    "$(refs_request v011.valk 5 6)"
+
+check "0.11: rename of struct field expands field shorthand to newName: origName" \
+    '"start":{"line":33,"character":23},"end":{"line":33,"character":28}},"newText":"nx: x_pos"' \
+    "$(rename_request v011.valk 5 6 nx)"
+
+check "0.11: rename of local variable expands field shorthand to origName: newName" \
+    '"start":{"line":33,"character":23},"end":{"line":33,"character":28}},"newText":"x_pos: lx"' \
+    "$(rename_request v011.valk 31 10 lx)"
+
+check "0.11: semanticTokens/full covers arrow closure param, struct field, and dot shorthand" \
+    ',9,0,' \
+    "$(notify_open v011.valk)" "$(sem_request v011.valk)"
 
 # 0.11 codeAction narrowed typo fixes (static method, instance method, struct field, named arg, enum item, union variant)
 mkdir -p "$workdir/typo-011/src"

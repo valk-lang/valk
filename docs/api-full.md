@@ -74,7 +74,6 @@ A compressed data format.
 + fn compress_into(data: local &[u8], format: Format, out: Writer, level: ?uint (null)) uint !io:IoError
 // Returns the CRC-32 (IEEE 802.3, as in gzip, zip and PNG) of `data`.
 + fn crc32(data: local &[u8], crc: u32 (0)) u32
-// Returns the decompressed contents of `data`, which must be in `format`.
 + fn decompress(data: local &[u8], format: Format, max_size: uint (0)) String !CompressError
 // Writes the decompressed contents of `data` to `out` and returns the bytes written.
 + fn decompress_into(data: local &[u8], format: Format, out: Writer, max_size: uint (0)) uint !CompressError
@@ -144,17 +143,6 @@ To checksum data in pieces, pass the previous result as `crc`:
 let crc = compress.crc32(first)
 crc = compress.crc32(second, crc)
 ```
-
-### decompress
-
-Returns the decompressed contents of `data`, which must be in `format`.
-
-`max_size` limits the output in bytes (0 means unlimited); guard against decompression
-bombs with it when `data` is untrusted. Throws `invalid_input` on malformed data,
-`checksum` on a trailer mismatch, `truncated` when the data ends early and `too_large`
-when the output would exceed `max_size`. Concatenated gzip members decode as one output,
-so bytes after a gzip member must form another member. For `deflate` and `zlib`, bytes
-after the end of the stream are ignored.
 
 ### decompress_into
 
@@ -3389,6 +3377,8 @@ Reorders the entries so iteration, `keys` and `values` follow ascending key orde
 
 Stores what `change` makes of the current value (`null` when there is none), and returns
 it.
+
+Probes for `key` once when `change` does not structurally modify the map.
 
 #### values
 

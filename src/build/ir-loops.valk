@@ -3,18 +3,22 @@ struct IRLoopBound {
     bound_decl: ?Decl
     bound_const: uint
     inclusive: bool
+    signed: bool
 }
 
 struct IRLoopGuard {
     seq_decl: Decl
+    var_decl: Decl
     bound_decl: ?Decl
     bound_const: uint
     inclusive: bool
+    signed: bool
 }
 
 struct IRLoopCounterGuard {
     seq_decl: Decl
     counter_decl: Decl
+    signed: bool
 }
 
 class IRLoopPlan {
@@ -49,8 +53,8 @@ fn ir_loop_unaliased(decl: Decl) bool {
     return !decl.is_bind && !decl.is_captured && !decl.mut_borrowed && !decl.address_taken
 }
 
-fn ir_loop_is_uint(type: Type, ptr_size: uint) bool {
-    if type.is_nullable_type() || type.kind != TYPE.int || type.is_signed_type() : return false
+fn ir_loop_is_index_int(type: Type, ptr_size: uint) bool {
+    if type.is_nullable_type() || type.kind != TYPE.int : return false
     let size = type.byte_size() !? 0
     return size.to(uint) == ptr_size
 }
@@ -210,7 +214,7 @@ fn ir_loop_scan(scan: IRLoopScan, value: Value) {
                 if !ir_loop_has_decl(scan.modified, dst) : scan.modified.append(dst)
                 if value.assign_op == ASSIGN_OP.set && isset(right) {
                     let unwrapped = ir_loop_unwrap(right)
-                    if unwrapped.type == VAL.decl && (ir_loop_is_uint(unwrapped.rett, scan.ptr_size) || ir_loop_can_guard_seq(unwrapped.rett)) {
+                    if unwrapped.type == VAL.decl && (ir_loop_is_index_int(unwrapped.rett, scan.ptr_size) || ir_loop_can_guard_seq(unwrapped.rett)) {
                         let src = unwrapped.decl
                         if isset(src) && !src.is_bind {
                             scan.scratch_dst.append(dst)
@@ -258,7 +262,7 @@ fn ir_loop_scan(scan: IRLoopScan, value: Value) {
                             if !resolved.is_bind {
                                 let check_if: ?Value = null
                                 if ir_loop_unaliased(seq) && ir_loop_unaliased(resolved)
-                                    && ir_loop_is_uint(resolved.type, scan.ptr_size)
+                                    && ir_loop_is_index_int(resolved.type, scan.ptr_size)
                                     && !ir_loop_has_decl(scan.modified, resolved) {
                                     check_if = ir_loop_ref_slice_check_if(index, raw_seq)
                                 }
@@ -349,17 +353,92 @@ fn ir_loop_extract_bounds(cond: Value, scan: IRLoopScan, bounds: Array[IRLoopBou
     } else {
         return
     }
-    if !ir_loop_is_uint(low.rett, scan.ptr_size) || !ir_loop_is_uint(high.rett, scan.ptr_size) : return
+    if !ir_loop_is_index_int(low.rett, scan.ptr_size) || !ir_loop_is_index_int(high.rett, scan.ptr_size) : return
+    let signed = low.rett.is_signed_type()
+    if signed != high.rett.is_signed_type() : return
     if low.type != VAL.decl : return
     let var_decl = low.decl ?! return
     if var_decl.is_bind : return
     if high.type == VAL.decl {
         let b_decl = high.decl ?! return
         if b_decl.is_bind || b_decl == var_decl || ir_loop_has_decl(scan.written, b_decl) : return
-        bounds.append(IRLoopBound { var_decl: var_decl, bound_decl: b_decl, bound_const: 0, inclusive: inclusive })
+        bounds.append(IRLoopBound { var_decl: var_decl, bound_decl: b_decl, bound_const: 0, inclusive: inclusive, signed: signed })
     } else if high.type == VAL.int && high.int_val >= 0 {
-        bounds.append(IRLoopBound { var_decl: var_decl, bound_decl: null, bound_const: high.int_val.to(uint), inclusive: inclusive })
+        bounds.append(IRLoopBound { var_decl: var_decl, bound_decl: null, bound_const: high.int_val.to(uint), inclusive: inclusive, signed: signed })
     }
+}
+
+fn ir_loop_expr_writes_decl(v: Value, decl: Decl) bool {
+    return v.any_node(fn(node: Value) bool {
+        let t = node.type
+        if t == VAL.assign || (t == VAL.op && !isset(node.rhs)) || t == VAL.ptr_of {
+            let target = node.lhs
+            if isset(target) && target.type == VAL.decl && target.decl == decl : return true
+        }
+        return false
+    })
+}
+
+// Verifies that every execution path through `stmts` only ever mutates `decl` by +1,
+// at most once per iteration, so a signed `decl >= 0` stays non-negative and never wraps.
+fn ir_loop_signed_step_check(stmts: Array[Value], decl: Decl, acc: uint) (bool, uint, bool) {
+    let cur = acc
+    each stmts as stmt {
+        let ok, next_acc, exits = ir_loop_signed_step_stmt(stmt, decl, cur)
+        if !ok : return (false, 0, false)
+        cur = next_acc
+        if exits : return (true, cur, true)
+    }
+    return (true, cur, false)
+}
+
+fn ir_loop_signed_step_stmt(stmt: Value, decl: Decl, acc: uint) (bool, uint, bool) {
+    let pre = stmt.get_pre_value()
+    if isset(pre) && ir_loop_expr_writes_decl(pre, decl) : return (false, 0, false)
+    if ir_loop_is_plus_one(stmt, decl) {
+        let next = acc + 1
+        if next > 1 : return (false, 0, false)
+        return (true, next, false)
+    }
+    if stmt.type == VAL.continue || stmt.type == VAL.break || stmt.type == VAL.return {
+        if ir_loop_expr_writes_decl(stmt, decl) : return (false, 0, false)
+        return (true, acc, true)
+    }
+    if stmt.type == VAL.block {
+        let list = stmt.values
+        if !isset(list) : return (true, acc, false)
+        return ir_loop_signed_step_check(list, decl, acc)
+    }
+    if stmt.type == VAL.if {
+        let condv = stmt.value1
+        if isset(condv) && ir_loop_expr_writes_decl(condv, decl) : return (false, 0, false)
+        let then_list = stmt.values
+        let t_ok = true
+        let t_acc = acc
+        let t_exits = false
+        if isset(then_list) {
+            let a, b, c = ir_loop_signed_step_check(then_list, decl, acc)
+            t_ok = a
+            t_acc = b
+            t_exits = c
+        }
+        if !t_ok : return (false, 0, false)
+        let elsev = stmt.value2
+        let e_acc = acc
+        let e_exits = false
+        if isset(elsev) {
+            let a, b, c = ir_loop_signed_step_stmt(elsev, decl, acc)
+            if !a : return (false, 0, false)
+            e_acc = b
+            e_exits = c
+        }
+        if t_exits && e_exits : return (true, t_acc > e_acc ? t_acc : e_acc, true)
+        if t_exits : return (true, e_acc, false)
+        if e_exits : return (true, t_acc, false)
+        return (true, t_acc > e_acc ? t_acc : e_acc, false)
+    }
+    if ir_loop_expr_writes_decl(stmt, decl) : return (false, 0, false)
+    return (true, acc, false)
 }
 
 fn ir_loop_is_plus_one(stmt: Value, decl: Decl) bool {
@@ -487,10 +566,15 @@ fn ir_collect_while_plan(ir: IRFunc, value: Value, condv: Value) ?IRLoopPlan {
         let matched_direct = false
         each bounds as b {
             if b.var_decl != idx : continue
+            if b.signed {
+                if !isset(body) : continue
+                let sok, _, _ = ir_loop_signed_step_check(body, b.var_decl, 0)
+                if !sok : continue
+            }
             matched_direct = true
             let guard_idx: int = -1
             each guards as g, gi {
-                if g.seq_decl == seq && g.bound_decl == b.bound_decl && g.bound_const == b.bound_const && g.inclusive == b.inclusive {
+                if g.seq_decl == seq && g.var_decl == b.var_decl && g.bound_decl == b.bound_decl && g.bound_const == b.bound_const && g.inclusive == b.inclusive && g.signed == b.signed {
                     guard_idx = gi.to(int)
                     break
                 }
@@ -498,7 +582,7 @@ fn ir_collect_while_plan(ir: IRFunc, value: Value, condv: Value) ?IRLoopPlan {
             if guard_idx < 0 {
                 if guards.length >= 4 : continue
                 guard_idx = guards.length.to(int)
-                guards.append(IRLoopGuard { seq_decl: seq, bound_decl: b.bound_decl, bound_const: b.bound_const, inclusive: b.inclusive })
+                guards.append(IRLoopGuard { seq_decl: seq, var_decl: b.var_decl, bound_decl: b.bound_decl, bound_const: b.bound_const, inclusive: b.inclusive, signed: b.signed })
             }
             if isset(check_if) && cond_writes == 0 {
                 let b_decl = b.bound_decl
@@ -526,7 +610,7 @@ fn ir_collect_while_plan(ir: IRFunc, value: Value, condv: Value) ?IRLoopPlan {
                     }
                     if exists || counter_guards.length < 2 {
                         if !exists {
-                            counter_guards.append(IRLoopCounterGuard { seq_decl: seq, counter_decl: idx })
+                            counter_guards.append(IRLoopCounterGuard { seq_decl: seq, counter_decl: idx, signed: idx.type.is_signed_type() })
                         }
                         skip_checks.append(check_if)
                     }
@@ -582,6 +666,7 @@ fn ir_emit_while(ir: IRFunc, value: Value) !Error {
             let slow_entry = ir.block("while.slow")
             let done_block = ir.block("while.done")
             let ptr_int_t = "i" + (opts.target.ptr_size.to(uint) * 8)
+            let signed_max = opts.target.ptr_size == 4 ? "2147483647" : "9223372036854775807"
 
             each guards as g {
                 let seq_len = ""
@@ -601,6 +686,23 @@ fn ir_emit_while(ir: IRFunc, value: Value) !Error {
                 }
                 let b_decl = g.bound_decl
                 let bound_val = isset(b_decl) ? ir_emit_load(ir, ptr_int_t, b_decl.ir_name) : g.bound_const.to_string()
+                if g.signed {
+                    let v_val = ir_emit_load(ir, ptr_int_t, g.var_decl.ir_name)
+                    let v_nonneg = ir_emit_binary_instruction(ir, "icmp sge", ptr_int_t, v_val, "0")
+                    let nb_v = ir.block("while.guard")
+                    ir.cond_jump(v_nonneg, nb_v, slow_entry)
+                    ir.label(nb_v)
+                    let b_nonneg = ir_emit_binary_instruction(ir, "icmp sge", ptr_int_t, bound_val, "0")
+                    let nb_b = ir.block("while.guard")
+                    ir.cond_jump(b_nonneg, nb_b, slow_entry)
+                    ir.label(nb_b)
+                    if g.inclusive {
+                        let b_no_wrap = ir_emit_binary_instruction(ir, "icmp slt", ptr_int_t, bound_val, signed_max)
+                        let nb_w = ir.block("while.guard")
+                        ir.cond_jump(b_no_wrap, nb_w, slow_entry)
+                        ir.label(nb_w)
+                    }
+                }
                 let pred = g.inclusive ? "icmp ult" : "icmp ule"
                 let ok = ir_emit_binary_instruction(ir, pred, ptr_int_t, bound_val, seq_len)
                 let next_guard = ir.block("while.guard")
@@ -614,13 +716,23 @@ fn ir_emit_while(ir: IRFunc, value: Value) !Error {
                     let v_val = ir_emit_load(ir, ptr_int_t, b.var_decl.ir_name)
                     let b_decl = b.bound_decl
                     let b_val = isset(b_decl) ? ir_emit_load(ir, ptr_int_t, b_decl.ir_name) : b.bound_const.to_string()
+                    if b.signed {
+                        let v_nonneg = ir_emit_binary_instruction(ir, "icmp sge", ptr_int_t, v_val, "0")
+                        let nb_v = ir.block("while.guard")
+                        ir.cond_jump(v_nonneg, nb_v, slow_entry)
+                        ir.label(nb_v)
+                        let b_nonneg = ir_emit_binary_instruction(ir, "icmp sge", ptr_int_t, b_val, "0")
+                        let nb_b = ir.block("while.guard")
+                        ir.cond_jump(b_nonneg, nb_b, slow_entry)
+                        ir.label(nb_b)
+                    }
                     let enters = ir_emit_binary_instruction(ir, b.inclusive ? "icmp ule" : "icmp ult", ptr_int_t, v_val, b_val)
                     let nb1 = ir.block("while.guard")
                     ir.cond_jump(enters, nb1, slow_entry)
                     ir.label(nb1)
                     let eff_bound = b_val
                     if b.inclusive {
-                        let no_wrap = ir_emit_binary_instruction(ir, "icmp ne", ptr_int_t, b_val, "-1")
+                        let no_wrap = ir_emit_binary_instruction(ir, b.signed ? "icmp slt" : "icmp ne", ptr_int_t, b_val, b.signed ? signed_max : "-1")
                         let nb2 = ir.block("while.guard")
                         ir.cond_jump(no_wrap, nb2, slow_entry)
                         ir.label(nb2)
@@ -633,11 +745,23 @@ fn ir_emit_while(ir: IRFunc, value: Value) !Error {
                     let len_ptr = ir_field_address(ir, ir_type(cg.seq_decl.type) !>, cg.seq_decl.ir_name, 2)
                     let seq_len = ir_emit_load(ir, ptr_int_t, len_ptr)
                     let k_val = ir_emit_load(ir, ptr_int_t, cg.counter_decl.ir_name)
+                    if cg.signed {
+                        let k_nonneg = ir_emit_binary_instruction(ir, "icmp sge", ptr_int_t, k_val, "0")
+                        let nb_k = ir.block("while.guard")
+                        ir.cond_jump(k_nonneg, nb_k, slow_entry)
+                        ir.label(nb_k)
+                    }
                     let k_in = ir_emit_binary_instruction(ir, "icmp ult", ptr_int_t, k_val, seq_len)
                     let nb1 = ir.block("while.guard")
                     ir.cond_jump(k_in, nb1, slow_entry)
                     ir.label(nb1)
                     let max_idx = ir_emit_binary_instruction(ir, "sub nuw", ptr_int_t, seq_len, "1")
+                    if cg.signed {
+                        let max_nonneg = ir_emit_binary_instruction(ir, "icmp sge", ptr_int_t, max_idx, "0")
+                        let nb_m = ir.block("while.guard")
+                        ir.cond_jump(max_nonneg, nb_m, slow_entry)
+                        ir.label(nb_m)
+                    }
                     let rem = ir_emit_binary_instruction(ir, "sub nuw", ptr_int_t, max_idx, k_val)
                     each slacks as s, si {
                         let fits = ir_emit_binary_instruction(ir, "icmp ule", ptr_int_t, s, rem)
