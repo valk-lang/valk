@@ -2377,5 +2377,46 @@ for ex in examples/*.valk; do
     ex_out=$("$VALK" check "$ex" --deny-warnings 2>&1) || { echo "# Example failed check: $ex"; echo "$ex_out"; exit 1; }
 done
 
+echo "> valk fix applies safe compiler fixes (--dry-run and in-place)"
+fix_dir="$workdir/fix-test"
+mkdir -p "$fix_dir/src"
+printf '{"name":"fixdemo"}\n' > "$fix_dir/valk.json"
+cat > "$fix_dir/src/main.valk" <<'EOF'
+use valk.time
+use json
+
+fn take_bytes(data: &[u8]) uint {
+    @unsafe
+    return data.length
+}
+
+fn main() {
+    let _ = json.decode("{}") ! return
+    println(take_bytes("hi"))
+}
+EOF
+fix_dry=$(cd "$fix_dir" && "$valk_abs" fix --dry-run 2>&1) || { echo "# valk fix --dry-run failed:"; echo "$fix_dry"; exit 1; }
+if [[ "$fix_dry" != *"Would apply"* ]]; then
+    echo "# valk fix --dry-run unexpected output: $fix_dry"
+    exit 1
+fi
+if ! grep -q '^use json$' "$fix_dir/src/main.valk"; then
+    echo "# valk fix --dry-run modified the file on disk"
+    exit 1
+fi
+fix_out=$(cd "$fix_dir" && "$valk_abs" fix 2>&1) || { echo "# valk fix failed:"; echo "$fix_out"; exit 1; }
+if [[ "$fix_out" != *"Applied"* ]]; then
+    echo "# valk fix unexpected output: $fix_out"
+    exit 1
+fi
+# After fixing `use json` -> `use valk.json`, run a second pass for body warnings if needed
+(cd "$fix_dir" && "$valk_abs" fix >/dev/null 2>&1) || true
+fix_check=$(cd "$fix_dir" && "$valk_abs" check --deny-warnings 2>&1) || {
+    echo "# File still fails valk check --deny-warnings after valk fix:"
+    cat "$fix_dir/src/main.valk"
+    echo "$fix_check"
+    exit 1
+}
+
 echo "# CLI tests passed"
-echo "# Test count: 101"
+echo "# Test count: 102"
