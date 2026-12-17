@@ -148,6 +148,7 @@ fn main(args: Array[String]) {
 valk build ./src -o ./app                   # Compile a directory or .valk files
 valk build ./src -o ./app --run             # Compile, then run
 valk run ./src -- alice bob                 # Compile and run; program arguments go after --
+valk test                                   # Auto-discover and run tests (-f to filter, --watch to re-run)
 valk bench ./src                            # Build with --opt and run bench blocks
 valk build ./src --test --coverage --run    # Run tests and print line/function coverage
 valk build ./src -o ./app --run --watch     # Rebuild and restart when a file changes
@@ -157,8 +158,9 @@ valk build ./src -o ./app --release-fast    # Faster parallel release build with
 valk build ./src -o ./app --release --stack-traces # Optimized build with line tables and panic stack traces
 valk build ./src -o ./app --io epoll        # Linux: use epoll instead of io_uring, for systems that block io_uring
 valk build ./src -o ./app --sandbox         # Disable #embed, #embed_dir, and link in user code
-valk build ./src --lint                     # Check without building
-valk build ./src --lint --deny-warnings     # Fail on any warning (alias: -Werror)
+valk check ./src                            # Typecheck and lint without building (--watch to re-check on changes)
+valk check ./src --deny-warnings            # Fail on any warning (alias: -Werror)
+valk fix ./src                              # Apply safe compiler auto-fixes (--dry-run to preview)
 valk fmt ./src                              # Format in place and list the changed files
 valk fmt ./src --check                      # For CI: list unformatted files, exit 1, write nothing
 valk build -h                               # Every option
@@ -1263,6 +1265,8 @@ fn main() {
     // Field shorthand: when a variable has the same name as a field
     let first_name = "Jane"
     let u2 = User { first_name }
+    // @undefined leaves omitted fields uninitialized (to be filled in before reading)
+    let u3 = User { first_name: "Sam", @undefined }
     u.last_name += " The Great"
     u.print_name() // output: John Doe The Great
     User.my_static_function() // output: Hello from my static function
