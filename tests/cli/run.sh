@@ -2226,7 +2226,7 @@ if [ "$jf_badrc" -eq 0 ] || [[ "$jf_badflag" != *'"ok":false'* ]] || [[ "$jf_bad
 fi
 
 echo "> GDB pretty-printers format Valk String, Array, Map, ByteBuffer, slice, and named union"
-if command -v gdb > /dev/null 2>&1; then
+if [ "$(uname -s)" = "Linux" ] && command -v gdb > /dev/null 2>&1; then
     dbg_dir="$workdir/debug-pp"
     mkdir -p "$dbg_dir"
     cat > "$dbg_dir/main.valk" <<'EOF'
