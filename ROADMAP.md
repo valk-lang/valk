@@ -4,7 +4,7 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.11.4
++ Release 0.11.4
 + Resilience (`http`): capped WebSocket PING floods (`WS_MAX_PINGS_PER_SEC = 1000` and backed-up dropped PINGs) with non-blocking teardown (`io.cancel_side` + bounded write drain in `WebSocket.finish`) so non-reading PING flooders cannot hang workers; reduced `WS_MAX_FRAGMENTS` to 256 and applied the 64-frame yield budget to continuation fragments as well as control frames; pre-sized `form()` `Map[String]` for `application/x-www-form-urlencoded` (with lazy `files` map allocation) and included `coro.runnable_count() >= 32` in `fast_liveness` so fresh GET liveness probes bypass heavy body/WS queues
 
 + Release 0.11.3
