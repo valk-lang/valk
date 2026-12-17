@@ -796,6 +796,8 @@ gives an empty view.
 
 ```js
 + extend &[u8] {
+    // Returns a new `String` with the bytes of `add` after these bytes; backs `+`.
+    + fn add(add: local &[u8]) String
     // Compares this byte slice with `cmp` in unsigned byte order; returns negative, 0, or positive.
     + fn compare(cmp: local &[u8]) int
     // Returns whether `byte` occurs at or after `start_index`.
@@ -840,6 +842,12 @@ gives an empty view.
     + fn trim(part: ?local &[u8] (null), limit: uint (0)) local &[u8]
 }
 ```
+
+#### &[u8].add
+
+Returns a new `String` with the bytes of `add` after these bytes; backs `+`.
+
+Panics when the combined length does not fit in `uint`.
 
 #### &[u8].compare
 
@@ -4154,7 +4162,7 @@ Creates a reader-writer lock holding `value`.
     ~ owner: ?GcPtr
 
     // Returns a new string with the bytes of `add` after this one; backs the `+` operator.
-    + fn add(add: String) String
+    + fn add(add: local &[u8]) String
     // Allocates a string of `length` zero bytes, to fill in `@unsafe` code.
     + static fn alloc(length: uint) String
     // Returns the string colored black with ANSI codes, then a reset; `bold` makes it bold.
