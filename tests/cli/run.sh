@@ -1804,13 +1804,24 @@ bench "alloc paused setup" {
         b.keep(x)
     }
 }
+
+bench "reset timer inside loop" {
+    let did_reset = false
+    while b.loop() {
+        if !did_reset {
+            did_reset = true
+            b.reset_timer()
+        }
+        b.keep(make_box(3))
+    }
+}
 EOF
 bench_alloc_out=$($TIMEOUT "$VALK" bench "$workdir/bench-allocs.valk" --no-warn -- --bench-iters 300 2>&1) || {
     echo "# valk bench allocs test failed:"
     echo "$bench_alloc_out"
     exit 1
 }
-for needle in "> alloc one box" "> alloc paused setup" "24 B/op" "1 allocs/op" "Benchmarks: 2"; do
+for needle in "> alloc one box" "> alloc paused setup" "> reset timer inside loop" "24 B/op" "1 allocs/op" "Benchmarks: 3"; do
     if [[ "$bench_alloc_out" != *"$needle"* ]]; then
         echo "# valk bench allocs output is missing: $needle"
         echo "$bench_alloc_out"

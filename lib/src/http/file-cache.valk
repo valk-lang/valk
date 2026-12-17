@@ -4,6 +4,7 @@ use compress
 #if OS == "linux"
 use core
 use ext
+use time
 #end
 
 // Files up to this size are kept in memory by the worker that served them
@@ -86,6 +87,7 @@ class StaticWatch {
     mutex: atomic core.SyncMutex (.new())
     gen: uint (0)
     disabled: u8 (0)
+    retry_at_ms: uint (0)
 
     fn drain() @threadsafe {
         @unsafe
@@ -114,26 +116,54 @@ class StaticWatch {
                 let mask = @ptrv(base_ptr, u32, 1)
                 let name_len = @ptrv(base_ptr, u32, 3).to(uint)
                 if off + 16 + name_len > len : break
-                if (mask & STATIC_IN_Q_OVERFLOW) != 0 {
-                    fail = true
-                } else if (mask & (STATIC_IN_CREATE | STATIC_IN_MOVED_TO | STATIC_IN_DELETE_SELF | STATIC_IN_MOVE_SELF)) != 0 {
+                if (mask & (STATIC_IN_Q_OVERFLOW | STATIC_IN_CREATE | STATIC_IN_MOVED_TO | STATIC_IN_DELETE_SELF | STATIC_IN_MOVE_SELF)) != 0 {
                     rescan = true
                 }
                 off += 16 + name_len
             }
         }
-        if !fail && rescan && atomic_load(this.disabled) == 0 {
-            if !static_watch_scan_all(fd, this.dirs) : fail = true
+        if rescan {
+            if static_watch_scan_all(fd, this.dirs) {
+                atomic_store(this.disabled, 0)
+            } else {
+                fail = true
+            }
         }
-        if fail : atomic_store(this.disabled, 1)
+        if fail {
+            atomic_store(this.retry_at_ms, time.mono_ms() + 5000)
+            atomic_store(this.disabled, 1)
+        }
         if changed || fail : atomic_store(this.gen, atomic_load(this.gen) + 1)
         this.mutex.unlock()
+    }
+
+    fn try_recover(now: uint) bool @threadsafe {
+        this.mutex.lock()
+        if this.fd < 0 || atomic_load(this.disabled) == 0 {
+            let ok = this.fd >= 0
+            this.mutex.unlock()
+            return ok
+        }
+        if now < atomic_load(this.retry_at_ms) {
+            this.mutex.unlock()
+            return false
+        }
+        if static_watch_scan_all(this.fd, this.dirs) {
+            atomic_store(this.gen, atomic_load(this.gen) + 1)
+            atomic_store(this.disabled, 0)
+            this.mutex.unlock()
+            return true
+        }
+        atomic_store(this.retry_at_ms, now + 5000)
+        this.mutex.unlock()
+        return false
     }
 
     fn stop() @threadsafe {
         this.mutex.lock()
         let fd = this.fd
         this.fd = -1
+        atomic_store(this.retry_at_ms, uint.$max)
         atomic_store(this.disabled, 1)
         this.mutex.unlock()
         if fd >= 0 : ext.close(fd)
@@ -215,12 +245,15 @@ fn file_cache_sync_watch(watch: ?atomic StaticWatch) bool {
     #if OS == "linux"
     if !isset(watch) : return false
     if atomic_load(watch.disabled) != 0 {
-        if file_cache_watch_id == watch.id {
-            file_cache_clear()
-            file_cache_watch_id = 0
-            file_cache_watch_gen = 0
+        let now = time.mono_ms()
+        if now < atomic_load(watch.retry_at_ms) || !watch.try_recover(now) {
+            if file_cache_watch_id == watch.id {
+                file_cache_clear()
+                file_cache_watch_id = 0
+                file_cache_watch_gen = 0
+            }
+            return false
         }
-        return false
     }
     let gen = atomic_load(watch.gen)
     if file_cache_watch_id != watch.id || file_cache_watch_gen != gen {
