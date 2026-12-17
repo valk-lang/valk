@@ -4,7 +4,7 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.11.2
++ Release 0.11.2
 + Fix (build cache): preserved cached `--run` executables stored inside the object cache directory during build-fingerprint cache hits (fixing intermittent exit code 127 on consecutive `valk build --run` / `valk run` / `valk test` invocations)
 + Language ergonomics (`local &[u8]`): supported `local &[u8]` directly in `String + slice`, `slice + String`, `slice + slice`, and string interpolation (`%slice`, `%{slice}`, `%{slice:spec}`) without intermediate copies
 + Tooling (`valk check`, `valk fix`, `valk test`, `valk bench`, `valk doc`): added first-class `valk check` (typecheck/lint without emitting a binary), `valk fix` / `valk check --fix` (`--dry-run` and in-place safe auto-fixes for unused imports, unnecessary `@unsafe`, missing `valk.` import prefixes, and `local` borrow hints), `valk test` (auto-discovers `./tests` or `./src`/`.`, `-f`/`--filter`, `--watch`, `--coverage`), auto-discovery/`-f`/`-h` for `valk bench`, `valk.<ns>` prefix support in `valk doc` lookups, and shell completion updates
