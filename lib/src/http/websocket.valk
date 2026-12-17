@@ -103,7 +103,9 @@ value WS_INITIAL_READ_SIZE (2048)
 value WS_READ_SIZE (16384)
 value WS_DEFAULT_MAX_MESSAGE_SIZE (16 * 1024 * 1024)
 // Maximum fragments in a single fragmented message (RFC 6455 continuation bomb guard)
-value WS_MAX_FRAGMENTS (1024)
+value WS_MAX_FRAGMENTS (256)
+// Maximum PING frames accepted per second before closing an abusive connection
+value WS_MAX_PINGS_PER_SEC (1000)
 // permessage-deflate defaults: the level, and the size below which messages go uncompressed
 value WS_COMPRESS_LEVEL (6)
 value WS_COMPRESS_MIN_SIZE (256)
@@ -205,6 +207,10 @@ fn ws_clear_pools() {
     -+ inline_more: bool (false)
     -+ inline_yielded: bool (false)
     -+ inline_cooldown: u8 (0)
+    - ping_dropped: u8 (0)
+    - ping_count: u16 (0)
+    - ping_epoch: uint (0)
+    -+ uring_send_id: u32 (0)
     - max_queue: uint (WS_MAX_QUEUE)
     - close_sent: bool (false)
     -+ closed: bool (false)
@@ -1027,16 +1033,37 @@ fn ws_clear_pools() {
 
         let complete = false
         if opcode == WS_OP_PING {
+            let now = time.mono_ms()
+            if now - this.ping_epoch >= 1000 {
+                this.ping_epoch = now
+                this.ping_count = 0
+            }
+            if ++this.ping_count > WS_MAX_PINGS_PER_SEC {
+                if this.close_code == 0 {
+                    this.close_code = 1008
+                    this.close_reason = "Too many pings"
+                }
+                this.finish(true)
+                throw .protocol
+            }
             // RFC 6455 §5.5.3: under write backpressure from a peer not reading replies,
-            // skip queueing redundant PONGs once 4 KiB is already queued behind an in-flight write.
+            // stop queueing PONGs once 4 KiB is backed up and close if the peer keeps flooding.
             if !this.writing || this.queue.length < 4096 {
+                this.ping_dropped = 0
                 this.send_frame(WS_OP_PONG, payload) ! {
                     this.finish()
                     throw E
                 }
+            } else if ++this.ping_dropped >= 32 {
+                if this.close_code == 0 {
+                    this.close_code = 1008
+                    this.close_reason = "Too many unacknowledged pings"
+                }
+                this.finish(true)
+                throw .protocol
             }
         } else if opcode == WS_OP_PONG {
-            // Nothing to do
+            if this.ping_dropped > 0 && (!this.writing || this.queue.length < 4096) : this.ping_dropped = 0
         } else if opcode == WS_OP_CLOSE {
             let code: u16 = 1005
             let reason = ""
@@ -1057,6 +1084,7 @@ fn ws_clear_pools() {
             this.finish()
             throw .net(.io(.closed))
         } else {
+            if this.ping_dropped > 0 && (!this.writing || this.queue.length < 4096) : this.ping_dropped = 0
             if opcode != WS_OP_CONTINUATION {
                 this.fragment_opcode = opcode
                 this.fragment_count = 0
@@ -1327,7 +1355,7 @@ fn ws_clear_pools() {
                     return true
                 }
             }
-            if state == 4 && ++ctrl_steps >= 64 {
+            if (state == 1 || state == 4) && ++ctrl_steps >= 64 {
                 this.read_budget_hit = true
                 return false
             }
@@ -1428,20 +1456,63 @@ fn ws_clear_pools() {
         }
     }
 
-    fn finish() {
+    - fn cancel_write() {
+        #if URING
+        let sid = this.uring_send_id
+        let worker = this.async_worker
+        if sid != 0 && isset(worker) {
+            let ring: uint = this.con.direct ? this.con.direct_ring : 0
+            io.cancel_side(ring, worker.ws_send_payload((sid - 1).to(uint)))
+        }
+        #end
+        this.con.interrupt()
+    }
+
+    fn finish(drop_pending: bool (false)) {
         if this.closed : return
-        if !this.writing && this.queue.length > 0 : this.flush_deferred() ! {}
+        if drop_pending {
+            this.queue.clear()
+        } else if !this.writing && this.queue.length > 0 {
+            this.flush_deferred() ! {}
+        }
         this.closed = true
-        // A pending write sends what was queued (such as a close frame) first
+        // A pending write sends what was queued (such as a close frame) first,
+        // bounded so a non-reading peer cannot hang teardown indefinitely.
         if this.writing {
             let w = this.finish_waker
             if !isset(w) {
                 w = sync.Waker.new() !? null
                 this.finish_waker = w
             }
+            let cancelled = false
+            if drop_pending {
+                this.cancel_write()
+                cancelled = true
+            }
+            let wait_ms: uint = drop_pending ? 50 : this.con.write_timeout_ms
+            let deadline: uint = wait_ms > 0 ? time.mono_ms() + wait_ms : 0
+            let last_q = this.queue.length
             while this.writing {
                 if isset(w) : w.wait(5)
                 else : time.sleep_ms(1)
+                if !this.writing : break
+                if !cancelled && this.queue.length != last_q {
+                    last_q = this.queue.length
+                    if wait_ms > 0 : deadline = time.mono_ms() + wait_ms
+                }
+                if deadline > 0 {
+                    let now = time.mono_ms()
+                    if now >= deadline {
+                        if !cancelled {
+                            this.queue.clear()
+                            this.cancel_write()
+                            cancelled = true
+                            deadline = now + 50
+                        } else {
+                            break
+                        }
+                    }
+                }
             }
             this.finish_waker = null
         }
