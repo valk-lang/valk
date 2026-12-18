@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.11.7
+
 + Release 0.11.6
 + Performance (`http`): fixed HTTP/1.1 head `read_size` oscillation on non-power-of-two requests (decaying only when read bytes are strictly below half of the current size) and tracked mid-handle flushes (`batch_flushed`) so HTTP/2 `heavy_responses` stays enabled for large streamed/static-file responses
 + Resilience (`http`): deferred `io_uring` `-ENOBUFS` recv floods into a bounded per-worker `enobufs_queue` drained alongside active request work, added zero-allocation limit-checked `RequestView.parse_form(max_fields)` / `ContextParser.parse_form` (`FormParseError`) to reject oversized URL-encoded and multipart form floods before allocating maps, and replaced concurrency-gated heuristics with uniform `Server.max_pipeline_requests` (default `64`), uniform tiny-chunk overhead limits, uniform `WS_MAX_FRAGMENTS` (`256`) with `ByteBuffer` backing-capacity accounting, and general `overloaded()` small-request handling for both new and keep-alive connections
