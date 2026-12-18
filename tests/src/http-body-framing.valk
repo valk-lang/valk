@@ -152,15 +152,30 @@ test "HTTP: a bare LF in a chunk extension or a trailer is rejected" {
     assert(fine.contains("body=hi"))
 }
 
-test "HTTP: many one-byte chunks, also split over writes, make the whole body" {
+test "HTTP: many chunks, also split over writes, make the whole body" {
     let server = http.Server.new("127.0.0.1", 9265, chunked_tail_handler)
     let server_running = co server.start(1)
     defer stop_http_test_server(server, server_running)
 
-    let chunks = "1\r\nx\r\n".repeat(20000)
-    let parts = Array[String]{ "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" }
-    // Splits inside size lines and inside chunk data
+    // 500 one-byte chunks split inside size lines and chunk data
+    let tiny_chunks = "1\r\nx\r\n".repeat(500)
+    let tiny_parts = Array[String]{ "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" }
     let at: uint = 0
+    while at < tiny_chunks.length {
+        let size: uint = at % 7 == 0 ? 113 : 37
+        if at + size > tiny_chunks.length : size = tiny_chunks.length - at
+        tiny_parts.append(tiny_chunks.range(at, size))
+        at += size
+    }
+    tiny_parts.append("0\r\n\r\n")
+    let tiny_res = chunked_body_send(9265, tiny_parts)
+    assert(tiny_res.contains("len=500 ok=true"))
+
+    // 2000 normal 64-byte chunks (128 KiB total) split over writes
+    let chunk64 = "40\r\n" + "x".repeat(64) + "\r\n"
+    let chunks = chunk64.repeat(2000)
+    let parts = Array[String]{ "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" }
+    at = 0
     while at < chunks.length {
         let size: uint = at % 7 == 0 ? 4099 : 1000
         if at + size > chunks.length : size = chunks.length - at
@@ -169,10 +184,10 @@ test "HTTP: many one-byte chunks, also split over writes, make the whole body" {
     }
     parts.append("0\r\n\r\n")
     let res = chunked_body_send(9265, parts)
-    assert(res.contains("len=20000 ok=true"))
+    assert(res.contains("len=128000 ok=true"))
 
     // An excessive flood of tiny chunks is rejected with 413 even when decoded bytes fit in max_request_body_size
-    let flood = "1\r\nx\r\n".repeat(33000)
+    let flood = "1\r\nx\r\n".repeat(600)
     let flood_res = chunked_body_send(9265, Array[String]{
         "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
         flood,
@@ -278,4 +293,56 @@ test "HTTP: head read_size stabilizes without oscillating and decays on small re
     // A request slightly below half decays once and stabilizes at the smaller size
     assert(http.next_head_read_size_for_test(16384, 16384, 8000) == 8192)
     assert(http.next_head_read_size_for_test(8192, 8192, 8000) == 8192)
+}
+
+test "HTTP: tiny-chunk framing overhead cap applies uniformly regardless of connection count" {
+    let srv = http.Server.new("127.0.0.1", 19682, fn(req: &http.RequestView, res: http.ResponseWriter) {
+        res.send("len:" + req.body.length, 200, "text/plain")
+    })
+    let running = co srv.start(1)
+    defer stop_http_test_server(srv, running)
+    wait_http_test_server(19682)
+
+    // 513 1-byte chunks (avg 1 B/chunk < 64 B) is rejected with 413 even on a single connection
+    let tiny = ByteBuffer.new(4096)
+    tiny.write("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
+    each 0 .. 513 {
+        tiny.write("1\r\na\r\n")
+    }
+    tiny.write("0\r\n\r\n")
+    let c1 = net.tcp_client("127.0.0.1", 19682) !!
+    c1.read_timeout_ms = 5000 * TIME_SCALE
+    c1.write(tiny) !!
+    let out1 = ByteBuffer.new(512)
+    let buf = [u8]{ 0 x 512 }
+    while true {
+        let got = c1.read(buf) ! break
+        if got == 0 : break
+        out1.write(buf.view(0, got))
+    }
+    c1.close() _
+    assert(out1.to_string().starts_with("HTTP/1.1 413 "))
+
+    // 600 chunks of 64 bytes each (avg 64 B/chunk) is accepted cleanly
+    let normal = ByteBuffer.new(65536)
+    normal.write("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let payload = "a".repeat(64)
+    each 0 .. 600 {
+        normal.write("40\r\n")
+        normal.write(payload)
+        normal.write("\r\n")
+    }
+    normal.write("0\r\n\r\n")
+    let c2 = net.tcp_client("127.0.0.1", 19682) !!
+    c2.read_timeout_ms = 5000 * TIME_SCALE
+    c2.write(normal) !!
+    let out2 = ByteBuffer.new(512)
+    while true {
+        let got = c2.read(buf) ! break
+        if got == 0 : break
+        out2.write(buf.view(0, got))
+    }
+    c2.close() _
+    let text2 = out2.to_string()
+    assert(text2.starts_with("HTTP/1.1 200 ") && text2.contains("len:" + (600 * 64)))
 }

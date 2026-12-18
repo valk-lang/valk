@@ -14656,6 +14656,8 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     + max_connections: uint
     // New requests are answered with 503 while the memory of the process, after a collection, is above this many bytes; 0 means no limit. Defaults to three quarters of `core.memory_limit`, so handlers that allocate a lot slow down the service instead of getting the process killed.
     + max_memory: uint
+    // Maximum consecutive pipelined HTTP/1.1 requests served before closing the connection; 0 means no limit. Defaults to 64. Normal non-pipelined keep-alive requests reset the counter on every request.
+    + max_pipeline_requests: uint
     // The largest accepted request body in bytes; 0 means no limit. Defaults to 2 MiB.
     + max_request_body_size: uint
     // The largest accepted request head (request line and headers) in bytes; 0 means no limit. Defaults to 16 KiB.
@@ -14807,6 +14809,12 @@ New requests are answered with 503 while the memory of the process, after a coll
 is above this many bytes; 0 means no limit. Defaults to three quarters of
 `core.memory_limit`, so handlers that allocate a lot slow down the service instead of
 getting the process killed.
+
+#### max_pipeline_requests
+
+Maximum consecutive pipelined HTTP/1.1 requests served before closing the connection;
+0 means no limit. Defaults to 64. Normal non-pipelined keep-alive requests reset the
+counter on every request.
 
 #### max_request_body_size
 
