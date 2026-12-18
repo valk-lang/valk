@@ -912,6 +912,9 @@ class QuicConn {
     need_max_streams_bidi: bool (false)
     need_path_response: bool (false)
     path_challenge_data: [u8 x 8] ({ 0... })
+    tx_path_challenge_data: [u8 x 8] ({ 0... })
+    need_path_challenge: bool (false)
+    path_challenge_pending: bool (false)
 
     // Connection close / draining / idle state (RFC 9000 §10.2)
     closing: bool (false)
@@ -1172,6 +1175,25 @@ class QuicConn {
         this.crypto_tx[lvl].retrans.clear()
     }
 
+    fn on_auth_datagram(peer_addr: ptr, peer_addr_len: u32, same_addr: bool, credit_len: u64, is_new_pn: bool) {
+        if same_addr {
+            if !this.addr_validated && credit_len > 0 : this.bytes_rx_pre_val += credit_len
+            return
+        }
+        // Only migrate after handshake completion on a non-replayed authenticated packet
+        if !this.handshake_done || !is_new_pn || this.closing || peer_addr_len == 0 || peer_addr_len > 28 : return
+        @unsafe
+        this.peer_addr_len = peer_addr_len
+        mem.copy_bytes(peer_addr, @ref(this.peer_addr).@cast(ptr), peer_addr_len.to(uint))
+        this.addr_validated = false
+        this.bytes_rx_pre_val = credit_len
+        this.bytes_tx_pre_val = 0
+        crypto.RAND_bytes(@ref(this.tx_path_challenge_data).@cast(ptr), 8)
+        this.need_path_challenge = true
+        this.path_challenge_pending = true
+        this.mark_dirty()
+    }
+
     // Processes an incoming UDP datagram (which may contain multiple coalesced QUIC packets).
     fn on_datagram(pkt: ptr, len: uint, peer_addr: ptr, peer_addr_len: u32, now_us: u64) {
         if this.closed || len == 0 : return
@@ -1185,89 +1207,89 @@ class QuicConn {
             }
             return
         }
-        if !this.addr_validated : this.bytes_rx_pre_val += len.to(u64)
-        // Track peer address updates (connection migration / NAT rebinding)
-        if peer_addr_len > 0 && peer_addr_len <= 28 {
-            @unsafe
-            this.peer_addr_len = peer_addr_len
-            mem.copy_bytes(peer_addr, @ref(this.peer_addr).@cast(ptr), peer_addr_len.to(uint))
-        }
+        @unsafe
+        let same_addr = peer_addr_len == this.peer_addr_len
+            && (peer_addr_len == 0 || mem.equals_bytes(peer_addr, @ref(this.peer_addr).@cast(ptr), peer_addr_len.to(uint)))
+        let credited = false
 
         let off: uint = 0
         while off < len && !this.closed {
-            @unsafe
             let b0 = @ptrv(pkt, u8, off)
+            let credit_len: u64 = credited ? 0 : len.to(u64)
             if (b0 & 0x80) == 0 {
                 // Short Header (1-RTT): consumes rest of UDP datagram
-                this.on_short_packet(pkt.@offset(off), len - off, now_us)
+                this.on_short_packet(pkt.@offset(off), len - off, peer_addr, peer_addr_len, same_addr, credit_len, now_us)
                 break
             }
             // Long Header packet
-            let consumed = this.on_long_packet(pkt.@offset(off), len - off, now_us)
+            let consumed, ok_dec = this.on_long_packet(pkt.@offset(off), len - off, peer_addr, peer_addr_len, same_addr, credit_len, now_us)
+            if ok_dec : credited = true
             if consumed == 0 : break
             off += consumed
         }
     }
 
-    fn on_long_packet(pkt: ptr, rem: uint, now_us: u64) uint {
-        if rem < 7 : return 0
+    fn on_long_packet(pkt: ptr, rem: uint, peer_addr: ptr, peer_addr_len: u32, same_addr: bool, credit_len: u64, now_us: u64) (uint, bool) {
+        if rem < 7 : return (0, false)
         @unsafe
         let b0 = @ptrv(pkt, u8, 0)
-        if (b0 & 0x40) == 0 : return 0 // fixed bit must be 1
+        if (b0 & 0x40) == 0 : return (0, false) // fixed bit must be 1
         let ver = quic_get_u32_be(pkt, 1)
-        if ver != QUIC_VERSION_1 : return 0
+        if ver != QUIC_VERSION_1 : return (0, false)
         let ptype = (b0 >> 4) & 0x03
         let dcid_len = @ptrv(pkt, u8, 5).to(uint)
-        if 6 + dcid_len + 1 > rem : return 0
+        if 6 + dcid_len + 1 > rem : return (0, false)
         let scid_off = 6 + dcid_len + 1
         let scid_len = @ptrv(pkt, u8, 6 + dcid_len).to(uint)
         let pos = scid_off + scid_len
-        if pos > rem : return 0
+        if pos > rem : return (0, false)
 
         let lvl: uint = QUIC_LVL_INITIAL
         if ptype == QUIC_PKT_INITIAL {
             let ok_tok, tok_len_u64, p1 = quic_get_varint(pkt, pos, rem)
-            if !ok_tok || tok_len_u64 > (rem - p1).to(u64) : return 0
+            if !ok_tok || tok_len_u64 > (rem - p1).to(u64) : return (0, false)
             pos = p1 + tok_len_u64.to(uint)
             lvl = QUIC_LVL_INITIAL
         } else if ptype == QUIC_PKT_HANDSHAKE {
             lvl = QUIC_LVL_HANDSHAKE
         } else {
             // Skip 0-RTT / Retry
-            return 0
+            return (0, false)
         }
 
         let ok_len, pkt_len_u64, pn_off = quic_get_varint(pkt, pos, rem)
-        if !ok_len || pkt_len_u64 > (rem - pn_off).to(u64) : return 0
+        if !ok_len || pkt_len_u64 > (rem - pn_off).to(u64) : return (0, false)
         let total = pn_off + pkt_len_u64.to(uint)
-        if this.spaces[lvl].discarded || !this.rx_cipher[lvl].ready : return total
+        if this.spaces[lvl].discarded || !this.rx_cipher[lvl].ready : return (total, false)
 
         let ok_hp, pn_len, _, trunc_pn = this.rx_cipher[lvl].unprotect_header(pkt, total, pn_off)
-        if !ok_hp : return total
+        if !ok_hp : return (total, false)
         let sp = this.spaces[lvl]
         let pn = quic_decode_pn(sp.largest_rx_pn, sp.has_rx_pn, trunc_pn, pn_len)
         let ok_dec, pt_len = this.rx_cipher[lvl].decrypt_payload(pkt, total, pn_off, pn_len, pn)
-        if !ok_dec : return total
+        if !ok_dec : return (total, false)
 
-        if !sp.has_rx_pn || pn > sp.largest_rx_pn {
+        let is_new_pn = !sp.has_rx_pn || pn > sp.largest_rx_pn
+        if is_new_pn {
             sp.has_rx_pn = true
             sp.largest_rx_pn = pn
         }
+        this.on_auth_datagram(peer_addr, peer_addr_len, same_addr, credit_len, is_new_pn)
         if lvl == QUIC_LVL_HANDSHAKE {
-            this.addr_validated = true
+            if same_addr : this.addr_validated = true
             // Once client sends a valid Handshake packet, we can discard Initial keys (RFC 9001 §4.9.1)
             this.discard_level(QUIC_LVL_INITIAL)
         }
         // RFC 9000 §17.2: reserved bits in Long Header must be zero after header/packet unprotection
         if (@ptrv(pkt, u8, 0) & 0x0c) != 0 {
             this.close_with_error(QUIC_ERR_PROTOCOL_VIOLATION, false)
-            return total
+            return (total, true)
         }
         this.process_frames(lvl, pn, pkt.@offset(pn_off + pn_len), pt_len, now_us)
-        return total
+        return (total, true)
     }
 
-    fn on_short_packet(pkt: ptr, len: uint, now_us: u64) {
+    fn on_short_packet(pkt: ptr, len: uint, peer_addr: ptr, peer_addr_len: u32, same_addr: bool, credit_len: u64, now_us: u64) {
         @unsafe
         if this.spaces[QUIC_LVL_APP].discarded || !this.rx_cipher[QUIC_LVL_APP].ready : return
         let pn_off: uint = 1 + QUIC_SCID_LEN
@@ -1317,10 +1339,12 @@ class QuicConn {
         }
         if !ok_dec : return
 
-        if !sp.has_rx_pn || pn > sp.largest_rx_pn {
+        let is_new_pn = !sp.has_rx_pn || pn > sp.largest_rx_pn
+        if is_new_pn {
             sp.has_rx_pn = true
             sp.largest_rx_pn = pn
         }
+        this.on_auth_datagram(peer_addr, peer_addr_len, same_addr, credit_len, is_new_pn)
         if this.odcid_mapped {
             this.odcid_mapped = false
             this.endpoint.remove_odcid(this)
@@ -1583,6 +1607,12 @@ class QuicConn {
                 if off + 9 > len {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
+                }
+                if this.path_challenge_pending && mem.equals_bytes(data.@offset(off + 1), @ref(this.tx_path_challenge_data).@cast(ptr), 8) {
+                    this.path_challenge_pending = false
+                    this.need_path_challenge = false
+                    this.addr_validated = true
+                    this.mark_dirty()
                 }
                 off += 9
                 continue
@@ -2273,12 +2303,19 @@ class QuicConn {
             ae = true
             flags = flags | QSP_HANDSHAKE_DONE
         }
-        // 4. PATH_RESPONSE
+        // 4. PATH_RESPONSE / PATH_CHALLENGE
         if !this.closing && this.need_path_response && p + 9 <= payload_end {
             @ptrv(dst, u8, p) = QUIC_FRAME_PATH_RESPONSE
             mem.copy_bytes(@ref(this.path_challenge_data).@cast(ptr), dst.@offset(p + 1), 8)
             p += 9
             this.need_path_response = false
+            ae = true
+        }
+        if !this.closing && this.need_path_challenge && p + 9 <= payload_end {
+            @ptrv(dst, u8, p) = QUIC_FRAME_PATH_CHALLENGE
+            mem.copy_bytes(@ref(this.tx_path_challenge_data).@cast(ptr), dst.@offset(p + 1), 8)
+            p += 9
+            this.need_path_challenge = false
             ae = true
         }
         // 5. Connection flow control & stream credit
@@ -2428,6 +2465,8 @@ class QuicConn {
                     if take >= avail_no_len {
                         take = avail_no_len
                         omit_len = true
+                    } else {
+                        take = avail_with_len
                     }
                 }
                 let send_fin = st.send_fin && !st.send_fin_sent && take.to(u64) == rem
@@ -2563,7 +2602,7 @@ class QuicConn {
 
         // 2. Steady-state 1-RTT: send standalone DPLPMTUD probe if pending, then GSO burst
         if !this.tx_cipher[QUIC_LVL_APP].ready : return
-        if !this.closing && this.mtu_probe_target > this.max_datagram_1rtt && !this.mtu_probe_in_flight && this.mtu_probe_attempts < 2 {
+        if !this.closing && this.addr_validated && this.mtu_probe_target > this.max_datagram_1rtt && !this.mtu_probe_in_flight && this.mtu_probe_attempts < 2 {
             let probe_len = this.build_mtu_probe_packet(this.endpoint.gso_tx_buf, this.mtu_probe_target, now_us)
             if probe_len > 0 {
                 this.mtu_probe_in_flight = true
@@ -2578,9 +2617,18 @@ class QuicConn {
         let max_burst: uint = 44
 
         while gso_pkts < max_burst {
+            let max_tx = seg_sz
+            if !this.addr_validated {
+                let budget = this.bytes_rx_pre_val * 3
+                if this.bytes_tx_pre_val >= budget : break
+                let rem = budget - this.bytes_tx_pre_val
+                if rem < max_tx.to(u64) : max_tx = rem.to(uint)
+                if max_tx < 40 : break
+            }
             let allow_data = this.bytes_in_flight < this.cwnd
-            let p_len = this.build_1rtt_packet(gso_buf.@offset(gso_len), seg_sz, now_us, allow_data)
+            let p_len = this.build_1rtt_packet(gso_buf.@offset(gso_len), max_tx, now_us, allow_data)
             if p_len == 0 : break
+            if !this.addr_validated : this.bytes_tx_pre_val += p_len.to(u64)
             gso_len += p_len
             gso_pkts++
             // GSO requires every segment except the last to be exact `seg_sz` bytes!

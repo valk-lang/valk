@@ -526,3 +526,132 @@ test "QUIC compliance: transport params, crypto buffer limit, frame space, strea
     assert(c11.closing && c11.close_err_code == net.QUIC_ERR_FRAME_ENCODING_ERROR)
     c11.free_resources()
 }
+
+test "TLS 1.3: reject unauthenticated plaintext close_notify alert" {
+    @unsafe
+    let rx_sec: [u8 x 32] = { 1... }
+    let tx_sec: [u8 x 32] = { 2... }
+    let t = net.Tls13.from_secrets(net.TLS13_CIPHER_ID_AES_128_GCM, @ref(rx_sec).@cast(ptr), 32, @ref(tx_sec).@cast(ptr), 32, 0) ?! {
+        assert(false)
+        return
+    }
+    let alert_rec: [u8 x 7] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00 }
+    let dst: [u8 x 32] = { 0... }
+    let rejected = false
+    let _ = t.process_raw(@ref(alert_rec).@cast(ptr), 7, dst, -1, 0, 0) !? <{
+        rejected = true
+        return (0.to(uint), 0.to(uint))
+    }
+    assert(rejected)
+    assert(!t.rx_eof)
+}
+
+test "QUIC: spoofed datagram does not overwrite peer_addr or inflate pre-validation budget" {
+    @unsafe
+    let ctx = net.QuicServerContext.new(tls_cert_path(), tls_key_path()) !!
+    let ql = net.QuicListener.new(ctx, "127.0.0.1", 0, 5000, false) !!
+    let ep = net.QuicEndpoint.new(ql, 8)
+    defer ep.close()
+
+    let odcid: [u8 x 8] = { 1, 2, 3, 4, 5, 6, 7, 8 }
+    let pcid: [u8 x 8] = { 9, 8, 7, 6, 5, 4, 3, 2 }
+    let addr_a: [u8 x 16] = { 2, 0, 0x11, 0x22, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 }
+    let addr_b: [u8 x 16] = { 2, 0, 0x33, 0x44, 10, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0 }
+    let conn = net.QuicConn.create(ep, @ref(odcid).@cast(ptr), 8, @ref(pcid).@cast(ptr), 8, @ref(addr_a).@cast(ptr), 16) ?! {
+        assert(false)
+        return
+    }
+    defer conn.free_resources()
+
+    let secret: [u8 x 32] = { 5... }
+    assert(conn.rx_cipher[net.QUIC_LVL_APP].init_from_secret(net.QUIC_CIPHER_AES_128_GCM, false, @ref(secret).@cast(ptr), 32))
+    assert(conn.tx_cipher[net.QUIC_LVL_APP].init_from_secret(net.QUIC_CIPHER_AES_128_GCM, true, @ref(secret).@cast(ptr), 32))
+    conn.handshake_done = true
+    conn.addr_validated = true
+    conn.bytes_rx_pre_val = 0
+    conn.bytes_tx_pre_val = 0
+
+    // Unauthenticated spoofed 1-RTT packet from addr_b must not change peer_addr or addr_validated
+    let fake: [u8 x 40] = { 0x40... }
+    conn.on_datagram(@ref(fake).@cast(ptr), 40, @ref(addr_b).@cast(ptr), 16, 1_000_000)
+    assert(mem.equals_bytes(@ref(conn.peer_addr).@cast(ptr), @ref(addr_a).@cast(ptr), 16))
+    assert(conn.addr_validated)
+    assert(!conn.need_path_challenge)
+
+    // Unauthenticated packet before validation must not inflate bytes_rx_pre_val
+    conn.addr_validated = false
+    conn.on_datagram(@ref(fake).@cast(ptr), 40, @ref(addr_a).@cast(ptr), 16, 1_000_000)
+    assert(conn.bytes_rx_pre_val == 0)
+
+    // Authenticated 1-RTT packet from addr_b triggers migration + PATH_CHALLENGE + resets budget
+    conn.addr_validated = true
+    let client_tx = net.QuicCipher {}
+    assert(client_tx.init_from_secret(net.QUIC_CIPHER_AES_128_GCM, true, @ref(secret).@cast(ptr), 32))
+    let pkt: [u8 x 64] = { 0... }
+    let pp = @ref(pkt).@cast(ptr)
+    pkt[0] = 0x40
+    mem.copy_bytes(@ref(conn.scid).@cast(ptr), pp.@offset(1), 8)
+    net.quic_put_pn(pp, 9, 1, 1)
+    pkt[10] = net.QUIC_FRAME_PING
+    pkt[11] = net.QUIC_FRAME_PADDING
+    pkt[12] = net.QUIC_FRAME_PADDING
+    pkt[13] = net.QUIC_FRAME_PADDING
+    assert(client_tx.encrypt_packet(pp, 9, 1, 4, 1))
+    let pkt_len: uint = 10 + 4 + net.QUIC_AEAD_TAG_LEN
+    conn.on_datagram(pp, pkt_len, @ref(addr_b).@cast(ptr), 16, 1_001_000)
+    assert(mem.equals_bytes(@ref(conn.peer_addr).@cast(ptr), @ref(addr_b).@cast(ptr), 16))
+    assert(!conn.addr_validated && conn.need_path_challenge && conn.path_challenge_pending)
+    assert(conn.bytes_rx_pre_val == pkt_len.to(u64) && conn.bytes_tx_pre_val == 0)
+
+    // Wrong PATH_RESPONSE must not validate
+    let bad_resp: [u8 x 9] = { net.QUIC_FRAME_PATH_RESPONSE, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22 }
+    bad_resp[1] = conn.tx_path_challenge_data[0] ^ 0xff
+    conn.process_frames(net.QUIC_LVL_APP, 2, @ref(bad_resp).@cast(ptr), 9, 1_002_000)
+    assert(!conn.addr_validated && conn.path_challenge_pending)
+
+    // Matching PATH_RESPONSE validates the new path
+    let good_resp: [u8 x 9] = { 0... }
+    good_resp[0] = net.QUIC_FRAME_PATH_RESPONSE
+    mem.copy_bytes(@ref(conn.tx_path_challenge_data).@cast(ptr), @ref(good_resp).@cast(ptr).@offset(1), 8)
+    conn.process_frames(net.QUIC_LVL_APP, 3, @ref(good_resp).@cast(ptr), 9, 1_003_000)
+    assert(conn.addr_validated && !conn.path_challenge_pending)
+    client_tx.free()
+}
+
+test "QUIC: build_1rtt_packet fresh STREAM framing never overflows max_len when can_send == avail_with_len + 1" {
+    @unsafe
+    let ctx = net.QuicServerContext.new(tls_cert_path(), tls_key_path()) !!
+    let ql = net.QuicListener.new(ctx, "127.0.0.1", 0, 5000, false) !!
+    let ep = net.QuicEndpoint.new(ql, 8)
+    defer ep.close()
+
+    let conn = quic_make_test_conn(ep)
+    defer conn.free_resources()
+    let secret: [u8 x 32] = { 7... }
+    assert(conn.tx_cipher[net.QUIC_LVL_APP].init_from_secret(net.QUIC_CIPHER_AES_128_GCM, true, @ref(secret).@cast(ptr), 32))
+    conn.handshake_done = true
+    conn.addr_validated = true
+    conn.send_max_data = 1_000_000
+    conn.cwnd = 1_000_000
+
+    // Header: 1 (flags) + 8 (peer_cid) + 1 (pn) = 10, payload_end = 1200 - 16 = 1184.
+    // Stream id=3 (1B), off=0 (0B) -> base_hdr = 2 -> avail_with_len = 1184 - 10 - 2 - 2 = 1170.
+    // Setting remaining = 1171 hits the exact avail_with_len + 1 boundary.
+    let st = conn.open_server_uni_stream()
+    st.send_max_data = 1_000_000
+    let payload = ByteBuffer.new(1171)
+    let i: uint = 0
+    while i < 1171 {
+        payload.write_byte(0x41)
+        i++
+    }
+    st.queue_tail(payload.view())
+    st.finish_send()
+
+    let buf: [u8 x 1216] = { 0xEE... }
+    let n = conn.build_1rtt_packet(@ref(buf).@cast(ptr), 1200, 1_000_000, true)
+    assert(n > 0 && n <= 1200)
+    assert(buf[1200] == 0xEE)
+    assert(st.send_off < 1171)
+    assert(!st.send_fin_sent)
+}
