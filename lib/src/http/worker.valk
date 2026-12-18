@@ -126,6 +126,12 @@ struct Parked {
 }
 
 #if URING
+// A parked HTTP/1.1 connection deferred after -ENOBUFS until recv buffers and ready queue have room
+struct EnobufsSlot {
+    slot: uint
+    gen: uint
+}
+
 // An in-flight detached WebSocket send: keeps `buf` rooted until io_uring completes the SQE
 class WsSendSlot {
     ws: ?WebSocket (null)
@@ -414,6 +420,7 @@ class Worker {
     inline_ws_pos: uint (0)
     inline_events: ?Array[coro.SideEvent] (null)
     inline_event_idx: uint (0)
+    enobufs_queue: Deque[EnobufsSlot] (.new())
     #end
     // Connections can wait for their next request without a coroutine
     parking: bool (false)
@@ -1869,6 +1876,7 @@ class Worker {
             events.clear()
         }
         io.grow_recv_buffers()
+        if this.enobufs_queue.length > 0 && this.ready.length < 256 : this.drain_enobufs(256)
         if this.ready.length > 0 : this.dispatch_ready()
         this.watch_gen++
         let gen = this.watch_gen
@@ -2082,7 +2090,15 @@ class Worker {
                     idx++
                     continue
                 }
-                if event.res == 0 - ext.ENOBUFS : io.recv_buffer_missed(event.ring)
+                if event.res == 0 - ext.ENOBUFS {
+                    io.recv_buffer_missed(event.ring)
+                    if connection.parked && !isset(connection.ws) && !isset(connection.h2)
+                        && this.server.stopping == 0 && (this.ready.length >= 64 || this.enobufs_queue.length > 0 || events.length - idx > 128) {
+                        this.enobufs_queue.push_back(EnobufsSlot { slot: slot, gen: this.slot_gens.get(slot) !? 0 })
+                        idx++
+                        continue
+                    }
+                }
                 if !connection.parked {
                     // Multishot delivered more data or EOF while the connection is already active/queued
                     if event.res <= 0 : connection.input_signaled = true
@@ -2098,9 +2114,50 @@ class Worker {
             }
             events.clear()
             io.grow_recv_buffers()
+            if this.enobufs_queue.length > 0 && this.ready.length < 256 : this.drain_enobufs(256)
             this.finish_watch_batch(woken, inline_served, ws_woke, now)
         }
-        if my_gen == this.watch_gen : this.wake_idle_servers()
+        if my_gen == this.watch_gen {
+            this.enobufs_queue.clear()
+            this.wake_idle_servers()
+        }
+    }
+
+    // Re-arms a bounded slice of parked connections deferred by -ENOBUFS so the buffer ring
+    // stays free for new requests while deferred connections still drain steadily.
+    fn drain_enobufs(max_rearm: uint) {
+        if this.enobufs_queue.length == 0 : return
+        if this.ended || this.server.stopping != 0 {
+            this.enobufs_queue.clear()
+            return
+        }
+        let rearmed: uint = 0
+        let woke_fallback = false
+        let now: uint = 0
+        let take_back = false
+        while rearmed < max_rearm && this.enobufs_queue.length > 0 {
+            let entry = take_back
+                ? (this.enobufs_queue.pop_back() ! break)
+                : (this.enobufs_queue.pop_front() ! break)
+            take_back = !take_back
+            let slot = entry.slot
+            if slot >= this.parked.length : continue
+            if (this.slot_gens.get(slot) !? 0) != entry.gen : continue
+            let c = (this.parked.get(slot) !? null) ?! continue
+            if !c.parked || c.polled || isset(c.ws) || isset(c.h2) : continue
+            let ring: uint = c.netcon.direct ? c.netcon.direct_ring : 0
+            if io.recv_select(ring, c.fd, c.netcon.direct, this.poll_payload(slot)) {
+                c.polled = true
+                c.uring_polled = true
+                rearmed++
+            } else {
+                if now == 0 : now = time.mono_ms()
+                this.wake(c, now)
+                woke_fallback = true
+                rearmed++
+            }
+        }
+        if woke_fallback : this.dispatch_ready()
     }
 
     // Copies what the armed receive of a parked connection got into its input, so the buffer
@@ -2284,6 +2341,9 @@ class Worker {
         this.serve_runners++
         let sync_budget: uint = 64
         while true {
+            #if URING
+            if this.enobufs_queue.length > 0 && this.ready.length < 64 : this.drain_enobufs(128)
+            #end
             let connection = this.ready.pop_front() ! break
             self_coro.on_yield_fn = worker_serve_on_yield
             self_coro.on_yield_arg = this.@cast(ptr)

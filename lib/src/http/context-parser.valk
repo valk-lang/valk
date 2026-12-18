@@ -153,6 +153,25 @@ trait ContextParser {
         return new
     }
 
+    /// Returns the form fields of the request body like `form()`, but throws `FormParseError`
+    /// instead of silently truncating when the body exceeds `max_fields` fields/parts or is
+    /// malformed for its `Content-Type`.
+    ///
+    /// Oversized `application/x-www-form-urlencoded` and `multipart/form-data` bodies are
+    /// rejected by a pre-scan before decoding individual fields.
+    + fn parse_form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError {
+        let ct = this.header("content-type") !? ""
+        let files: ?Map[fs.InMemoryFile] = content_media_type_view(ct).equals_ignore_ascii_case("multipart/form-data")
+            ? Map[fs.InMemoryFile]{}
+            : null
+        let new = parse_form_body_view(ct, this.body, max_fields, files) !>
+        if max_fields == HTTP_MAX_FORM_FIELDS {
+            this.cache().data_map = new
+            if isset(files) : this.cache().files_map = files
+        }
+        return new
+    }
+
     /// Returns the request body as JSON.
     ///
     /// Form bodies are turned into an object of string values, see `form()`. Any other
@@ -231,11 +250,26 @@ trait ContextParser {
 
 }
 
-fn parse_urlencoded_view(body: local &[u8], result: Map[String]) {
+fn count_urlencoded_fields(body: local &[u8], limit: uint) uint {
     let len = body.length
     let pos: uint = 0
     let count: uint = 0
-    while pos < len && count < HTTP_MAX_FORM_FIELDS {
+    while pos < len {
+        let amp = body.index_of_byte('&', pos) !? len
+        if amp > pos {
+            count++
+            if count > limit : return count
+        }
+        pos = amp + 1
+    }
+    return count
+}
+
+fn parse_urlencoded_view(body: local &[u8], result: Map[String], limit: uint (HTTP_MAX_FORM_FIELDS)) {
+    let len = body.length
+    let pos: uint = 0
+    let count: uint = 0
+    while pos < len && count < limit {
         let amp = body.index_of_byte('&', pos) !? len
         if amp > pos {
             count++
@@ -248,6 +282,63 @@ fn parse_urlencoded_view(body: local &[u8], result: Map[String]) {
         }
         pos = amp + 1
     }
+}
+
+fn count_multipart_parts(body: local &[u8], delimiter: local &[u8], limit: uint) uint {
+    let dlen = delimiter.length
+    let pos: uint = 0
+    if body.starts_with(delimiter.view(2, dlen - 2)) {
+        pos = dlen - 2
+    } else {
+        pos = (find_bytes(body, delimiter, 0) ! return 0) + dlen
+    }
+    let parts_seen: uint = 0
+    while true {
+        if pos + 2 > body.length || body[pos] != '\r' || body[pos + 1] != '\n' : return parts_seen
+        parts_seen++
+        if parts_seen > limit : return parts_seen
+        let part_end = find_bytes(body, delimiter, pos + 2) ! return parts_seen
+        pos = part_end + dlen
+    }
+    return parts_seen
+}
+
+fn parse_form_body_view(content_type: local &[u8], body: local &[u8], max_fields: uint, files_out: ?Map[fs.InMemoryFile] (null)) Map[String] !FormParseError {
+    let media = content_media_type_view(content_type)
+    if media.equals_ignore_ascii_case("application/x-www-form-urlencoded") {
+        let count = count_urlencoded_fields(body, max_fields)
+        if count > max_fields : throw .too_many_fields
+        let result = Map[String].new(count)
+        parse_urlencoded_view(body, result, max_fields)
+        return result
+    }
+    if media.equals_ignore_ascii_case("multipart/form-data") {
+        let boundary = content_type_param_view(content_type, "boundary") ?! throw .invalid
+        if boundary.bytes == 0 : throw .invalid
+        let delimiter = "\r\n--" + boundary
+        let parts = count_multipart_parts(body, delimiter, max_fields)
+        if parts > max_fields : throw .too_many_fields
+        let result = Map[String].new(parts)
+        let files = files_out ?? Map[fs.InMemoryFile]{}
+        parse_multipart_view_delim(body, result, files, delimiter, max_fields)
+        return result
+    }
+    if media.equals_ignore_ascii_case("application/json") {
+        let data = json.decode(body) ! throw .invalid
+        if !data.is_object : throw .invalid
+        let object = data.object
+        if object.length > max_fields : throw .too_many_fields
+        let result = Map[String].new(object.length)
+        each object as value, key {
+            match value {
+                null => result.set(key, "")
+                String as text => result.set(key, text)
+                default => result.set(key, json.encode(value))
+            }
+        }
+        return result
+    }
+    return Map[String].new()
 }
 
 fn find_bytes(haystack: local &[u8], needle: local &[u8], start: uint) uint !LookupError {
@@ -269,12 +360,16 @@ fn find_bytes(haystack: local &[u8], needle: local &[u8], start: uint) uint !Loo
     throw .missing
 }
 
-fn parse_multipart_view(body: local &[u8], result: Map[String], files: Map[fs.InMemoryFile], boundary: String) {
-    let headers = Headers.new()
-    let dispos = Map[String].new()
+fn parse_multipart_view(body: local &[u8], result: Map[String], files: Map[fs.InMemoryFile], boundary: String, limit: uint (HTTP_MAX_FORM_FIELDS)) {
     // A delimiter is "--boundary" at the start of a line (RFC 2046 §5.1.1), so the same
     // text inside a value does not end the part
     let delimiter = "\r\n--" + boundary
+    parse_multipart_view_delim(body, result, files, delimiter, limit)
+}
+
+fn parse_multipart_view_delim(body: local &[u8], result: Map[String], files: Map[fs.InMemoryFile], delimiter: String, limit: uint) {
+    let headers = Headers.new()
+    let dispos = Map[String].new()
     let dlen = delimiter.bytes
     let pos: uint = 0
     if body.starts_with(delimiter.view(2, dlen - 2)) {
@@ -283,7 +378,7 @@ fn parse_multipart_view(body: local &[u8], result: Map[String], files: Map[fs.In
         pos = (find_bytes(body, delimiter, 0) ! return) + dlen
     }
     let parts_seen: uint = 0
-    while parts_seen < HTTP_MAX_FORM_FIELDS {
+    while parts_seen < limit {
         // "--" after the delimiter closes the body; otherwise a line break opens a part
         if pos + 2 > body.length || body[pos] != '\r' || body[pos + 1] != '\n' : return
         parts_seen++
