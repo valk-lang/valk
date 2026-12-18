@@ -423,7 +423,7 @@ class Worker {
     // Connections per ring of direct descriptors
     ring_connections: Array[uint] (.{})
     // Slots freed when their connection closed, for the next accept
-    free_slots: Array[uint] (.{})
+    free_slots: Deque[uint] (.new())
     // Woken connections waiting for a serving coroutine
     ready: Deque[Connection] (.new())
     // Serving coroutines waiting for work, and how many serving coroutines exist
@@ -700,7 +700,7 @@ class Worker {
         let fd = netcon.fd
         let slot: uint = 0
         #if OS == "linux"
-        slot = this.free_slots.pop_last() !? this.parked.length
+        slot = this.free_slots.pop_front() !? this.parked.length
         #end
         let pooled = this.spare_connections.pop_last() !? null
         let http_con: Connection = @undefined
@@ -800,9 +800,9 @@ class Worker {
         // The first read gives it room
         let http_con = this.take_connection(netcon, listener, rejected, false)
 
-        // Under high concurrency or scheduler backlog, park plain HTTP/1.1 connections directly
-        // into io_uring/epoll instead of spawning per-connection coroutine stacks and yielding accept_loop
-        if this.parking && (this.clients.length >= SERVE_POOL_MAX || coro.runnable_count() >= 32) && !rejected && !isset(listener.tls_context) && listener.http1 {
+        // Under high concurrency, body pressure, or scheduler backlog, park plain HTTP/1.1
+        // connections directly into io_uring/epoll instead of spawning per-connection stacks
+        if this.parking && (this.clients.length >= SERVE_POOL_MAX || coro.runnable_count() >= 32 || this.body_pressure()) && !rejected && !isset(listener.tls_context) && listener.http1 {
             http_con.init_plain()
             if http_con.park() : return
         }
@@ -975,7 +975,8 @@ class Worker {
             return
         }
         let now = time.mono_ms()
-        if now - this.last_memory_release >= MEMORY_RELEASE_MS {
+        let interval: uint = used >= limit ? 250 : MEMORY_RELEASE_MS
+        if now - this.last_memory_release >= interval {
             this.last_memory_release = now
             gc.release_memory()
             used = this.used_memory(true)
@@ -991,12 +992,16 @@ class Worker {
         if this.body_garbage < BODY_GARBAGE_MAX : return
         this.body_garbage = 0
         let limit = this.server.max_memory
-        if limit > 0 && this.used_memory(false) >= limit / 2 {
-            let now = time.mono_ms()
-            if now - this.last_memory_release >= MEMORY_RELEASE_MS {
-                this.last_memory_release = now
-                gc.release_memory()
-                return
+        if limit > 0 {
+            let used = this.used_memory(false)
+            if used >= limit / 2 {
+                let now = time.mono_ms()
+                let interval: uint = used >= limit / 4 * 3 ? 250 : MEMORY_RELEASE_MS
+                if now - this.last_memory_release >= interval {
+                    this.last_memory_release = now
+                    gc.release_memory()
+                    return
+                }
             }
         }
         gc.collect()
@@ -1440,7 +1445,7 @@ class Worker {
             self_coro.on_yield_arg = null
             this.inline_http_conn = null
         }
-        if !isset(connection.netcon.ssl) {
+        if !isset(connection.netcon.ssl) && (yielded || !connection.netcon.direct) {
             let heavy = this.rebalance_record_req(connection, yielded ? 0 : req_t0)
             if this.rebalance_budget > 0 && (this.rebalance_min_req_ns == 0 || heavy) && connection.can_migrate() {
                 if connection.migrate() : return true
@@ -1789,7 +1794,7 @@ class Worker {
             this.free_ws_sends.append(send_id)
             ws.writing = false
             ws.notify_write_done()
-            ws.finish()
+            ws.finish(true)
             return
         }
         let sent = res.to(uint)
@@ -1810,7 +1815,7 @@ class Worker {
             ws_give_buf(buf)
             this.free_ws_sends.append(send_id)
             ws.writing = false
-            ws.flush_pending(true) ! ws.finish()
+            ws.flush_pending(true) ! ws.finish(true)
             if !ws.writing : ws.notify_write_done()
             return
         }
@@ -1819,7 +1824,7 @@ class Worker {
         this.free_ws_sends.append(send_id)
         ws.writing = false
         if ws.queue.length > 0 && can_drain {
-            ws.flush_pending(true) ! ws.finish()
+            ws.flush_pending(true) ! ws.finish(true)
         }
         if !ws.writing : ws.notify_write_done()
     }
@@ -2017,7 +2022,7 @@ class Worker {
                         }
                     }
                 }
-                let fast_liveness = (this.ready.length >= 64 || this.body_pressure() || coro.runnable_count() >= 32)
+                let fast_liveness = (this.ready.length >= 64 || this.body_pressure() || coro.runnable_count() >= 32 || this.clients.length >= SERVE_POOL_MAX)
                     && event.res > 0 && event.res < 1024 && !connection.served && !isset(connection.netcon.ssl)
                 if buffered && event.res > 0 && connection.parked && this.server.stopping == 0
                     && (!connection.netcon.direct || fast_liveness) && !isset(connection.ws) && !isset(connection.h2)
@@ -2586,7 +2591,7 @@ class Worker {
         if slot < this.parked.length && (this.parked.get(slot) !? null) == client {
             this.parked.set(slot, null) _
             this.slot_gens.set(slot, (this.slot_gens.get(slot) !? 0) + 1) _
-            this.free_slots.append(slot)
+            this.free_slots.push_back(slot)
         }
         #end
         this.connections--

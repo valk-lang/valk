@@ -379,3 +379,86 @@ test "Http: concurrent Connection: close gzip burst stays live on inline watcher
     }
     assert(ok_count == 64)
 }
+
+fn defer_after_send_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    res.send("first", 200, "text/plain")
+    let p = res.defer()
+    p.send("second", 200, "text/plain")
+}
+
+test "Http: ResponseWriter.defer after send does not split response" {
+    let server = http.Server.new("127.0.0.1", 19882, defer_after_send_handler)
+    let running = co server.start(1)
+    defer stop_http_test_server(server, running)
+    time.sleep_ms(20)
+
+    let reply = raw_http_exchange(19882, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    assert(reply.starts_with("HTTP/1.1 200 "))
+    assert(reply.ends_with("\r\n\r\nfirst"))
+    assert(!reply.contains("second"))
+}
+
+fn pipeline_cap_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    res.send("ok", 200, "text/plain")
+}
+
+test "Http: excessive pipelining closes connection cleanly" {
+    let server = http.Server.new("127.0.0.1", 19883, pipeline_cap_handler)
+    let running = co server.start(1)
+    defer stop_http_test_server(server, running)
+    time.sleep_ms(20)
+
+    let batch = ByteBuffer.new(16384)
+    each 0 .. 300 as _ : batch.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let con = net.tcp_client("127.0.0.1", 19883) !!
+    con.read_timeout_ms = 2000 * TIME_SCALE
+    con.write(batch) !!
+    let out = ByteBuffer.new(32768)
+    let buf = [u8]{ 0 x 4096 }
+    let saw_close = false
+    while true {
+        let got = con.read(buf) ! {
+            saw_close = E == .closed
+            break
+        }
+        if got == 0 {
+            saw_close = true
+            break
+        }
+        out.write(buf.view(0, got))
+    }
+    con.close() _
+    assert(saw_close)
+    assert(out.to_string().contains("Connection: close"))
+}
+
+test "Net: short read timeouts racing data arrival stay clean" {
+    let listener = net.tcp_server("127.0.0.1", 19884) !!
+    defer listener.close() _
+    let done = sync.Channel[bool].new(1) !!
+    co fn() {
+        each 0 .. 32 as _ {
+            let s = listener.accept(2000 * TIME_SCALE) ! break
+            time.sleep_ms(2)
+            s.write("ping") ! {}
+            s.close() _
+        }
+        done.send(true) ! {}
+    }()
+    let ok_reads: uint = 0
+    let timeouts: uint = 0
+    each 0 .. 32 as i {
+        let c = net.tcp_client("127.0.0.1", 19884) !!
+        c.read_timeout_ms = (i % 4 == 0) ? 1 : 5
+        let buf: [u8 x 16] = { 0... }
+        let n = c.read(&buf) ! {
+            if E == .timeout : timeouts++
+            c.close() _
+            continue
+        }
+        if n > 0 : ok_reads++
+        c.close() _
+    }
+    done.recv() ! {}
+    assert(ok_reads + timeouts == 32)
+}
