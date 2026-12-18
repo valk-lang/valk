@@ -5,6 +5,7 @@ class TaskState {
     tasks: Deque[atomic Task] (.{})
     threads_waiting: uint (0)
     taskrunners: uint (0)
+    starting: uint (0)
     max_runners: uint (0)
     #if TEST
     fail_taskrunner_start: bool (false)
@@ -50,16 +51,32 @@ fn effective_taskrunner_limit(st: locked TaskState) uint {
 /// drains.
 + fn set_task_limit(limit: uint) {
     let wake_excess: uint = 0
+    let to_start: uint = 0
     lock task_state as st {
         st.max_runners = limit > 0 ? limit : default_taskrunner_limit()
         if st.taskrunners > st.max_runners {
             let excess = st.taskrunners - st.max_runners
             wake_excess = excess < st.threads_waiting ? excess : st.threads_waiting
-        } else {
-            while st.tasks.length > st.threads_waiting && st.taskrunners < st.max_runners {
-                start_taskrunner(st) ! break
-            }
+        } else if st.tasks.length > st.threads_waiting && st.taskrunners < st.max_runners {
+            let need = st.tasks.length - st.threads_waiting
+            let room = st.max_runners - st.taskrunners
+            to_start = need < room ? need : room
+            st.taskrunners += to_start
+            st.starting += to_start
         }
+    }
+    if to_start > 0 {
+        let started: uint = 0
+        while started < to_start {
+            start(fn() { taskrunner_loop() }) ! break
+            started++
+        }
+        let failed = to_start - started
+        lock task_state as st {
+            st.starting -= to_start
+            st.taskrunners -= failed
+        }
+        task_gate.signal()
     }
     while wake_excess > 0 {
         task_gate.signal()
@@ -80,22 +97,74 @@ fn effective_taskrunner_limit(st: locked TaskState) uint {
         handler: handler
         mutex: mutex
     }
-    let failed = false
-    lock task_state as st {
-        // Every field is shared-safe, so the cast is sound
-        st.tasks.push_back(task.@cast(atomic Task))
-        // Queued before the runner exists, so a runner that fails to start
-        // takes its task back out before anyone can consume it.
-        start_taskrunner(st) ! {
-            st.tasks.pop_back() _
-            failed = true
+    // Every field is shared-safe, so the cast is sound
+    let shared_task = task.@cast(atomic Task)
+    while true {
+        let need_start = false
+        let wait_start = false
+        let enqueued = false
+        #if TEST
+        let fail_start = false
+        #end
+        lock task_state as st {
+            let limit = effective_taskrunner_limit(st)
+            if st.tasks.length + 1 > st.threads_waiting && st.taskrunners < limit {
+                st.taskrunners++
+                st.starting++
+                need_start = true
+                #if TEST
+                if st.fail_taskrunner_start {
+                    st.fail_taskrunner_start = false
+                    fail_start = true
+                }
+                #end
+            } else if st.taskrunners > st.starting {
+                st.tasks.push_back(shared_task)
+                enqueued = true
+            } else {
+                wait_start = true
+            }
+        }
+        if enqueued {
+            task_gate.signal()
+            return task
+        }
+        if wait_start {
+            let _ = task_gate.wait(fn() bool {
+                lock task_state as st : return st.taskrunners > st.starting || st.taskrunners < effective_taskrunner_limit(st)
+            }, 50)
+            task_gate.signal()
+            continue
+        }
+        if need_start {
+            let start_ok = true
+            #if TEST
+            if fail_start : start_ok = false
+            #end
+            if start_ok {
+                start(fn() { taskrunner_loop() }) ! { start_ok = false }
+            }
+            if !start_ok {
+                lock task_state as st {
+                    st.starting--
+                    st.taskrunners--
+                }
+                task_gate.signal()
+                mutex.unlock()
+                throw .init
+            }
+            let pushed = false
+            lock task_state as st {
+                st.starting--
+                if st.taskrunners > 0 {
+                    st.tasks.push_back(shared_task)
+                    pushed = true
+                }
+            }
+            task_gate.signal()
+            if pushed : return task
         }
     }
-    if failed {
-        mutex.unlock()
-        throw .init
-    }
-    task_gate.signal()
     return task
 }
 
@@ -141,31 +210,6 @@ fn effective_taskrunner_limit(st: locked TaskState) uint {
     /// Parks the current coroutine, or blocks the thread outside one.
     + fn await() {
         this.mutex.await_unlock()
-    }
-}
-
-fn start_taskrunner(st: locked TaskState) !InitError {
-    let limit = effective_taskrunner_limit(st)
-    let should_start = st.tasks.length > st.threads_waiting && st.taskrunners < limit
-    if should_start : st.taskrunners++
-    #if TEST
-    let fail_start = should_start && st.fail_taskrunner_start
-    if fail_start : st.fail_taskrunner_start = false
-    #end
-
-    if should_start {
-        #if TEST
-        if fail_start {
-            st.taskrunners--
-            throw .init
-        }
-        #end
-        start(fn() {
-            taskrunner_loop()
-        }) ! {
-            st.taskrunners--
-            throw .init
-        }
     }
 }
 

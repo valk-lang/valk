@@ -101,6 +101,42 @@ extern fn copy_file_range(fd_in: i32, off_in: ?*i64, fd_out: i32, off_out: ?*i64
     return fd
 }
 
+// Opens a new file exclusively for writing, throwing `.exists` on EEXIST / ERROR_FILE_EXISTS.
+fn open_exclusive(path: String, permissions: u32) Fd !io.IoError {
+    @unsafe
+    #if OS == "win"
+    let wide_path = windows_path(path) ! throw .open
+    let fd = ext.CreateFileW(
+        wide_path.items().@cast(ptr),
+        ext.GENERIC_WRITE,
+        ext.FILE_SHARE_READ | ext.FILE_SHARE_WRITE | ext.FILE_SHARE_DELETE,
+        null,
+        ext.CREATE_NEW,
+        ext.FILE_FLAG_OVERLAPPED,
+        0
+    )
+    if fd == ext.INVALID_HANDLE_VALUE {
+        let err = ext.GetLastError()
+        if err == 80 || err == ext.ERROR_ALREADY_EXISTS : throw .exists
+        throw .open
+    }
+    if !io.associate(fd) {
+        io.close_cleanup(fd, __FILE__, __LINE__)
+        throw .open
+    }
+    return fd
+    #else
+    let flags: i32 = ext.O_WRONLY | ext.O_CREAT | ext.O_EXCL | ext.O_CLOEXEC
+    let fd = ext.open(path.data_cstring, flags, permissions.to(i32))
+    if fd < 0 && io.collected_descriptors() : fd = ext.open(path.data_cstring, flags, permissions.to(i32))
+    if fd < 0 {
+        if ext.get_errno() == ext.EEXIST : throw .exists
+        throw .open
+    }
+    return fd
+    #end
+}
+
 /// Asks the OS to flush all file system buffers to disk (`sync(2)`).
 ///
 /// On Windows it calls `FlushFileBuffers` on each fixed and removable volume, which needs
@@ -186,7 +222,8 @@ extern fn copy_file_range(fd_in: i32, off_in: ?*i64, fd_out: i32, off_out: ?*i64
     // Only a capacity hint: the file can grow meanwhile, and /proc files report 0
     let size: uint = fd_size(fd)
     let offset: uint = 0
-    let buffer = ByteBuffer.new(size + 1)
+    let init_cap: uint = size == 0 ? 4096 : size + 1
+    let buffer = ByteBuffer.new(init_cap)
 
     while true {
         buffer.reserve(1)
@@ -220,7 +257,21 @@ extern fn copy_file_range(fd_in: i32, off_in: ?*i64, fd_out: i32, off_out: ?*i64
             if hint > 0 : buf.reserve(hint)
             let offset: uint = 0
             while true {
-                buf.reserve(step)
+                if buf.size == buf.length {
+                    if hint > 0 && offset >= hint {
+                        let probe: [u8 x 4096] = @undefined
+                        let rcount = io.read(fd, &probe, offset) ! {
+                            io.close_cleanup(fd, __FILE__, __LINE__)
+                            throw .read
+                        }
+                        if rcount == 0 : break
+                        buf.write(&probe[0 .. rcount])
+                        offset += rcount
+                        hint = 0
+                        continue
+                    }
+                    buf.reserve(step)
+                }
                 @unsafe
                 let spare: local mut &[u8] = [u8]{ owner: null, data: @ref(@ptrv(buf.data, u8, buf.length)), length: buf.size - buf.length }
                 let rcount = io.read(fd, spare, offset) ! {
@@ -302,14 +353,8 @@ extern fn copy_file_range(fd_in: i32, off_in: ?*i64, fd_out: i32, off_out: ?*i64
     while tries < 32 {
         tries++
         let candidate = add(dir, "." + base + ".tmp-" + String.random(12))
-        let opened = open(candidate, OpenOptions {
-            read: false
-            write: WriteMode.preserve
-            create: true
-            exclusive: true
-            permissions: permissions
-        }) ! {
-            if exists(candidate) : continue
+        let opened = open_exclusive(candidate, permissions) ! {
+            if E == .exists : continue
             throw .open
         }
         tmp_path = candidate
@@ -471,6 +516,28 @@ extern fn copy_file_range(fd_in: i32, off_in: ?*i64, fd_out: i32, off_out: ?*i64
     #end
 }
 
+fn copy_paths_same(a: String, b: String) bool {
+    #if OS == "win"
+    return a.equals_ignore_ascii_case(b)
+    #else
+    return a == b
+    #end
+}
+
+fn copy_path_is_descendant(parent: String, child: String) bool {
+    if child.bytes <= parent.bytes : return false
+    #if OS == "win"
+    if !child.view(0, parent.bytes).equals_ignore_ascii_case(parent) : return false
+    if parent.ends_with("\\") || parent.ends_with("/") : return true
+    let sep = child.get(parent.bytes)
+    return sep == '\\' || sep == '/'
+    #else
+    if !child.starts_with(parent) : return false
+    if parent == "/" : return true
+    return child.get(parent.bytes) == '/'
+    #end
+}
+
 /// Copies the file or directory at `from_path` to `to_path`.
 ///
 /// A file copy overwrites `to_path`. On Linux and macOS the copy gets the permission bits
@@ -486,6 +553,13 @@ extern fn copy_file_range(fd_in: i32, off_in: ?*i64, fd_out: i32, off_out: ?*i64
     if is_traversal_link(from_path) : throw .access
     let isdir = is_dir(from_path)
     if isdir {
+        let from_real = resolve(realpath(from_path) !? from_path)
+        let to_res = resolve(to_path)
+        let to_real = exists(to_path)
+            ? resolve(realpath(to_path) !? to_res)
+            : add(resolve(realpath(dir_of(to_res)) !? dir_of(to_res)), basename(to_res))
+        if copy_paths_same(from_real, to_real) : return
+        if copy_path_is_descendant(from_real, to_real) : throw .access
         if !exists(to_path) : create_dir(to_path) ! throw .access
         else if !is_dir(to_path) : throw .open
         // Copy files, links and (when recursive) subdirectories

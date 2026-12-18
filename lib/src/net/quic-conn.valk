@@ -14,6 +14,7 @@ value QUIC_PACKET_THRESHOLD (3)
 value QUIC_MAX_ACK_RANGES (64)
 value QUIC_MAX_CRYPTO_OOO (64)
 value QUIC_MAX_STREAM_OOO (64)
+value QUIC_MAX_STREAM_OOO_BYTES (256 * 1024)
 
 // Server TLS context shared across all QuicListeners on a server.
 class QuicServerContext {
@@ -27,10 +28,14 @@ class QuicServerContext {
         cipher_suites: ?String (null)
     ) atomic SELF !NetError {
         @unsafe
+        if has_nul_byte(certificate_file) || has_nul_byte(private_key_file)
+            || (isset(cipher_suites) && has_nul_byte(cipher_suites)) {
+            throw .ssl
+        }
         let ctx = SSL_CTX_new(TLS_server_method()) ?! throw .ssl
         SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_3_VERSION, null)
         SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, TLS1_3_VERSION, null)
-        if SSL_CTX_use_certificate_file(ctx, certificate_file.data_cstring, SSL_FILETYPE_PEM) != 1
+        if SSL_CTX_use_certificate_chain_file(ctx, certificate_file.data_cstring) != 1
             || SSL_CTX_use_PrivateKey_file(ctx, private_key_file.data_cstring, SSL_FILETYPE_PEM) != 1
             || SSL_CTX_check_private_key(ctx) != 1 {
             SSL_CTX_free(ctx)
@@ -359,12 +364,18 @@ value QSP_MAX_DATA (1 << 6)
 value QSP_MAX_STREAMS_BIDI (1 << 7)
 value QSP_MTU_PROBE (1 << 9)
 
+// Sent chunk kinds
+value QSC_STREAM (0)
+value QSC_MAX_STREAM_DATA (1)
+value QSC_RESET_STREAM (2)
+
 // Value struct recorded per transmitted stream frame (stored in flat ring, zero GC alloc)
 struct QuicSentChunk {
     stream_id: u64 (0)
     off: u64 (0)
     len: u32 (0)
     fin: bool (false)
+    kind: u8 (0)
 }
 
 // Value struct recorded per transmitted packet (stored in flat ring, zero GC alloc)
@@ -451,6 +462,7 @@ class QuicStream {
     // Receive side
     recv_buf: ByteBuffer
     recv_off: u64 (0)
+    recv_highest_off: u64 (0)
     recv_consumed: u64 (0)
     recv_fin: bool (false)
     recv_fin_off: u64 (0)
@@ -458,6 +470,7 @@ class QuicStream {
     recv_max_data: u64 (QUIC_LOCAL_INIT_MAX_STREAM_DATA_BIDI)
     recv_reset: bool (false)
     recv_ooo: ?Array[QuicOooChunk] (null)
+    recv_ooo_bytes: uint (0)
     // Send side: virtual bytes = [send_base .. send_base + send_hdr + send_body + send_tail]
     send_hdr: ByteBuffer
     send_body: String ("")
@@ -473,9 +486,11 @@ class QuicStream {
     send_reset: bool (false)
     send_reset_code: u64 (0)
     send_reset_sent: bool (false)
+    send_reset_acked: bool (false)
     send_retrans: ?Array[QuicByteRange] (null)
     need_max_stream_data: bool (false)
     in_send_queue: bool (false)
+    in_rx_ready: bool (false)
     // Application flags (used by H3Server)
     app_done: bool (false)
     has_partial_app: bool (false)
@@ -509,7 +524,7 @@ class QuicStream {
     }
 
     fn is_send_complete() bool $inline {
-        if this.send_reset : return this.send_reset_sent
+        if this.send_reset : return this.send_reset_acked
         return this.send_fin && this.send_fin_acked && this.send_acked_end >= this.total_send_len()
     }
 
@@ -563,16 +578,24 @@ class QuicStream {
 
     fn on_recv(off: u64, src: ptr, len: uint, fin: bool) bool {
         @unsafe
+        return this.on_recv_code(off, src, len, fin) == 0
+    }
+
+    // Returns 0 on success, 1 on flow-control error, 2 on final-size error
+    fn on_recv_code(off: u64, src: ptr, len: uint, fin: bool) i32 {
+        @unsafe
+        if off > (1.to(u64) << 62) - len.to(u64) : return 1
         let end = off + len.to(u64)
-        if end > this.recv_max_data : return false
+        if end > this.recv_max_data : return 1
         if this.recv_has_fin_off {
-            if end > this.recv_fin_off : return false
-            if fin && end != this.recv_fin_off : return false
+            if end > this.recv_fin_off : return 2
+            if fin && end != this.recv_fin_off : return 2
         } else if fin {
-            if end < this.recv_off : return false
+            if end < this.recv_highest_off : return 2
             this.recv_has_fin_off = true
             this.recv_fin_off = end
         }
+        if end > this.recv_highest_off : this.recv_highest_off = end
         if len > 0 && end > this.recv_off {
             if off <= this.recv_off {
                 let skip = (this.recv_off - off).to(uint)
@@ -586,23 +609,26 @@ class QuicStream {
                     this.recv_ooo = a
                     return a
                 }
-                if list.length >= QUIC_MAX_STREAM_OOO : return false
+                if list.length >= QUIC_MAX_STREAM_OOO || this.recv_ooo_bytes + len > QUIC_MAX_STREAM_OOO_BYTES : return 1
                 let copy = ByteBuffer.new(len)
                 copy.write_bytes(src, len)
                 list.append(QuicOooChunk { off: off, data: copy })
+                this.recv_ooo_bytes += len
             }
         }
         if this.recv_has_fin_off && this.recv_off >= this.recv_fin_off {
             this.recv_fin = true
             this.recv_ooo = null
+            this.recv_ooo_bytes = 0
         }
-        return true
+        return 0
     }
 
     fn drain_recv_ooo() {
         let list = this.recv_ooo ?! return
-        let next_off, _ = quic_drain_ooo(list, this.recv_buf, this.recv_off, 0)
+        let next_off, next_ooo = quic_drain_ooo(list, this.recv_buf, this.recv_off, this.recv_ooo_bytes)
         this.recv_off = next_off
+        this.recv_ooo_bytes = next_ooo
     }
 
     // Records newly ACKed stream byte range `[off .. off + len)` and optional FIN.
@@ -854,6 +880,8 @@ class QuicConn {
     rx_cipher: [QuicCipher x 3]
     tx_cipher: [QuicCipher x 3]
     rx_next_cipher: ?QuicCipher (null)
+    rx_prev_cipher: ?QuicCipher (null)
+    rx_prev_discard_us: u64 (0)
     rx_key_phase: bool (false)
     tx_key_phase: bool (false)
     crypto_rx: [QuicCryptoRx x 3]
@@ -906,6 +934,13 @@ class QuicConn {
     streams: HashMap[u64, QuicStream] (.new(64))
     send_queue: Deque[QuicStream] (.new())
     rx_ready_streams: Array[QuicStream] (.new(32))
+    closed_bidi_wm: u64 (0)
+    closed_bidi_lo: u64 (0)
+    closed_bidi_hi: u64 (0)
+    closed_bidi_extra: ?HashMap[u64, bool] (null)
+    closed_uni_wm: u64 (0)
+    closed_uni_mask: u64 (0)
+    closed_uni_extra: ?HashMap[u64, bool] (null)
     next_server_uni_id: u64 (3)
     local_max_streams_bidi: u64 (QUIC_LOCAL_INIT_MAX_STREAMS_BIDI)
     closed_bidi_since_credit: u64 (0)
@@ -926,6 +961,9 @@ class QuicConn {
     last_close_tx_us: u64 (0)
     closed: bool (false)
     in_dirty_list: bool (false)
+    ep_index: uint (0)
+    timer_heap_idx: uint (uint.$max)
+    heap_due_us: u64 (0)
 
     static fn create(
         endpoint: QuicEndpoint,
@@ -1001,7 +1039,93 @@ class QuicConn {
         this.mark_dirty()
     }
 
+    fn mark_rx_ready(st: QuicStream) $inline {
+        if !st.in_rx_ready {
+            st.in_rx_ready = true
+            this.rx_ready_streams.append(st)
+        }
+    }
+
+    fn is_client_stream_closed(sid: u64) bool $inline {
+        let seq = sid >> 2
+        if (sid & 0x02) != 0 {
+            if seq < this.closed_uni_wm : return true
+            let diff = seq - this.closed_uni_wm
+            if diff < 64 : return (this.closed_uni_mask & (1.to(u64) << diff)) != 0
+            let extra = this.closed_uni_extra
+            return isset(extra) && extra.length > 0 && extra.has(seq)
+        }
+        if seq < this.closed_bidi_wm : return true
+        let diff = seq - this.closed_bidi_wm
+        if diff < 64 : return (this.closed_bidi_lo & (1.to(u64) << diff)) != 0
+        if diff < 128 : return (this.closed_bidi_hi & (1.to(u64) << (diff - 64))) != 0
+        let extra = this.closed_bidi_extra
+        return isset(extra) && extra.length > 0 && extra.has(seq)
+    }
+
+    fn mark_client_stream_closed(sid: u64) {
+        if (sid & 0x01) != 0 : return
+        let seq = sid >> 2
+        if (sid & 0x02) != 0 {
+            if seq < this.closed_uni_wm : return
+            let diff = seq - this.closed_uni_wm
+            if diff < 64 {
+                this.closed_uni_mask |= 1.to(u64) << diff
+                while (this.closed_uni_mask & 1) != 0 {
+                    this.closed_uni_mask >>= 1
+                    this.closed_uni_wm++
+                    let extra = this.closed_uni_extra
+                    if isset(extra) && extra.length > 0 {
+                        let hi = this.closed_uni_wm + 63
+                        if extra.has(hi) {
+                            extra.remove(hi)
+                            this.closed_uni_mask |= 1.to(u64) << 63
+                        }
+                    }
+                }
+            } else {
+                let extra = this.closed_uni_extra ?? <{
+                    let m = HashMap[u64, bool].new(8)
+                    this.closed_uni_extra = m
+                    return m
+                }
+                extra.set(seq, true)
+            }
+            return
+        }
+        if seq < this.closed_bidi_wm : return
+        let diff = seq - this.closed_bidi_wm
+        if diff < 128 {
+            if diff < 64 {
+                this.closed_bidi_lo |= 1.to(u64) << diff
+            } else {
+                this.closed_bidi_hi |= 1.to(u64) << (diff - 64)
+            }
+            while (this.closed_bidi_lo & 1) != 0 {
+                this.closed_bidi_lo = (this.closed_bidi_lo >> 1) | ((this.closed_bidi_hi & 1) << 63)
+                this.closed_bidi_hi >>= 1
+                this.closed_bidi_wm++
+                let extra = this.closed_bidi_extra
+                if isset(extra) && extra.length > 0 {
+                    let hi_seq = this.closed_bidi_wm + 127
+                    if extra.has(hi_seq) {
+                        extra.remove(hi_seq)
+                        this.closed_bidi_hi |= 1.to(u64) << 63
+                    }
+                }
+            }
+        } else {
+            let extra = this.closed_bidi_extra ?? <{
+                let m = HashMap[u64, bool].new(8)
+                this.closed_bidi_extra = m
+                return m
+            }
+            extra.set(seq, true)
+        }
+    }
+
     fn release_all_streams() {
+        each this.rx_ready_streams as st : st.in_rx_ready = false
         each this.streams as st, _ {
             this.endpoint.give_stream(st)
         }
@@ -1057,6 +1181,12 @@ class QuicConn {
             nxt.free()
             this.rx_next_cipher = null
         }
+        let prv = this.rx_prev_cipher
+        if isset(prv) {
+            prv.free()
+            this.rx_prev_cipher = null
+        }
+        this.rx_prev_discard_us = 0
         this.release_all_streams()
     }
 
@@ -1091,6 +1221,7 @@ class QuicConn {
         if st.closed || !st.app_done : return
         if !st.is_send_complete() || !st.is_recv_complete() : return
         this.streams.remove(st.id)
+        this.mark_client_stream_closed(st.id)
         if !st.in_send_queue {
             this.endpoint.give_stream(st)
         } else {
@@ -1308,33 +1439,45 @@ class QuicConn {
             ok_dec = ok
             pt_len = plen
         } else {
-            // Peer initiated Key Update (RFC 9001 §6)
-            let next_c = this.rx_next_cipher ?? QuicCipher {}
-            if !next_c.ready : next_c.init_key_update(rx_c)
-            let ok, plen = next_c.decrypt_payload(pkt, len, pn_off, pn_len, pn)
-            if ok {
-                ok_dec = true
-                pt_len = plen
-                // Commit RX + TX key update (preserve HP ctx!)
-                let old_hp = rx_c.hp
-                rx_c.hp = null
-                rx_c.free()
-                next_c.hp = old_hp
-                this.rx_cipher[QUIC_LVL_APP] = next_c
-                this.rx_next_cipher = null
-                this.rx_key_phase = key_phase
-                // Update TX keys to match new phase
-                let next_tx = QuicCipher {}
-                if next_tx.init_key_update(this.tx_cipher[QUIC_LVL_APP]) {
+            // Delayed packet from previous key phase (RFC 9001 §6.5) or new peer Key Update (§6)
+            let prv = this.rx_prev_cipher
+            if isset(prv) && now_us <= this.rx_prev_discard_us {
+                let ok_p, plen_p = prv.decrypt_payload(pkt, len, pn_off, pn_len, pn)
+                if ok_p {
+                    ok_dec = true
+                    pt_len = plen_p
+                }
+            }
+            if !ok_dec {
+                let next_c = this.rx_next_cipher ?? QuicCipher {}
+                if !next_c.ready && !next_c.init_key_update(rx_c) : return
+                let ok, plen = next_c.decrypt_payload(pkt, len, pn_off, pn_len, pn)
+                if ok {
+                    let next_tx = QuicCipher {}
+                    if !next_tx.init_key_update(this.tx_cipher[QUIC_LVL_APP]) : return
+                    ok_dec = true
+                    pt_len = plen
+                    // Retain previous RX cipher for 3*PTO to decrypt reordered packets (preserve HP ctx!)
+                    let old_prev = this.rx_prev_cipher
+                    if isset(old_prev) : old_prev.free()
+                    let old_hp = rx_c.hp
+                    rx_c.hp = null
+                    this.rx_prev_cipher = rx_c
+                    this.rx_prev_discard_us = now_us + this.pto_duration_us() * 3
+                    next_c.hp = old_hp
+                    this.rx_cipher[QUIC_LVL_APP] = next_c
+                    this.rx_next_cipher = null
+                    this.rx_key_phase = key_phase
+                    // Commit TX key update
                     let old_tx_hp = this.tx_cipher[QUIC_LVL_APP].hp
                     this.tx_cipher[QUIC_LVL_APP].hp = null
                     this.tx_cipher[QUIC_LVL_APP].free()
                     next_tx.hp = old_tx_hp
                     this.tx_cipher[QUIC_LVL_APP] = next_tx
                     this.tx_key_phase = key_phase
+                } else {
+                    this.rx_next_cipher = next_c
                 }
-            } else {
-                this.rx_next_cipher = next_c
             }
         }
         if !ok_dec : return
@@ -1482,7 +1625,7 @@ class QuicConn {
                 ack_eliciting = true
                 let ok1, sid, p1 = quic_get_varint(data, off + 1, len)
                 let ok2, _, p2 = quic_get_varint(data, p1, len)
-                let ok3, _, p3 = quic_get_varint(data, p2, len)
+                let ok3, final_size, p3 = quic_get_varint(data, p2, len)
                 if !ok1 || !ok2 || !ok3 {
                     this.close_with_error(QUIC_ERR_FRAME_ENCODING_ERROR, false)
                     return
@@ -1494,9 +1637,34 @@ class QuicConn {
                 }
                 let st = this.streams.get(sid) !? null
                 if isset(st) {
+                    if final_size > st.recv_max_data {
+                        this.close_with_error(QUIC_ERR_FLOW_CONTROL_ERROR, false)
+                        return
+                    }
+                    if st.recv_has_fin_off && final_size != st.recv_fin_off {
+                        this.close_with_error(QUIC_ERR_FINAL_SIZE_ERROR, false)
+                        return
+                    }
+                    if final_size < st.recv_highest_off {
+                        this.close_with_error(QUIC_ERR_FINAL_SIZE_ERROR, false)
+                        return
+                    }
+                    if final_size > st.recv_highest_off {
+                        let add = final_size - st.recv_highest_off
+                        this.recv_data_off += add
+                        if this.recv_data_off > this.recv_max_data {
+                            this.close_with_error(QUIC_ERR_FLOW_CONTROL_ERROR, false)
+                            return
+                        }
+                        st.recv_highest_off = final_size
+                    }
+                    st.recv_has_fin_off = true
+                    st.recv_fin_off = final_size
                     st.recv_reset = true
+                    st.recv_ooo = null
+                    st.recv_ooo_bytes = 0
                     st.recv_buf.clear()
-                    this.rx_ready_streams.append(st)
+                    this.mark_rx_ready(st)
                     this.maybe_gc_stream(st)
                 }
                 off = p3
@@ -1539,6 +1707,11 @@ class QuicConn {
                 if (sid & 0x01) != 0 {
                     this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
                     return
+                }
+                let st = this.streams.get(sid) !? null
+                if isset(st) && !st.recv_fin && !st.recv_reset {
+                    st.need_max_stream_data = true
+                    this.enqueue_send_stream(st)
                 }
                 off = p2
                 continue
@@ -1670,6 +1843,7 @@ class QuicConn {
                 this.close_with_error(QUIC_ERR_STREAM_STATE_ERROR, false)
                 return (false, off)
             }
+            if this.is_client_stream_closed(sid) : return (true, p + slen)
             let is_uni = (sid & 0x02) != 0
             let seq = (sid >> 2) + 1
             if is_uni {
@@ -1690,17 +1864,22 @@ class QuicConn {
             st = created
         }
         let prev_off = st.recv_off
-        if !st.on_recv(soff, data.@offset(p), slen, fin) {
-            this.close_with_error(QUIC_ERR_FLOW_CONTROL_ERROR, false)
+        let prev_highest = st.recv_highest_off
+        let rc = st.on_recv_code(soff, data.@offset(p), slen, fin)
+        if rc != 0 {
+            this.close_with_error(rc == 2 ? QUIC_ERR_FINAL_SIZE_ERROR : QUIC_ERR_FLOW_CONTROL_ERROR, false)
             return (false, off)
         }
-        let delta = st.recv_off - prev_off
-        if delta > 0 {
-            this.recv_data_off += delta
+        let highest_delta = st.recv_highest_off - prev_highest
+        if highest_delta > 0 {
+            this.recv_data_off += highest_delta
             if this.recv_data_off > this.recv_max_data {
                 this.close_with_error(QUIC_ERR_FLOW_CONTROL_ERROR, false)
                 return (false, off)
             }
+        }
+        let delta = st.recv_off - prev_off
+        if delta > 0 {
             // Auto-replenish connection MAX_DATA when >50% consumed
             this.recv_consumed += delta
             if this.recv_max_data - this.recv_consumed < QUIC_LOCAL_INIT_MAX_DATA / 2 {
@@ -1709,7 +1888,7 @@ class QuicConn {
                 this.mark_dirty()
             }
         }
-        if delta > 0 || fin : this.rx_ready_streams.append(st)
+        if delta > 0 || fin : this.mark_rx_ready(st)
         return (true, p + slen)
     }
 
@@ -1734,10 +1913,11 @@ class QuicConn {
         let newly_acked_ack_eliciting = false
         let total_acked_bytes: u64 = 0
 
-        // First range [largest - first_range .. largest]
+        // First range [largest - first_range .. largest] (descending single-pass cursor across all ranges)
+        let cursor = sp.sent.length
         let r_hi = largest
         let r_lo = largest - first_range
-        let b1, nl1, ns1, ae1 = this.apply_ack_range(lvl, r_lo, r_hi, largest)
+        let b1, nl1, ns1, ae1 = this.apply_ack_range(lvl, r_lo, r_hi, largest, @ref(cursor))
         total_acked_bytes += b1
         if nl1 {
             newly_acked_largest = true
@@ -1756,7 +1936,7 @@ class QuicConn {
             let hi = cur_lo - gap - 2
             if rlen > hi : return (false, off)
             let lo = hi - rlen
-            let bk, _, _, aek = this.apply_ack_range(lvl, lo, hi, largest)
+            let bk, _, _, aek = this.apply_ack_range(lvl, lo, hi, largest, @ref(cursor))
             total_acked_bytes += bk
             if aek : newly_acked_ack_eliciting = true
             cur_lo = lo
@@ -1792,20 +1972,40 @@ class QuicConn {
         return (true, p)
     }
 
-    fn apply_ack_range(lvl: uint, lo: u64, hi: u64, largest: u64) (u64, bool, u64, bool) {
+    fn apply_ack_range(lvl: uint, lo: u64, hi: u64, largest: u64, cursor: ?*uint (null)) (u64, bool, u64, bool) {
         let sp = this.spaces[lvl]
+        let head = sp.sent_head
+        let c = isset(cursor) ? @ptrv(cursor, uint, 0) : sp.sent.length
+        if c > sp.sent.length : c = sp.sent.length
+        if c <= head {
+            if isset(cursor) : @ptrv(cursor, uint, 0) = head
+            return (0, false, 0, false)
+        }
+        if sp.sent[c - 1].pn > hi {
+            while c > head && sp.sent[c - 1].pn > hi : c--
+        }
+        let end = c
+        let start = end
+        if start > head {
+            if lo <= sp.sent[head].pn {
+                start = head
+            } else {
+                while start > head && sp.sent[start - 1].pn >= lo : start--
+            }
+        }
+        if isset(cursor) : @ptrv(cursor, uint, 0) = start
+
         let acked_bytes: u64 = 0
         let got_largest = false
         let largest_sent_us: u64 = 0
         let got_ae = false
-        let i = sp.sent_head
-        while i < sp.sent.length {
-            let pkt = sp.sent[i]
-            if pkt.pn > hi : break
-            if pkt.pn >= lo && (pkt.flags & QSP_ACKED) == 0 {
+        let idx = start
+        while idx < end {
+            let pkt = sp.sent[idx]
+            if (pkt.flags & QSP_ACKED) == 0 {
                 let was_lost = (pkt.flags & QSP_LOST) != 0
                 pkt.flags = pkt.flags | QSP_ACKED
-                sp.sent[i] = pkt
+                sp.sent[idx] = pkt
                 if !was_lost {
                     if (pkt.flags & QSP_IN_FLIGHT) != 0 {
                         let b = pkt.bytes.to(u64)
@@ -1842,14 +2042,19 @@ class QuicConn {
                         let ch = sp.chunks[cbase + ci]
                         let st = this.streams.get(ch.stream_id) !? null
                         if isset(st) {
-                            st.on_acked(ch.off, ch.len, ch.fin)
-                            this.maybe_gc_stream(st)
+                            if ch.kind == QSC_STREAM {
+                                st.on_acked(ch.off, ch.len, ch.fin)
+                                this.maybe_gc_stream(st)
+                            } else if ch.kind == QSC_RESET_STREAM {
+                                st.send_reset_acked = true
+                                this.maybe_gc_stream(st)
+                            }
                         }
                         ci++
                     }
                 }
             }
-            i++
+            idx++
         }
         return (acked_bytes, got_largest, largest_sent_us, got_ae)
     }
@@ -2020,6 +2225,9 @@ class QuicConn {
             let pto_at = this.last_ack_eliciting_tx_us + this.pto_duration_us()
             if best == 0 || pto_at < best : best = pto_at
         }
+        if this.rx_prev_discard_us > 0 && (best == 0 || this.rx_prev_discard_us < best) {
+            best = this.rx_prev_discard_us
+        }
         return best
     }
 
@@ -2051,7 +2259,21 @@ class QuicConn {
             while ci < pkt.chunk_count.to(uint) {
                 let ch = sp.chunks[cbase + ci]
                 let st = this.streams.get(ch.stream_id) !? null
-                if isset(st) && !st.closed : st.on_lost(ch.off, ch.len, ch.fin)
+                if isset(st) && !st.closed {
+                    if ch.kind == QSC_STREAM {
+                        st.on_lost(ch.off, ch.len, ch.fin)
+                    } else if ch.kind == QSC_MAX_STREAM_DATA {
+                        if !st.recv_fin && !st.recv_reset {
+                            st.need_max_stream_data = true
+                            this.enqueue_send_stream(st)
+                        }
+                    } else if ch.kind == QSC_RESET_STREAM {
+                        if st.send_reset && !st.send_reset_acked {
+                            st.send_reset_sent = false
+                            this.enqueue_send_stream(st)
+                        }
+                    }
+                }
                 ci++
             }
         }
@@ -2075,6 +2297,12 @@ class QuicConn {
 
     fn on_timeout(now_us: u64) {
         if this.closed || this.closing : return
+        let prv = this.rx_prev_cipher
+        if isset(prv) && now_us >= this.rx_prev_discard_us {
+            prv.free()
+            this.rx_prev_cipher = null
+            this.rx_prev_discard_us = 0
+        }
         let lvl: uint = 0
         let had_loss_timer = false
         while lvl < 3 {
@@ -2227,7 +2455,10 @@ class QuicConn {
         @ptrv(dst, u8, len_off) = ((quic_len >> 8).to(u8) & 0x3f) | 0x40
         @ptrv(dst, u8, len_off + 1) = (quic_len & 0xff).to(u8)
 
-        if !this.tx_cipher[lvl].encrypt_packet(dst, pn_off, pn_len, pt_len, pn) : return (0, false)
+        if !this.tx_cipher[lvl].encrypt_packet(dst, pn_off, pn_len, pt_len, pn) {
+            if (flags & QSP_CRYPTO) != 0 && c_len > 0 : this.crypto_tx[lvl].mark_lost(c_off, c_len)
+            return (0, false)
+        }
         let total = payload_start + pt_len + QUIC_AEAD_TAG_LEN
         sp.next_pn++
         if ae {
@@ -2354,6 +2585,8 @@ class QuicConn {
                     p = quic_put_varint(dst, p, st.id)
                     p = quic_put_varint(dst, p, st.recv_max_data)
                     st.need_max_stream_data = false
+                    sp.chunks.append(QuicSentChunk { stream_id: st.id, kind: QSC_MAX_STREAM_DATA })
+                    chunk_count++
                     ae = true
                     if !st.has_send_work() {
                         st.in_send_queue = false
@@ -2369,9 +2602,10 @@ class QuicConn {
                         p = quic_put_varint(dst, p, st.send_reset_code)
                         p = quic_put_varint(dst, p, st.send_off)
                         st.send_reset_sent = true
+                        sp.chunks.append(QuicSentChunk { stream_id: st.id, kind: QSC_RESET_STREAM })
+                        chunk_count++
                         ae = true
                         st.in_send_queue = false
-                        this.maybe_gc_stream(st)
                     } else if !st.send_reset_sent {
                         this.send_queue.push_front(st)
                         break
@@ -2516,7 +2750,27 @@ class QuicConn {
             p++
         }
         let pt_len = p - payload_start
-        if !this.tx_cipher[QUIC_LVL_APP].encrypt_packet(dst, pn_off, pn_len, pt_len, pn) : return 0
+        if !this.tx_cipher[QUIC_LVL_APP].encrypt_packet(dst, pn_off, pn_len, pt_len, pn) {
+            while sp.chunks.length > chunk_start.to(uint) {
+                let ch = sp.chunks.pop_last() ! break
+                let st = this.streams.get(ch.stream_id) !? null
+                if isset(st) && !st.closed {
+                    if ch.kind == QSC_STREAM {
+                        st.on_lost(ch.off, ch.len, ch.fin)
+                    } else if ch.kind == QSC_MAX_STREAM_DATA {
+                        st.need_max_stream_data = true
+                        this.enqueue_send_stream(st)
+                    } else if ch.kind == QSC_RESET_STREAM {
+                        st.send_reset_sent = false
+                        this.enqueue_send_stream(st)
+                    }
+                }
+            }
+            if (flags & QSP_HANDSHAKE_DONE) != 0 && !this.handshake_confirmed : this.need_handshake_done = true
+            if (flags & QSP_MAX_DATA) != 0 : this.need_max_data = true
+            if (flags & QSP_MAX_STREAMS_BIDI) != 0 : this.need_max_streams_bidi = true
+            return 0
+        }
         let total = payload_start + pt_len + QUIC_AEAD_TAG_LEN
         sp.next_pn++
         if ae {

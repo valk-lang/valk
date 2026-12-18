@@ -4,6 +4,14 @@ use io
 use core
 use time
 
+value MAX_IO_CHUNK (0x7ffff000)
+
+fn net_remaining_ms(deadline: uint) uint $inline {
+    if deadline == 0 : return 0
+    let now = time.mono_ms()
+    return now >= deadline ? 0 : deadline - now
+}
+
 #if OS == "win"
 /// The Winsock `ConnectEx` extension function, loaded at runtime through `WSAIoctl`.
 type ConnectExFn (fnptr(ext.SOCKET, ptr, i32, ?ptr, u32, ?ptr, ?ptr)(ext.BOOL))
@@ -333,6 +341,7 @@ fn write_owned(fd: Fd, data: local &[u8], timeout_ms: uint, owner: uint) uint !i
     return send_bytes(fd, data.data, data.length, timeout_ms, owner) !>
 }
 fn recv_bytes(fd: Fd, buf: ptr, amount: uint, timeout_ms: uint (5000), owner: uint (0), stream: bool (false)) uint !io.IoError {
+    if amount > MAX_IO_CHUNK : amount = MAX_IO_CHUNK
     let coro = coro.current_coro.@cast(coro.Coro)
 
     #if OS == "macos"
@@ -432,6 +441,8 @@ fn recv_bytes(fd: Fd, buf: ptr, amount: uint, timeout_ms: uint (5000), owner: ui
 // bytes received. Needs `io.uring_links_full_sends()`; no timeout.
 fn send_then_recv(fd: Fd, data: local &[u8], buf: local mut &[u8], direct: bool (false), ring: uint (0)) uint !io.IoError {
     @unsafe
+    if data.length > MAX_IO_CHUNK : throw .write
+    let recv_len = buf.length > MAX_IO_CHUNK ? MAX_IO_CHUNK : buf.length
     let c = coro.current_coro.@cast(coro.Coro)
     let send = io.detached_sqe(ring, 0) ! throw .os
     io.io_uring_prep_send(send, fd, data.data, data.length.to(u32), ext.MSG_NOSIGNAL | ext.MSG_WAITALL)
@@ -439,7 +450,7 @@ fn send_then_recv(fd: Fd, data: local &[u8], buf: local mut &[u8], direct: bool 
     send.user_data = coro.IGNORE_EVENT.to(u64)
     // `detached_sqe` left room for this one, so the pair is never split
     let recv = io.linked_sqe_on(c, ring) ! throw .os
-    io.io_uring_prep_recv(recv, fd, buf.data, buf.length.to(u32), 0)
+    io.io_uring_prep_recv(recv, fd, buf.data, recv_len.to(u32), 0)
     if direct {
         send.flags = send.flags | io.IOSQE_FIXED_FILE.to(u8)
         recv.flags = recv.flags | io.IOSQE_FIXED_FILE.to(u8)
@@ -463,6 +474,7 @@ fn send_then_recv(fd: Fd, data: local &[u8], buf: local mut &[u8], direct: bool 
     return send_bytes(fd, data.data, data.length, timeout_ms) !>
 }
 fn send_bytes(fd: Fd, buf: ptr, amount: uint, timeout_ms: uint (5000), owner: uint (0)) uint !io.IoError {
+    if amount > MAX_IO_CHUNK : amount = MAX_IO_CHUNK
     let coro = coro.current_coro.@cast(coro.Coro)
 
     #if OS == "macos"
@@ -560,13 +572,19 @@ fn send_parts_now(fd: Fd, parts: local &[local &[u8]], skip: uint, direct: bool 
     let iov: [IoVec x 64] = @undefined
     let count: uint = 0
     let offset = skip
+    let total_len: uint = 0
     each parts as part {
         if offset >= part.length {
             offset -= part.length
             continue
         }
         if count == 64 : break
-        iov[count] = IoVec { base: part.data.@offset(offset), length: part.length - offset }
+        let take = part.length - offset
+        let rem_cap = MAX_IO_CHUNK - total_len
+        if rem_cap == 0 : break
+        if take > rem_cap : take = rem_cap
+        iov[count] = IoVec { base: part.data.@offset(offset), length: take }
+        total_len += take
         offset = 0
         count++
     }
@@ -577,17 +595,37 @@ fn send_parts_now(fd: Fd, parts: local &[local &[u8]], skip: uint, direct: bool 
         // `wait` only what fits in the socket buffer goes out
         let flags: i32 = ext.MSG_NOSIGNAL
         if !wait : flags |= ext.MSG_DONTWAIT
-        let res: i32 = 0
-        if count == 1 {
-            res = direct_send(ext.IORING_OP.SEND, ring, fd, iov[0].base.@cast(ptr), iov[0].length, flags, timeout_ms)
-        } else {
-            let msg = MsgHdr { iov: @ref(iov), iov_count: count }
-            res = direct_send(ext.IORING_OP.SENDMSG, ring, fd, @ref(msg).@cast(ptr), 1, flags, timeout_ms)
+        let deadline = wait && timeout_ms > 0 ? time.deadline_ms(timeout_ms) : 0
+        while true {
+            let rem_ms: uint = 0
+            if deadline > 0 {
+                rem_ms = net_remaining_ms(deadline)
+                if rem_ms == 0 : throw .timeout
+            }
+            let res: i32 = 0
+            if count == 1 {
+                res = direct_send(ext.IORING_OP.SEND, ring, fd, iov[0].base.@cast(ptr), iov[0].length, flags, rem_ms)
+            } else {
+                let msg = MsgHdr { iov: @ref(iov), iov_count: count }
+                res = direct_send(ext.IORING_OP.SENDMSG, ring, fd, @ref(msg).@cast(ptr), 1, flags, rem_ms)
+            }
+            if res > 0 : return res.to(uint)
+            if res == 0 : throw .write
+            if res == 0 - ext.ETIMEDOUT : throw .timeout
+            if res == 0 - ext.EAGAIN {
+                if !wait : return 0
+                let poll_rem: uint = 0
+                if deadline > 0 {
+                    poll_rem = net_remaining_ms(deadline)
+                    if poll_rem == 0 : throw .timeout
+                }
+                let p = direct_op(ext.IORING_OP.POLL_ADD, ring, fd, null, 0, ext.POLLOUT, poll_rem)
+                if p == 0 - ext.ETIMEDOUT : throw .timeout
+                if p < 0 : throw .write
+                continue
+            }
+            throw .write
         }
-        if res >= 0 : return res.to(uint)
-        if res == 0 - ext.EAGAIN : return 0
-        if res == 0 - ext.ETIMEDOUT : throw .timeout
-        throw .write
     }
     #end
     #if OS == "linux"

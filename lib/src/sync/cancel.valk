@@ -2,6 +2,133 @@ use core
 use coro
 use time
 use io
+use mem
+
+value CANCEL_FD_ACTIVE (1)
+value CANCEL_FD_INTERRUPTING (2)
+value CANCEL_FD_OWNER_GONE (4)
+value CANCEL_FD_TOKEN_GONE (8)
+
+struct CancelFdWatch {
+    fd: Fd
+    state: uint
+}
+
+fn cancel_fd_watch_release(w: *CancelFdWatch) {
+    @unsafe
+    // Clear ACTIVE so cancel() will not start interrupting this fd
+    while true {
+        let cur = atomic_load(w.state)
+        if (cur & CANCEL_FD_ACTIVE) == 0 : break
+        if atomic_cas(w.state, cur, cur & ~CANCEL_FD_ACTIVE) : break
+    }
+    // Wait for any in-flight io.interrupt_fd(fd) to finish (OWNER_GONE is not set yet, so w cannot be freed)
+    while (atomic_load(w.state) & CANCEL_FD_INTERRUPTING) != 0 {
+        $pause()
+    }
+    // Set OWNER_GONE; whichever side observes the other's *_GONE bit frees w
+    while true {
+        let cur = atomic_load(w.state)
+        let next = cur | CANCEL_FD_OWNER_GONE
+        if atomic_cas(w.state, cur, next) {
+            if (cur & CANCEL_FD_TOKEN_GONE) != 0 : mem.free(w.@cast(ptr))
+            return
+        }
+    }
+}
+
+fn cancel_fd_watch_detach(w: *CancelFdWatch) {
+    @unsafe
+    while true {
+        let cur = atomic_load(w.state)
+        let next = (cur & ~CANCEL_FD_ACTIVE) | CANCEL_FD_TOKEN_GONE
+        if atomic_cas(w.state, cur, next) {
+            if (cur & CANCEL_FD_OWNER_GONE) != 0 : mem.free(w.@cast(ptr))
+            return
+        }
+    }
+}
+
+fn cancel_fd_watch_interrupt_and_detach(w: *CancelFdWatch) {
+    @unsafe
+    while true {
+        let cur = atomic_load(w.state)
+        if (cur & CANCEL_FD_ACTIVE) == 0 {
+            cancel_fd_watch_detach(w)
+            return
+        }
+        let next = (cur & ~CANCEL_FD_ACTIVE) | CANCEL_FD_INTERRUPTING
+        if atomic_cas(w.state, cur, next) {
+            io.interrupt_fd(w.fd)
+            while true {
+                let c2 = atomic_load(w.state)
+                let n2 = (c2 & ~CANCEL_FD_INTERRUPTING) | CANCEL_FD_TOKEN_GONE
+                if atomic_cas(w.state, c2, n2) {
+                    if (c2 & CANCEL_FD_OWNER_GONE) != 0 : mem.free(w.@cast(ptr))
+                    return
+                }
+            }
+        }
+    }
+}
+
+struct CancelWatchList {
+    data: ?ptr (null)
+    len: uint (0)
+    cap: uint (0)
+}
+
+fn watch_list_compact(list: *CancelWatchList) {
+    let data = list.data
+    if !isset(data) : return
+    let write_idx: uint = 0
+    let i: uint = 0
+    while i < list.len {
+        let w = @ptrv(data, ptr, i).@cast(*CancelFdWatch)
+        if (atomic_load(w.state) & CANCEL_FD_OWNER_GONE) != 0 {
+            cancel_fd_watch_detach(w)
+        } else {
+            @ptrv(data, ptr, write_idx) = w.@cast(ptr)
+            write_idx++
+        }
+        i++
+    }
+    list.len = write_idx
+}
+
+fn watch_list_append(list: *CancelWatchList, w: *CancelFdWatch) {
+    @unsafe
+    if list.len == list.cap : watch_list_compact(list)
+    if list.len == list.cap {
+        let new_cap: uint = list.cap == 0 ? 4 : list.cap * 2
+        let new_buf = mem.alloc(new_cap * size_of(ptr))
+        let old = list.data
+        if isset(old) {
+            mem.copy_bytes(old, new_buf, list.len * size_of(ptr))
+            mem.free(old)
+        }
+        list.data = new_buf
+        list.cap = new_cap
+    }
+    let data = list.data
+    if isset(data) {
+        @ptrv(data, ptr, list.len) = w.@cast(ptr)
+        list.len++
+    }
+}
+
+fn watch_list_release_all(list: *CancelWatchList, interrupt: bool) {
+    let data = list.data
+    if !isset(data) : return
+    let i: uint = 0
+    while i < list.len {
+        let w = @ptrv(data, ptr, i).@cast(*CancelFdWatch)
+        if interrupt : cancel_fd_watch_interrupt_and_detach(w)
+        else : cancel_fd_watch_detach(w)
+        i++
+    }
+    list.len = 0
+}
 
 class CancelState {
     cancelled: bool (false)
@@ -9,7 +136,6 @@ class CancelState {
     waiters: Array[Waker] (.{})
     children: Array[CancelToken] (.{})
     callbacks: Array[atomic fn()()] (.{})
-    fds: Array[Fd] (.{})
     timers: Array[coro.CallbackTimer] (.{})
 }
 
@@ -21,6 +147,7 @@ class CancelState {
 /// send or receive ends with `cancelled`. A token cannot be reset.
 + class CancelToken $atomic {
     - state: core.Lock[CancelState]
+    - watches: uint (0)
 
     /// Returns a token that is not cancelled; throws `init` when its lock cannot be created.
     + static fn new() SELF !SyncError {
@@ -55,10 +182,9 @@ class CancelState {
             s.cancelled = true
             parent = s.parent
             s.parent = null
-            // Under the lock, so a descriptor that `unwatch_fd` has released
-            // (and that may since have been reused) is never touched
-            each s.fds as fd : io.interrupt_fd(fd)
-            s.fds.clear()
+            // Under the lock, so a descriptor that was released is never touched
+            let wl = atomic_load(this.watches)
+            if wl != 0 : watch_list_release_all(wl.@cast(*CancelWatchList), true)
             waiters = s.waiters.clone()
             children = s.children.clone()
             callbacks = s.callbacks.clone()
@@ -128,11 +254,15 @@ class CancelState {
         let waker = take_waker()
         let deadline = time.deadline_ms(timeout_ms)
         let result = false
+        let registered = false
         while true {
             let cancelled = false
             lock this.state as s {
                 cancelled = s.cancelled
-                if !cancelled : s.waiters.append(waker)
+                if !cancelled && !registered {
+                    s.waiters.append(waker)
+                    registered = true
+                }
             }
             if cancelled {
                 result = true
@@ -142,15 +272,14 @@ class CancelState {
             if deadline > 0 {
                 let now = time.mono_ms()
                 if now >= deadline {
-                    this.forget(waker)
+                    result = this.forget_and_check(waker)
                     break
                 }
                 remaining = deadline - now
             }
             let woke = waker.wait(remaining)
-            this.forget(waker)
             if !woke {
-                result = this.is_cancelled()
+                result = this.forget_and_check(waker)
                 break
             }
         }
@@ -178,18 +307,35 @@ class CancelState {
     }
 
     // Interrupts socket I/O on `fd` when cancelled (see
-    // `net.TcpConnection.set_cancel`); true when already cancelled, in which
+    // `net.TcpConnection.set_cancel`); returns null when already cancelled, in which
     // case the caller interrupts it itself
-    fn watch_fd(fd: Fd) bool @threadsafe {
+    fn watch_fd(fd: Fd) ?*CancelFdWatch @threadsafe {
+        @unsafe
+        let w = mem.alloc(size_of(CancelFdWatch)).@cast(*CancelFdWatch)
+        w.fd = fd
+        atomic_store(w.state, CANCEL_FD_ACTIVE)
+        let cancelled = false
         lock this.state as s {
-            if s.cancelled : return true
-            s.fds.append(fd)
+            if s.cancelled {
+                cancelled = true
+            } else {
+                let wl = atomic_load(this.watches)
+                if wl == 0 {
+                    let list = mem.alloc(size_of(CancelWatchList)).@cast(*CancelWatchList)
+                    list.data = null
+                    list.len = 0
+                    list.cap = 0
+                    wl = list.@cast(uint)
+                    atomic_store(this.watches, wl)
+                }
+                watch_list_append(wl.@cast(*CancelWatchList), w)
+            }
         }
-        return false
-    }
-
-    fn unwatch_fd(fd: Fd) @threadsafe {
-        lock this.state as s : s.fds.remove_value(fd)
+        if cancelled {
+            mem.free(w.@cast(ptr))
+            return null
+        }
+        return w
     }
 
     fn register(waker: Waker) bool @threadsafe {
@@ -201,7 +347,30 @@ class CancelState {
     }
 
     fn forget(waker: Waker) @threadsafe {
-        lock this.state as s : s.waiters.remove_value(waker)
+        lock this.state as s {
+            if !s.cancelled : s.waiters.remove_value(waker)
+        }
+    }
+
+    fn forget_and_check(waker: Waker) bool @threadsafe {
+        lock this.state as s {
+            if s.cancelled : return true
+            s.waiters.remove_value(waker)
+            return false
+        }
+    }
+
+    fn gc_free() {
+        @unsafe
+        let wl = atomic_load(this.watches)
+        if wl != 0 {
+            let list = wl.@cast(*CancelWatchList)
+            watch_list_release_all(list, false)
+            let data = list.data
+            if isset(data) : mem.free(data)
+            mem.free(list.@cast(ptr))
+            atomic_store(this.watches, 0)
+        }
     }
 }
 

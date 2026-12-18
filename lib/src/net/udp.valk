@@ -21,6 +21,7 @@ use sync
     - closed: bool (false)
     - interrupted: bool (false)
     - cancel: ?sync.CancelToken (null)
+    - cancel_watch: ?*sync.CancelFdWatch (null)
 
     /// Binds a socket to your own `host` and `port`; also `net.udp_server`.
     ///
@@ -288,7 +289,7 @@ use sync
     /// Sends one datagram to raw IPv4 peer `(ipv4_be, port_be)` in network byte order.
     + fn send_to_ipv4(data: local &[u8], ipv4_be: u32, port_be: u16) uint !io.IoError {
         if this.closed : throw .closed
-        return send_fd_ipv4(this.fd, data, ipv4_be, port_be) !>
+        return send_fd_ipv4(this.fd, data, ipv4_be, port_be, this.write_timeout_ms) !>
     }
 
     /// Sends all queued payloads in `batch` (using `sendmmsg` and UDP GSO on Linux) and clears `batch`.
@@ -320,13 +321,20 @@ use sync
                 while i < cnt {
                     let msg = @ref(@ptrv(msgs_p, MMsgHdr, i))
                     let n = @ptrv(msg, MMsgHdr).len.to(uint)
-                    @ptrv(msg, MMsgHdr).hdr.name_length = 16
+                    let namelen = @ptrv(msg, MMsgHdr).hdr.name_length
+                    batch.addr_lens.set(i, namelen) _
+                    @ptrv(msg, MMsgHdr).hdr.name_length = 28
                     batch.lengths.set(i, n) _
-                    let sa = @ptrv(addrs_p, UdpSockaddrIn, i)
-                    if sa.sin_family.to(i32) == ext.AF_INET {
+                    let sa_ptr = @ref(@ptrv(addrs_p, UdpSockaddrStorage, i)).@cast(ptr)
+                    let fam = @ptrv(sa_ptr, u16, 0).to(i32)
+                    if fam == ext.AF_INET && namelen >= 16 {
                         batch.ipv4_ok.set(i, true) _
-                        batch.ipv4_addrs.set(i, sa.sin_addr) _
-                        batch.ipv4_ports.set(i, sa.sin_port) _
+                        batch.ipv4_addrs.set(i, @ptrv(sa_ptr, u32, 1)) _
+                        batch.ipv4_ports.set(i, @ptrv(sa_ptr, u16, 1)) _
+                    } else if fam == ext.AF_INET6 && namelen >= 28 && is_ipv4_mapped_v6(sa_ptr.@offset(8)) {
+                        batch.ipv4_ok.set(i, true) _
+                        batch.ipv4_addrs.set(i, @ptrv(sa_ptr, u32, 5)) _
+                        batch.ipv4_ports.set(i, @ptrv(sa_ptr, u16, 1)) _
                     } else {
                         batch.ipv4_ok.set(i, false) _
                     }
@@ -346,6 +354,7 @@ use sync
         #else
         let n, from = this.recv_from(batch.slab.view(0, batch.packet_size)) !>
         batch.lengths.set(0, n) _
+        batch.last_peer = from
         if !from.ipv6 {
             let ip_bytes = [u8 x 4]{ 0... }
             from.ip_addr().bytes_in(&ip_bytes)
@@ -355,7 +364,20 @@ use sync
             batch.ipv4_addrs.set(0, ipv4_be) _
             batch.ipv4_ports.set(0, port_be) _
         } else {
-            batch.ipv4_ok.set(0, false) _
+            let ip_bytes = [u8 x 16]{ 0... }
+            from.ip_addr().bytes_in(&ip_bytes)
+            let mapped = ip_bytes[0] == 0 && ip_bytes[1] == 0 && ip_bytes[2] == 0 && ip_bytes[3] == 0
+                && ip_bytes[4] == 0 && ip_bytes[5] == 0 && ip_bytes[6] == 0 && ip_bytes[7] == 0
+                && ip_bytes[8] == 0 && ip_bytes[9] == 0 && ip_bytes[10] == 0xFF && ip_bytes[11] == 0xFF
+            if mapped {
+                let ipv4_be: u32 = ip_bytes[12].to(u32) | (ip_bytes[13].to(u32) << 8) | (ip_bytes[14].to(u32) << 16) | (ip_bytes[15].to(u32) << 24)
+                let port_be: u16 = ((from.port & 0xFF) << 8) | ((from.port >> 8) & 0xFF)
+                batch.ipv4_ok.set(0, true) _
+                batch.ipv4_addrs.set(0, ipv4_be) _
+                batch.ipv4_ports.set(0, port_be) _
+            } else {
+                batch.ipv4_ok.set(0, false) _
+            }
         }
         batch.n = 1
         return 1
@@ -370,15 +392,18 @@ use sync
     + fn set_cancel(token: sync.CancelToken) {
         this.unwatch()
         this.cancel = token
-        if token.watch_fd(this.fd) : this.interrupt()
+        let w = token.watch_fd(this.fd)
+        if !isset(w) : this.interrupt()
+        else : this.cancel_watch = w
     }
 
     fn unwatch() {
-        let cancel = this.cancel
-        if isset(cancel) {
-            cancel.unwatch_fd(this.fd)
-            this.cancel = null
+        let w = this.cancel_watch
+        if isset(w) {
+            this.cancel_watch = null
+            sync.cancel_fd_watch_release(w)
         }
+        this.cancel = null
     }
 
     fn is_cancelled() bool {
@@ -404,6 +429,11 @@ use sync
     fn gc_free() {
         if this.closed : return
         this.closed = true
+        let w = this.cancel_watch
+        if isset(w) {
+            this.cancel_watch = null
+            sync.cancel_fd_watch_release(w)
+        }
         close_fd_cleanup(this.fd, __FILE__, __LINE__)
     }
 }

@@ -29,13 +29,14 @@ class StoredCookie {
 /// A plain HTTP response cannot set or replace a `Secure` cookie, `__Secure-` and `__Host-`
 /// names need their attributes, and the jar keeps at most 3000 cookies, dropping the oldest.
 + class CookieJar {
-    - entries: Array[StoredCookie] (.{})
+    - by_domain: HashMap[String, Array[StoredCookie]] (.new())
+    - total_count: uint (0)
     - arrivals: uint (0)
 
     /// The number of cookies that have not expired.
     + get length: uint {
         this.drop_expired()
-        return this.entries.length
+        return this.total_count
     }
 
     /// Stores the cookies of `response`, which answered a request to `url`.
@@ -60,27 +61,54 @@ class StoredCookie {
         this.store_cookie(url, cookie, true, false)
     }
 
-    /// Returns the cookies a request to `url` sends, longest path first.
-    + fn cookies_for(url: String) Array[Cookie] {
-        if this.entries.length == 0 : return Array[Cookie]{}
-        this.drop_expired()
-        if this.entries.length == 0 : return Array[Cookie]{}
+    - fn collect_matching(url: String) Array[StoredCookie] {
+        let matching = Array[StoredCookie]{}
+        if this.total_count == 0 : return matching
         let target = url.parse(url)
         let host = target.host.lower()
+        if host.bytes == 0 : return matching
         let path = target.path.bytes > 0 ? target.path : "/"
         let https = target.scheme == "https"
-        let matching = Array[StoredCookie]{}
-        each this.entries as entry {
-            if entry.secure && !https : continue
-            let domain_ok = entry.host_only ? host == entry.domain : cookie_domain_match(host, entry.domain)
-            if !domain_ok : continue
-            if !cookie_path_match(path, entry.path) : continue
-            matching.append(entry)
+        let now = time.unix_ms().to(int) / 1000
+        let is_ip = host.contains_byte(':') || host.get(host.bytes - 1).is_number()
+
+        let start: uint = 0
+        while start < host.bytes {
+            let sub = start == 0 ? host : host.range(start, host.bytes - start)
+            let bucket = this.by_domain.get(sub) !? null
+            if isset(bucket) {
+                let i: uint = 0
+                while i < bucket.length {
+                    let entry = bucket.get(i) ! break
+                    if entry.expires > 0 && entry.expires <= now {
+                        bucket.remove(i)
+                        if this.total_count > 0 : this.total_count--
+                        continue
+                    }
+                    i++
+                    if entry.secure && !https : continue
+                    if entry.host_only && start != 0 : continue
+                    if !cookie_path_match(path, entry.path) : continue
+                    matching.append(entry)
+                }
+                if bucket.length == 0 : this.by_domain.remove(sub)
+            }
+            if is_ip : break
+            let dot = host.index_of_byte('.', start) ! break
+            start = dot + 1
         }
-        matching.sort(fn(a, b) {
-            if a.path.bytes != b.path.bytes : return a.path.bytes < b.path.bytes
-            return a.created > b.created
-        })
+        if matching.length > 1 {
+            matching.sort(fn(a, b) {
+                if a.path.bytes != b.path.bytes : return a.path.bytes < b.path.bytes
+                return a.created > b.created
+            })
+        }
+        return matching
+    }
+
+    /// Returns the cookies a request to `url` sends, longest path first.
+    + fn cookies_for(url: String) Array[Cookie] {
+        let matching = this.collect_matching(url)
         let result = Array[Cookie]{}
         each matching as entry {
             let cookie = Cookie.new(entry.name, entry.value)
@@ -102,28 +130,8 @@ class StoredCookie {
 
     /// Writes the `Cookie` header value for a request to `url` to `out` and returns the bytes written.
     + fn header_for_into(url: String, out: io.Writer) uint !io.IoError {
-        if this.entries.length == 0 : return 0
-        this.drop_expired()
-        if this.entries.length == 0 : return 0
-        let target = url.parse(url)
-        let host = target.host.lower()
-        let path = target.path.bytes > 0 ? target.path : "/"
-        let https = target.scheme == "https"
-        let matching = Array[StoredCookie]{}
-        each this.entries as entry {
-            if entry.secure && !https : continue
-            let domain_ok = entry.host_only ? host == entry.domain : cookie_domain_match(host, entry.domain)
-            if !domain_ok : continue
-            if !cookie_path_match(path, entry.path) : continue
-            matching.append(entry)
-        }
+        let matching = this.collect_matching(url)
         if matching.length == 0 : return 0
-        if matching.length > 1 {
-            matching.sort(fn(a, b) {
-                if a.path.bytes != b.path.bytes : return a.path.bytes < b.path.bytes
-                return a.created > b.created
-            })
-        }
         match out {
             ByteBuffer as buf => {
                 let before = buf.length
@@ -151,7 +159,8 @@ class StoredCookie {
 
     /// Removes every cookie.
     + fn clear() {
-        this.entries.clear()
+        this.by_domain.clear()
+        this.total_count = 0
     }
 
     - fn store_cookie(url: String, cookie: Cookie, has_path: bool, from_response: bool) {
@@ -170,7 +179,7 @@ class StoredCookie {
             if !cookie.secure || (from_response && !secure_source) : return
             if name.starts_with("__Host-") {
                 let wanted_domain = cookie.domain
-                if (isset(wanted_domain) && wanted_domain.bytes > 0) || !has_path || cookie.path != "/" : return
+                if isset(wanted_domain) || !has_path || cookie.path != "/" : return
             }
         }
         if from_response && !secure_source && cookie.secure : return
@@ -205,28 +214,42 @@ class StoredCookie {
 
         // A cookie set again replaces the earlier one, and one set to expire removes it
         let created = this.arrivals++
-        let i: uint = 0
-        // Nor may it replace a Secure cookie of the same name (RFC 6265bis 5.7)
+        // Nor may it replace or shadow a Secure cookie of the same name (RFC 6265bis 5.7)
         if from_response && !secure_source {
-            each this.entries as entry {
-                if entry.secure && entry.name == cookie.name && (cookie_domain_match(domain, entry.domain) || cookie_domain_match(entry.domain, domain)) && cookie_path_match(path, entry.path) : return
+            each this.by_domain as bucket, bdomain {
+                if !cookie_domain_match(domain, bdomain) && !cookie_domain_match(bdomain, domain) : continue
+                each bucket as entry {
+                    if entry.expires > 0 && entry.expires <= now : continue
+                    if entry.secure && entry.name == cookie.name && (cookie_path_match(path, entry.path) || cookie_path_match(entry.path, path)) : return
+                }
             }
         }
-        while i < this.entries.length {
-            let entry = this.entries.get(i) ! break
-            if entry.name == cookie.name && entry.domain == domain && entry.path == path {
-                created = entry.created
-                this.entries.remove(i)
-                continue
+        let bucket = this.by_domain.get(domain) !? null
+        if isset(bucket) {
+            let i: uint = 0
+            while i < bucket.length {
+                let entry = bucket.get(i) ! break
+                if entry.name == cookie.name && entry.path == path {
+                    created = entry.created
+                    bucket.remove(i)
+                    if this.total_count > 0 : this.total_count--
+                    continue
+                }
+                i++
             }
-            i++
+            if bucket.length == 0 && expires < 0 : this.by_domain.remove(domain)
         }
         if expires < 0 : return
-        if this.entries.length >= COOKIE_JAR_MAX {
+        if this.total_count >= COOKIE_JAR_MAX {
             this.drop_expired()
-            if this.entries.length >= COOKIE_JAR_MAX : this.entries.remove(0)
+            if this.total_count >= COOKIE_JAR_MAX : this.evict_oldest()
         }
-        this.entries.append(StoredCookie {
+        let target_bucket = this.by_domain.get(domain) !? <{
+            let created_b = Array[StoredCookie]{}
+            this.by_domain.set(domain, created_b)
+            return created_b
+        }
+        target_bucket.append(StoredCookie {
             name: cookie.name
             value: cookie.value
             domain: domain
@@ -237,16 +260,57 @@ class StoredCookie {
             http_only: cookie.http_only
             created: created
         })
+        this.total_count++
+    }
+
+    - fn evict_oldest() {
+        let best_dom = ""
+        let best_idx: uint = 0
+        let best_created: uint = uint.$max
+        let found = false
+        each this.by_domain as bucket, dom {
+            each bucket as entry, idx {
+                if !found || entry.created < best_created {
+                    found = true
+                    best_created = entry.created
+                    best_dom = dom
+                    best_idx = idx
+                }
+            }
+        }
+        if found {
+            let b = this.by_domain.get(best_dom) !? null
+            if isset(b) {
+                b.remove(best_idx)
+                if this.total_count > 0 : this.total_count--
+                if b.length == 0 : this.by_domain.remove(best_dom)
+            }
+        }
     }
 
     - fn drop_expired() {
+        if this.total_count == 0 : return
         let now = time.unix_ms().to(int) / 1000
-        this.entries.remove_where(fn(entry) { return entry.expires > 0 && entry.expires <= now })
+        let empty = Array[String]{}
+        each this.by_domain as bucket, dom {
+            let before = bucket.length
+            bucket.remove_where(fn(entry) { return entry.expires > 0 && entry.expires <= now })
+            let removed = before - bucket.length
+            if removed > 0 {
+                this.total_count = this.total_count > removed ? this.total_count - removed : 0
+            }
+            if bucket.length == 0 : empty.append(dom)
+        }
+        each empty as dom : this.by_domain.remove(dom)
     }
 
     /// Returns an independent copy holding the same cookies.
     + fn clone() SELF {
-        return SELF { entries: this.entries.clone(), arrivals: this.arrivals }
+        let copy = HashMap[String, Array[StoredCookie]].new()
+        each this.by_domain as bucket, dom {
+            copy.set(dom, bucket.clone())
+        }
+        return SELF { by_domain: copy, total_count: this.total_count, arrivals: this.arrivals }
     }
 }
 
@@ -273,7 +337,8 @@ fn cookie_default_path(path: String) String {
 }
 
 fn set_cookie_has_path(field: String) bool {
-    let pos: uint = 0
+    let semi = field.index_of_byte(';', 0) ! return false
+    let pos = semi + 1
     while pos < field.bytes {
         let next = field.index_of_byte(';', pos) !? field.bytes
         let part = field.range(pos, next - pos)

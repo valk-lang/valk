@@ -49,13 +49,14 @@ use random
     let udp_len = send_dns_udp_in(host, port, query, &udp_buf, timeout_ms) !>
     if udp_len < 12 : throw .invalid_host
     let udp_resp: local &[u8] = &udp_buf[0 .. udp_len]
+    let resp_id = read_u16_be(udp_resp, 0)
     let flags = read_u16_be(udp_resp, 2)
-    // TC bit (0x0200): truncated UDP response, retry over TCP
-    if (flags & 0x0200) != 0 {
+    // TC bit (0x0200): truncated UDP response, retry over TCP (only if QR=1 and txid match)
+    if resp_id == txid && (flags & 0x8000) != 0 && (flags & 0x0200) != 0 {
         let tcp_resp = send_dns_tcp(host, port, query, timeout_ms) !>
-        return parse_dns_response(txid, record_type, tcp_resp) !>
+        return parse_dns_response(txid, name, record_type, tcp_resp) !>
     }
-    return parse_dns_response(txid, record_type, udp_resp) !>
+    return parse_dns_response(txid, name, record_type, udp_resp) !>
 }
 
 /// Looks up `TXT` records for `name` and returns each record's text value.
@@ -235,27 +236,32 @@ fn send_dns_tcp(host: String, port: u16, query: local &[u8], timeout_ms: uint) S
     return body
 }
 
-fn parse_dns_response(txid: u16, want_type: DnsType, msg: local &[u8]) Array[DnsRecord] !NetError {
+fn parse_dns_response(txid: u16, want_name_raw: local &[u8], want_type: DnsType, msg: local &[u8]) Array[DnsRecord] !NetError {
     if msg.length < 12 : throw .invalid_host
     let resp_id = read_u16_be(msg, 0)
     if resp_id != txid : throw .invalid_host
     let flags = read_u16_be(msg, 2)
+    // QR bit (0x8000) must be set (response)
+    if (flags & 0x8000) == 0 : throw .invalid_host
     let rcode = flags & 0x0f
     // RCODE 3 = NXDOMAIN, 2 = SERVFAIL, 1 = FORMERR, 5 = REFUSED
     if rcode != 0 : throw .invalid_host
 
     let qdcount = read_u16_be(msg, 4).to(uint)
     let ancount = read_u16_be(msg, 6).to(uint)
+    if qdcount != 1 : throw .invalid_host
 
-    let pos: uint = 12
-    // Skip questions without allocating
-    let q: uint = 0
-    while q < qdcount {
-        let next = skip_dns_name(msg, pos) !>
-        if next + 4 > msg.length : throw .invalid_host
-        pos = next + 4
-        q++
-    }
+    let want_len = want_name_raw.length
+    while want_len > 0 && want_name_raw[want_len - 1] == '.' : want_len--
+    let want_name = want_name_raw.view(0, want_len)
+
+    let qname, next = read_dns_name(msg, 12) !>
+    if next + 4 > msg.length : throw .invalid_host
+    if !qname.equals_ignore_ascii_case(want_name) : throw .invalid_host
+    let qtype = read_u16_be(msg, next)
+    let qclass = read_u16_be(msg, next + 2)
+    if qtype != want_type.to(u16) || qclass != 1 : throw .invalid_host
+    let pos: uint = next + 4
 
     let out = Array[DnsRecord]{}
     let a: uint = 0
@@ -292,13 +298,16 @@ fn parse_dns_rdata(msg: local &[u8], rname: String, rtype: DnsType, ttl: u32, po
         return DnsRecord { name: rname, type: rtype, ttl: ttl, value: ip.to_string() }
     }
     if rtype == DnsType.cname || rtype == DnsType.ns || rtype == DnsType.ptr {
-        let target, _ = read_dns_name(msg, pos) !>
+        if len == 0 : throw .invalid_host
+        let target, next_pos = read_dns_name(msg, pos, pos + len) !>
+        if next_pos != pos + len : throw .invalid_host
         return DnsRecord { name: rname, type: rtype, ttl: ttl, value: target }
     }
     if rtype == DnsType.mx {
         if len < 3 : throw .invalid_host
         let pref = read_u16_be(msg, pos)
-        let exchange, _ = read_dns_name(msg, pos + 2) !>
+        let exchange, next_pos = read_dns_name(msg, pos + 2, pos + len) !>
+        if next_pos != pos + len : throw .invalid_host
         return DnsRecord { name: rname, type: rtype, ttl: ttl, value: exchange, priority: pref }
     }
     if rtype == DnsType.srv {
@@ -306,7 +315,8 @@ fn parse_dns_rdata(msg: local &[u8], rname: String, rtype: DnsType, ttl: u32, po
         let priority = read_u16_be(msg, pos)
         let weight = read_u16_be(msg, pos + 2)
         let port = read_u16_be(msg, pos + 4)
-        let target, _ = read_dns_name(msg, pos + 6) !>
+        let target, next_pos = read_dns_name(msg, pos + 6, pos + len) !>
+        if next_pos != pos + len : throw .invalid_host
         return DnsRecord {
             name: rname
             type: rtype
@@ -350,7 +360,8 @@ fn skip_dns_name(msg: local &[u8], start: uint) uint !NetError {
 }
 
 // Decodes an RFC 1035 domain name with compression pointer support and cycle protection.
-fn read_dns_name(msg: local &[u8], start: uint) (String, uint) !NetError {
+fn read_dns_name(msg: local &[u8], start: uint, inline_end: uint (0)) (String, uint) !NetError {
+    let limit = inline_end > 0 && inline_end < msg.length ? inline_end : msg.length
     let buf: [u8 x 260] = @undefined
     let out_len: uint = 0
     let pos = start
@@ -359,14 +370,15 @@ fn read_dns_name(msg: local &[u8], start: uint) (String, uint) !NetError {
     let jumps: uint = 0
 
     while true {
-        if pos >= msg.length : throw .invalid_host
+        let bound = jumped ? msg.length : limit
+        if pos >= bound : throw .invalid_host
         let len = msg[pos].to(uint)
         if len == 0 {
             if !jumped : next_pos = pos + 1
             break
         }
         if (len & 0xc0) == 0xc0 {
-            if pos + 1 >= msg.length : throw .invalid_host
+            if pos + 1 >= bound : throw .invalid_host
             if !jumped {
                 next_pos = pos + 2
                 jumped = true
@@ -380,7 +392,7 @@ fn read_dns_name(msg: local &[u8], start: uint) (String, uint) !NetError {
         }
         if (len & 0xc0) != 0 : throw .invalid_host
         pos++
-        if pos + len > msg.length : throw .invalid_host
+        if pos + len > bound : throw .invalid_host
         if out_len > 0 {
             if out_len >= 255 : throw .invalid_host
             buf[out_len++] = '.'

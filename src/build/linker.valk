@@ -18,7 +18,7 @@ fn link_unit_objects(build: Build) !Error {
     else : output = link_output_path(build) !>
 
     let root = target_sysroot(build)
-    let dirs = target_link_dirs(build, root) !>
+    let dirs, bundled_dirs = target_link_dirs_split(build, root) !>
     let missing = Array[String]{}
     let args = ByteBuffer.new(16384)
     if target.os == "win" {
@@ -106,7 +106,7 @@ fn link_unit_objects(build: Build) !Error {
         }
         linker_check_openssl(build, link.lib, dirs, target) !>
         if link.type == LINK_KIND.static {
-            let bundled = linker_bundled_openssl(build, link.lib, target)
+            let bundled = linker_bundled_openssl(link.lib, bundled_dirs, target)
             if isset(bundled) {
                 build.watch_file(bundled)
                 linker_write_quoted(args, bundled, target)
@@ -152,6 +152,7 @@ fn archive_unit_objects(build: Build) !Error {
     }
 
     let objects = Array[String]{}
+    let use_libtool = false
     if build.options.static_link_deps() && target.os == "linux" {
         objects.append(link_static_library_dependencies(build) !>)
     } else {
@@ -162,15 +163,25 @@ fn archive_unit_objects(build: Build) !Error {
             let root = target_sysroot(build)
             let dirs = target_link_dirs(build, root) !>
             let inputs = static_library_dependency_inputs(build, dirs) !>
-            if target.os == "macos" {
-                each static_library_archive_objects(build, inputs) as path : objects.append(path, true)
+            if target.os == "macos" && target.host_is_target() {
+                use_libtool = true
+                each inputs as path : objects.append(path, true)
+            } else if target.os == "macos" {
+                each static_library_archive_objects(build, inputs) !> as path : objects.append(path, true)
             } else {
                 each inputs as path : objects.append(path, true)
             }
         }
     }
 
-    if target.os == "win" {
+    if use_libtool {
+        let lt_args = Array[String]{ "-static", "-o", output }
+        each objects as path : lt_args.append(path)
+        let code, result = run_tool("libtool", lt_args)
+        if code != 0 {
+            build.error("Failed to build static library\n# Exit code: " + code + "\n# Output: " + result)
+        }
+    } else if target.os == "win" {
         let args = ByteBuffer.new(16384)
         args.append_text("/out:\"")
         args.append_text(linker_response_path(output, target))
@@ -202,7 +213,7 @@ fn link_static_library_dependencies(build: Build) String !Error {
     if target.os != "linux" : build.error("Unsupported static library target: " + target.target)
     let output = helper.add(object_output_dir(build) !>, "library-static-deps.o")
     let root = target_sysroot(build)
-    let dirs = target_link_dirs(build, root) !>
+    let dirs, bundled_dirs = target_link_dirs_split(build, root) !>
     let args = ByteBuffer.new(16384)
 
     args.append_text("-r -o \"")
@@ -260,21 +271,51 @@ fn static_library_archive_objects(build: Build, inputs: Array[String]) Array[Str
         }
 
         let dir = helper.add(root, "static-lib-" + i)
-        if !fs.is_dir(dir) : fs.create_dir(dir) ! build.error("Failed to create full static library directory: " + dir)
-        let list_code, listed = run_tool("ar", Array[String]{ "t", input })
-        if list_code != 0 {
-            build.error("Failed to read static dependency: " + input + "\n# Output: " + listed)
+        if fs.exists(dir) : fs.delete_all(dir) ! build.error("Failed to clean full static library directory: " + dir)
+        fs.create_dir(dir) ! build.error("Failed to create full static library directory: " + dir)
+        let raw = fs.read(input) ! build.error("Failed to read static dependency: " + input)
+        if raw.bytes < 8 || raw.range(0, 8) != "!<arch>\n" {
+            build.error("Unsupported static archive format: " + input)
         }
-        let extract_code, extracted = run_tool("ar", Array[String]{ "x", input }, dir)
-        if extract_code != 0 {
-            build.error("Failed to extract static dependency: " + input + "\n# Output: " + extracted)
-        }
-        each listed.split("\n") as member {
-            member = member.trim("\r").trim(" ")
-            if member.length == 0 || member.starts_with("__.SYMDEF") : continue
-            let path = helper.add(dir, member)
-            if !fs.exists(path) : build.error("Static dependency member was not extracted: " + path)
-            objects.append(path, true)
+        let pos: uint = 8
+        let ext_names = ""
+        let idx: uint = 0
+        while pos + 60 <= raw.bytes {
+            let name_raw = raw.range(pos, 16).trim(" ")
+            let size_str = raw.range(pos + 48, 10).trim(" ")
+            let size = size_str.to_uint() ! build.error("Invalid static archive member size in: " + input)
+            pos += 60
+            if pos + size > raw.bytes : build.error("Truncated static archive member in: " + input)
+            let data_start = pos
+            let data_len = size
+            let member = name_raw
+            if member.starts_with("#1/") {
+                let nlen = member.range(3, member.bytes - 3).to_uint() ! build.error("Invalid BSD archive name in: " + input)
+                if nlen > data_len : build.error("Truncated BSD archive name in: " + input)
+                member = raw.range(data_start, nlen).trim("\0")
+                data_start += nlen
+                data_len -= nlen
+            } else if member == "//" {
+                ext_names = raw.range(data_start, data_len)
+                pos += size + (size & 1)
+                continue
+            } else if member.starts_with("/") && member.bytes > 1 && member.get(1).is_number() {
+                let off = member.range(1, member.bytes - 1).to_uint() !? 0
+                if off < ext_names.bytes {
+                    let end = ext_names.index_of_byte('/', off) !? (ext_names.index_of_byte('\n', off) !? ext_names.bytes)
+                    member = ext_names.range(off, end - off)
+                }
+            } else if member.ends_with("/") {
+                member = member.range(0, member.bytes - 1)
+            }
+            pos += size + (size & 1)
+            if member.bytes == 0 || member == "/" || member == "/SYM64/" || member.starts_with("__.SYMDEF") : continue
+            let base = fs.basename(member).replace("\\", "_")
+            if base.bytes == 0 || base == "." || base == ".." : base = "member.o"
+            let path = helper.add(dir, idx.to_string() + "-" + base)
+            idx++
+            fs.write(path, raw.view(data_start, data_len)) ! build.error("Failed to extract static dependency member: " + path)
+            objects.append(path)
         }
     }
     return objects
@@ -559,8 +600,18 @@ fn target_sysroot(build: Build) String {
 }
 
 fn target_link_dirs(build: Build, root: String) Array[String] !Error {
+    let dirs, _ = target_link_dirs_split(build, root) !>
+    return dirs
+}
+
+fn target_link_dirs_split(build: Build, root: String) (Array[String], Array[String]) !Error {
     let dirs = Array[String]{}
-    each build.options.link_dirs as dir : dirs.append(helper.resolve(dir), true)
+    let bundled = Array[String]{}
+    each build.options.link_dirs as dir {
+        let resolved = helper.resolve(dir)
+        dirs.append(resolved, true)
+        bundled.append(resolved, true)
+    }
 
     let target = build.options.target
 
@@ -585,17 +636,22 @@ fn target_link_dirs(build: Build, root: String) Array[String] !Error {
     }
 
     // The project's own libraries, then its dependencies in valk.json order, then valk's
+    let pkg_dirs = Array[String]{}
     let main = build.main_pkg
     if isset(main) {
         let main_dir = main.dir
-        if isset(main_dir) : link_dirs_add_pkg(dirs, main_dir, main.config, target)
+        if isset(main_dir) : link_dirs_add_pkg(pkg_dirs, main_dir, main.config, target)
         let config = main.config
-        if isset(config) : link_dirs_add_dependencies(build, config, config, dirs, Map[bool]{}) !>
+        if isset(config) : link_dirs_add_dependencies(build, config, config, pkg_dirs, Map[bool]{}) !>
     }
     each build.cache.package_dirs as pkg, pkgdir {
-        if pkg.name == "valk" : link_dirs_add_pkg(dirs, pkgdir, pkg.config, target)
+        if pkg.name == "valk" : link_dirs_add_pkg(pkg_dirs, pkgdir, pkg.config, target)
     }
-    return dirs
+    each pkg_dirs as dir {
+        dirs.append(dir, true)
+        bundled.append(dir, true)
+    }
+    return (dirs, bundled)
 }
 
 fn link_dirs_add_pkg(dirs: Array[String], pkgdir: String, config: ?helper.Config, target: Target) {
@@ -725,27 +781,11 @@ fn linker_lib_is_file(raw_name: String) bool {
 
 // Prefer user/project/valk-bundled OpenSSL static archives over system libraries,
 // since distros often ship OpenSSL 3.0 while valk bundles OpenSSL 3.5+ (QUIC, Argon2id).
-fn linker_bundled_openssl(build: Build, raw_name: String, target: Target) ?String {
+fn linker_bundled_openssl(raw_name: String, bundled_dirs: Array[String], target: Target) ?String {
     if target.os == "win" : return null
     let name = raw_name.starts_with(":") ? raw_name.range(1, raw_name.length) : raw_name
     if name != "ssl" && name != "crypto" : return null
-    let filename = "lib" + name + ".a"
-    each build.options.link_dirs as dir {
-        let path = helper.add(helper.resolve(dir), filename)
-        if fs.exists(path) : return path
-    }
-    let dirs = Array[String]{}
-    let main = build.main_pkg
-    if isset(main) {
-        let main_dir = main.dir
-        if isset(main_dir) : link_dirs_add_pkg(dirs, main_dir, main.config, target)
-        let config = main.config
-        if isset(config) : link_dirs_add_dependencies(build, config, config, dirs, Map[bool]{}) ! {}
-    }
-    each build.cache.package_dirs as pkg, pkgdir {
-        if pkg.name == "valk" : link_dirs_add_pkg(dirs, pkgdir, pkg.config, target)
-    }
-    return linker_find_lib(filename, dirs)
+    return linker_find_lib("lib" + name + ".a", bundled_dirs)
 }
 
 // A release carries OpenSSL for its own platform only; the other targets get it from a package

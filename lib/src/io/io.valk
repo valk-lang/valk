@@ -97,17 +97,28 @@ use time
     @unsafe
     return read_bytes(fd, buf.data, buf.length, offset ?? uint.$max) !>
 }
+value MAX_IO_CHUNK (0x7FFF_F000)
+
+fn clamp_io_len(amount: uint) uint $inline {
+    return amount > MAX_IO_CHUNK ? MAX_IO_CHUNK : amount
+}
+
+fn clamp_io_u32(amount: uint) u32 $inline {
+    return clamp_io_len(amount).to(u32)
+}
+
 /// Reads like `read`, but always blocks the thread, even inside a coroutine.
 + fn read_sync(fd: Fd, buf: local mut &[u8], offset: ?uint (null)) uint !IoError {
     @unsafe
     return read_bytes_sync(fd, buf.data, buf.length, offset ?? uint.$max) !>
 }
 fn read_bytes_sync(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
+    let chunk = clamp_io_u32(amount)
     #if OS == "win"
     if fd == 0 {
         @unsafe
         gc.unlock()
-        let rcvd = ext.read(fd.to(i32), buf, amount.to(u32))
+        let rcvd = ext.read(fd.to(i32), buf, chunk)
         gc.lock()
         if rcvd < 0 : throw .read
         return rcvd
@@ -127,7 +138,7 @@ fn read_bytes_sync(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     let transferred: u32 = 0
     let error: u32 = 0
     gc.unlock()
-    let ok = ext.ReadFile(fd, buf, amount.to(u32), null, @ref(ov))
+    let ok = ext.ReadFile(fd, buf, chunk, null, @ref(ov))
     if ok == 0 {
         error = ext.GetLastError()
         if error == ext.ERROR_IO_PENDING {
@@ -179,12 +190,13 @@ fn win_advance(fd: Fd, offset: uint, count: uint) {
 // Positional read; descriptors without a position (pipes, sockets) and an offset of -1 read sequentially
 fn read_at(fd: Fd, buf: ptr, amount: uint, offset: uint) int {
     @unsafe
+    let chunk = clamp_io_len(amount)
     let position = offset.to(i64)
     if position >= 0 {
-        let rcvd = ext.pread(fd, buf, amount, position)
+        let rcvd = ext.pread(fd, buf, chunk, position)
         if rcvd >= 0 || ext.get_errno() != ext.ESPIPE : return rcvd
     }
-    return ext.read(fd, buf, amount)
+    return ext.read(fd, buf, chunk)
 }
 #end
 fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
@@ -195,6 +207,7 @@ fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     let coro = coro.current_coro
     if !isset(coro) : return read_bytes_sync(fd, buf, amount, offset) !>
 
+    let chunk = clamp_io_len(amount)
     #if OS == "linux"
     if use_epoll_backend() {
         let position = offset.to(i64)
@@ -202,15 +215,17 @@ fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
             let rcvd: int = -1
             if position >= 0 {
                 // A regular file is always ready
-                rcvd = ext.pread(fd, buf, amount, position)
+                rcvd = ext.pread(fd, buf, chunk, position)
                 if rcvd < 0 && ext.get_errno() == ext.ESPIPE : position = -1
             }
             if position < 0 {
                 // A descriptor in blocking mode would stall every coroutine of the thread
                 while !ready_now(fd, true) {
-                    if is_gone(await_fd(fd, true, false)) : throw .closed
+                    let ev = await_fd(fd, true, false)
+                    if is_gone(ev) : throw .closed
+                    if (ev & ext.POLLERR) != 0 && (ev & ext.POLLIN) == 0 : throw .read
                 }
-                rcvd = ext.read(fd, buf, amount)
+                rcvd = ext.read(fd, buf, chunk)
             }
             if rcvd >= 0 : return rcvd.to(uint)
             let error = ext.get_errno()
@@ -221,7 +236,7 @@ fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     #if URING
     // Without an entry the read blocks the thread instead of failing
     let sqe = sqe(coro) ! return read_bytes_sync(fd, buf, amount, offset) !>
-    io_uring_prep_read(sqe, fd, buf, amount.to(u32), offset)
+    io_uring_prep_read(sqe, fd, buf, chunk.to(u32), offset)
     coro.yield()
     let rcvd = coro.completion_res
     if rcvd < 0 : throw .read
@@ -232,13 +247,13 @@ fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
 
     #elif OS == "win"
     let ov = overlap()
-    ov.buflen = amount
+    ov.buflen = chunk
     ov.buf = buf
     let position = win_position(fd, offset)
     ov.base.sys.Offset = (position & 0xFFFFFFFF).to(u32)
     ov.base.sys.OffsetHigh = (position >> 32).to(u32)
 
-    let ok = ext.ReadFile(fd, buf, amount.to(u32), null, ov.@cast(ptr))
+    let ok = ext.ReadFile(fd, buf, chunk.to(u32), null, ov.@cast(ptr))
     if ok == 0 {
         let error = ext.GetLastError()
         if error != ext.ERROR_IO_PENDING {
@@ -298,12 +313,18 @@ fn read_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
     return write_bytes(fd, data.data, data.length, offset ?? uint.$max) !>
 }
 fn write_bytes_sync(fd: Fd, buf: ptr, amount: uint) uint !IoError {
+    let chunk = clamp_io_u32(amount)
     while true {
         @unsafe
-        let sent = ext.write(fd.to(i32), buf, amount.to(u32))
+        gc.unlock()
+        let sent = ext.write(fd.to(i32), buf, chunk)
+        #if OS != "win"
+        let err = sent < 0 ? ext.get_errno() : 0
+        #end
+        gc.lock()
         if sent >= 0 : return sent.to(uint)
         #if OS != "win"
-        if ext.get_errno() == ext.EINTR : continue
+        if err == ext.EINTR : continue
         #end
         throw .write
     }
@@ -381,36 +402,47 @@ fn is_gone(event: PollEvent) bool {
 // Whether `fd` can be read (or written) without waiting; an error or a hang-up counts
 fn ready_now(fd: Fd, read: bool) bool {
     let entry = ext.libc_pollfd { fd: fd, events: (read ? ext.POLLIN : ext.POLLOUT).to(i16), revents: 0 }
-    return ext.poll(@ref(entry), 1, 0) != 0
+    while true {
+        let res = ext.poll(@ref(entry), 1, 0)
+        if res < 0 && ext.get_errno() == ext.EINTR : continue
+        return res > 0
+    }
 }
-#end
-#if URING
+
 fn write_bytes_blocking(fd: Fd, buf: ptr, amount: uint, offset: uint) uint !IoError {
+    let chunk = clamp_io_u32(amount)
     @unsafe
     while true {
-        let sent = offset == uint.$max ? ext.write(fd, buf, amount.to(u32)).to(int)
-            : ext.pwrite(fd, buf, amount.to(u32), offset.to(i64))
+        gc.unlock()
+        let sent = offset == uint.$max ? ext.write(fd, buf, chunk).to(int)
+            : ext.pwrite(fd, buf, chunk, offset.to(i64))
+        let err = sent < 0 ? ext.get_errno() : 0
+        gc.lock()
         if sent >= 0 : return sent.to(uint)
-        if ext.get_errno() != ext.EINTR : throw .write
+        if err != ext.EINTR : throw .write
     }
 }
 #end
 
 fn write_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint (uint.$max)) uint !IoError {
     let coro = coro.current_coro
+    let chunk = clamp_io_len(amount)
 
     #if OS == "linux"
     @unsafe
     if use_epoll_backend() {
+        if !isset(coro) : return write_bytes_blocking(fd, buf, amount, offset) !>
         while true {
-            let sent = offset == uint.$max ? ext.write(fd, buf, amount.to(u32)).to(int)
-                : ext.pwrite(fd, buf, amount.to(u32), offset.to(i64))
+            let sent = offset == uint.$max ? ext.write(fd, buf, chunk.to(u32)).to(int)
+                : ext.pwrite(fd, buf, chunk.to(u32), offset.to(i64))
             if sent >= 0 : return sent.to(uint)
             let error = ext.get_errno()
             if error == ext.EINTR : continue
             // A full pipe or socket in non-blocking mode
-            if error != ext.EAGAIN || !isset(coro) : throw .write
-            if is_gone(await_fd(fd, false, true)) : throw .closed
+            if error != ext.EAGAIN : throw .write
+            let ev = await_fd(fd, false, true)
+            if is_gone(ev) : throw .closed
+            if (ev & ext.POLLERR) != 0 : throw .write
         }
         return 0
     }
@@ -418,7 +450,7 @@ fn write_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint (uint.$max)) uint !I
     if !isset(coro) : return write_bytes_blocking(fd, buf, amount, offset) !>
     // Without an entry the write blocks the thread instead of failing, like a read
     let sqe = sqe(coro) ! return write_bytes_blocking(fd, buf, amount, offset) !>
-    io_uring_prep_write(sqe, fd, buf, amount.to(u32), offset)
+    io_uring_prep_write(sqe, fd, buf, chunk.to(u32), offset)
     coro.yield()
     let sent = coro.completion_res
     if sent < 0 : throw .write
@@ -440,25 +472,31 @@ fn write_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint (uint.$max)) uint !I
         if event == 0 : throw .os
         ov.hEvent = event | 1
         let transferred: u32 = 0
-        let ok = ext.WriteFile(fd, buf, amount.to(u32), null, @ref(ov))
-        if ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING {
-            ext.CloseHandle(event)
-            throw .write
+        gc.unlock()
+        let ok = ext.WriteFile(fd, buf, chunk.to(u32), null, @ref(ov))
+        let err: u32 = 0
+        if ok == 0 {
+            err = ext.GetLastError()
+            if err == ext.ERROR_IO_PENDING {
+                ok = ext.GetOverlappedResult(fd, @ref(ov), @ref(transferred), 1)
+            }
+        } else {
+            ok = ext.GetOverlappedResult(fd, @ref(ov), @ref(transferred), 1)
         }
-        ok = ext.GetOverlappedResult(fd, @ref(ov), @ref(transferred), 1)
+        gc.lock()
         ext.CloseHandle(event)
         if ok == 0 : throw .write
         win_advance(fd, offset, transferred)
         return transferred
     }
     let ov = overlap()
-    ov.buflen = amount
+    ov.buflen = chunk
     ov.buf = buf
     let position = win_position(fd, offset)
     ov.base.sys.Offset = (position & 0xFFFFFFFF).to(u32)
     ov.base.sys.OffsetHigh = (position >> 32).to(u32)
 
-    let ok = ext.WriteFile(fd, buf, amount.to(u32), null, ov.@cast(ptr))
+    let ok = ext.WriteFile(fd, buf, chunk.to(u32), null, ov.@cast(ptr))
     if ok == 0 && ext.GetLastError() != ext.ERROR_IO_PENDING {
         ov.base.in_use = false
         throw .write
@@ -477,10 +515,19 @@ fn write_bytes(fd: Fd, buf: ptr, amount: uint, offset: uint (uint.$max)) uint !I
     #elif OS == "macos"
     @unsafe
     while true {
-        let sent = offset == uint.$max ? ext.write(fd, buf, amount.to(u32))
-            : ext.pwrite(fd, buf, amount.to(u32), offset.to(i64))
+        gc.unlock()
+        let sent = offset == uint.$max ? ext.write(fd, buf, chunk.to(u32))
+            : ext.pwrite(fd, buf, chunk.to(u32), offset.to(i64))
+        let error = sent < 0 ? ext.get_errno() : 0
+        gc.lock()
         if sent >= 0 : return sent.to(uint)
-        if ext.get_errno() != ext.EINTR : throw .write
+        if error == ext.EINTR : continue
+        if error == ext.EAGAIN && isset(coro) {
+            let ev = await_fd(fd, false, true)
+            if !ev.is_writable() : throw .write
+            continue
+        }
+        throw .write
     }
 
     #else
@@ -545,8 +592,11 @@ fn cancel_kqueue_wait_events(kq: i32, current: coro.Coro) {
     if read : events = events | ext.POLLIN | ext.POLLRDHUP
     if write : events = events | ext.POLLOUT
     io_uring_prep_poll_add(sqe, fd, events)
+    let udata = sqe.user_data
     link_timeout(coro, sqe, timeout_ms) ! return ext.POLLERR
+    coro.uring_wait_udata = udata
     coro.yield()
+    coro.uring_wait_udata = 0
     return coro.poll_event
     #else
     return ext.POLLERR

@@ -1,51 +1,64 @@
 use core
 use time
 
-struct ReaderWaiter {
-    waker: Waker
-    // True for a committed `recv()` waiter; false for a `select` watcher
-    committed: bool
+struct TicketSlot {
+    ticket: ?WaitTicket (null)
 }
 
 class ChannelState[T] {
     items: Deque[T] (.{})
     closed: bool (false)
-    readers: Deque[ReaderWaiter] (.{})
-    writers: Deque[Waker] (.{})
-    // Rendezvous only: per queued value, the waker of the sender waiting until it is taken
-    handoff: Deque[?Waker] (.{})
+    // Committed `recv()` waiters and `select` watchers kept separate for O(1) `pop_committed_reader`,
+    // ordered by `waiter_seq` so `pop_reader()` preserves exact FIFO order between both.
+    readers: WaitQueue (.{})
+    watchers: WaitQueue (.{})
+    writers: WaitQueue (.{})
+    waiter_seq: uint (0)
+    // Rendezvous only: per queued value, the ticket of the sender waiting until it is taken
+    handoff: Deque[?WaitTicket] (.{})
+    pending_handoffs: uint (0)
+
+    fn push_reader(waker: Waker, committed: bool) WaitTicket {
+        let seq = this.waiter_seq++
+        return committed ? this.readers.push(waker, seq) : this.watchers.push(waker, seq)
+    }
 
     fn pop_reader() ?Waker {
-        let r = this.readers.pop_front() ! return null
-        return r.waker
+        while true {
+            let rseq = this.readers.peek_seq()
+            let wseq = this.watchers.peek_seq()
+            if isset(rseq) && (!isset(wseq) || rseq <= wseq) {
+                let w = this.readers.pop()
+                if isset(w) : return w
+                continue
+            }
+            if isset(wseq) {
+                let w = this.watchers.pop()
+                if isset(w) : return w
+                continue
+            }
+            return null
+        }
+        return null
     }
 
     fn pop_committed_reader() ?Waker {
-        let count = this.readers.length
-        let found: ?Waker = null
-        each 0 .. count {
-            let r = this.readers.pop_front() ! break
-            if !isset(found) && r.committed {
-                found = r.waker
-                continue
-            }
-            this.readers.push_back(r)
-        }
-        return found
+        return this.readers.pop()
     }
 
-    fn remove_reader(waker: Waker) bool {
-        let count = this.readers.length
-        let found = false
-        each 0 .. count {
-            let r = this.readers.pop_front() ! break
-            if !found && r.waker == waker {
-                found = true
-                continue
-            }
-            this.readers.push_back(r)
+    fn trim_handoff() {
+        while this.handoff.length > 0 {
+            let front = this.handoff.peek_front() ! break
+            if !isset(front) || front.is_active() : break
+            this.handoff.pop_front() _
+            this.items.pop_front() _
         }
-        return found
+        while this.handoff.length > 0 {
+            let back = this.handoff.peek_back() ! break
+            if !isset(back) || back.is_active() : break
+            this.handoff.pop_back() _
+            this.items.pop_back() _
+        }
     }
 }
 
@@ -78,7 +91,7 @@ class ChannelState[T] {
 
     /// The number of values currently queued; on a rendezvous channel, those of waiting senders.
     + get length: uint {
-        lock this.state as s : return s.items.length
+        lock this.state as s : return this.capacity == 0 ? s.pending_handoffs : s.items.length
     }
 
     /// Returns true once `close` was called.
@@ -118,6 +131,7 @@ class ChannelState[T] {
             reader = null
             sent = false
             let closed = false
+            let ticket: ?WaitTicket = null
             lock this.state as s {
                 if s.closed {
                     closed = true
@@ -126,7 +140,7 @@ class ChannelState[T] {
                     reader = s.pop_reader()
                     sent = true
                 } else {
-                    s.writers.push_back(waker)
+                    ticket = s.writers.push(waker)
                 }
             }
             if closed {
@@ -139,12 +153,12 @@ class ChannelState[T] {
                 return
             }
             let woken = waker_wait_until(waker, deadline, cancel) ! {
-                let removed = this.forget(waker, false)
+                let removed = isset(ticket) && ticket.cancel()
                 release_waker(waker)
                 if !removed : this.pass_on(false)
                 throw E
             }
-            if !woken : this.forget(waker, false)
+            if !woken && isset(ticket) : ticket.cancel()
         }
     }
 
@@ -162,6 +176,7 @@ class ChannelState[T] {
                 if isset(reader) {
                     s.items.push_back(value)
                     s.handoff.push_back(null)
+                    s.pending_handoffs++
                     sent = true
                 }
             } else if s.items.length < this.capacity {
@@ -180,12 +195,14 @@ class ChannelState[T] {
         let deadline = time.deadline_ms(timeout_ms)
         let reader: ?Waker = null
         let closed = false
+        let ticket = WaitTicket { waker: waker }
         lock this.state as s {
             if s.closed {
                 closed = true
             } else {
                 s.items.push_back(value)
-                s.handoff.push_back(waker)
+                s.handoff.push_back(ticket)
+                s.pending_handoffs++
                 reader = s.pop_reader()
             }
         }
@@ -195,20 +212,15 @@ class ChannelState[T] {
         }
         if isset(reader) : reader.wake()
         while true {
-            let taken = false
-            lock this.state as s {
-                taken = !s.handoff.contains(waker)
-                closed = s.closed
-            }
-            if taken : break
-            if closed {
+            if ticket.is_popped() : break
+            if this.is_closed() {
                 // Taken in the meantime: the send succeeded
-                if !this.withdraw(waker) : break
+                if !this.withdraw(ticket) : break
                 release_waker(waker)
                 throw .closed
             }
             waker_wait_until(waker, deadline, cancel) ! {
-                if !this.withdraw(waker) : break
+                if !this.withdraw(ticket) : break
                 release_waker(waker)
                 throw E
             }
@@ -217,22 +229,18 @@ class ChannelState[T] {
     }
 
     // Takes back the value of a rendezvous sender; false when a receiver already took it
-    fn withdraw(waker: Waker) bool @threadsafe {
-        let found = false
+    fn withdraw(ticket: WaitTicket) bool @threadsafe {
         lock this.state as s {
-            let count = s.handoff.length
-            each 0 .. count {
-                let item = s.items.pop_front() ! break
-                let sender = s.handoff.pop_front() ! break
-                if !found && sender == waker {
-                    found = true
-                    continue
-                }
-                s.items.push_back(item)
-                s.handoff.push_back(sender)
+            if !ticket.cancel() : return false
+            if s.pending_handoffs > 0 : s.pending_handoffs--
+            if s.pending_handoffs == 0 {
+                s.items.clear()
+                s.handoff.clear()
+            } else {
+                s.trim_handoff()
             }
+            return true
         }
-        return found
     }
 
     /// Returns the next value, waiting for one.
@@ -246,18 +254,20 @@ class ChannelState[T] {
             let waker = take_waker()
             let deadline = time.deadline_ms(timeout_ms)
             while true {
-                let value = this.try_recv_locked(waker) ! {
+                let slot = TicketSlot {}
+                let value = this.try_recv_locked(waker, &slot) ! {
                     if E != .empty {
                         release_waker(waker)
                         throw E
                     }
+                    let ticket = slot.ticket
                     let woken = waker_wait_until(waker, deadline, cancel) ! {
-                        let removed = this.forget(waker, true)
+                        let removed = isset(ticket) && ticket.cancel()
                         release_waker(waker)
                         if !removed : this.pass_on(true)
                         throw E
                     }
-                    if !woken : this.forget(waker, true)
+                    if !woken && isset(ticket) : ticket.cancel()
                     continue
                 }
                 release_waker(waker)
@@ -275,22 +285,38 @@ class ChannelState[T] {
         return this.try_recv_locked(null) !>
     }
 
-    fn try_recv_locked(waker: ?Waker) T !SyncError @threadsafe {
+    fn try_recv_locked(waker: ?Waker, out_ticket: ?local mut &TicketSlot (null)) T !SyncError @threadsafe {
         let writer: ?Waker = null
         let closed = false
         let received = false
         let result: ?T = null
         lock this.state as s {
-            if s.items.length > 0 {
+            if this.capacity == 0 {
+                while s.items.length > 0 {
+                    let item = s.items.pop_front() ! break
+                    let sender = s.handoff.pop_front() !? null
+                    if isset(sender) {
+                        if !atomic_cas(sender.state, TICKET_ACTIVE, TICKET_POPPED) : continue
+                        writer = sender.waker
+                    }
+                    if s.pending_handoffs > 0 : s.pending_handoffs--
+                    result = item
+                    received = true
+                    break
+                }
+            } else if s.items.length > 0 {
                 let item = s.items.pop_front() ! panic("Channel queue became empty under lock")
                 result = item
                 received = true
-                if this.capacity == 0 : writer = s.handoff.pop_front() !? null
-                else : writer = s.writers.pop_front() !? null
-            } else if s.closed {
-                closed = true
-            } else if isset(waker) {
-                s.readers.push_back(ReaderWaiter { waker: waker, committed: true })
+                writer = s.writers.pop()
+            }
+            if !received {
+                if s.closed {
+                    closed = true
+                } else if isset(waker) {
+                    let t = s.push_reader(waker, true)
+                    if isset(out_ticket) : out_ticket.ticket = t
+                }
             }
         }
         if isset(writer) : writer.wake()
@@ -313,24 +339,29 @@ class ChannelState[T] {
         lock this.state as s {
             if s.closed : return
             s.closed = true
-            if s.readers.length > 0 {
-                let all_readers = Array[Waker].new(s.readers.length)
-                while s.readers.length > 0 {
-                    let r = s.readers.pop_front() ! break
-                    all_readers.append(r.waker)
+            let rcount = s.readers.len() + s.watchers.len()
+            if rcount > 0 {
+                let all_readers = Array[Waker].new(rcount)
+                while true {
+                    let w = s.readers.pop() ?! break
+                    all_readers.append(w)
+                }
+                while true {
+                    let w = s.watchers.pop() ?! break
+                    all_readers.append(w)
                 }
                 readers = all_readers
             }
-            let wake_count = s.writers.length + s.handoff.length
+            let wake_count = s.writers.len() + s.handoff.length
             if wake_count > 0 {
                 let wake = Array[Waker].new(wake_count)
-                while s.writers.length > 0 {
-                    let w = s.writers.pop_front() ! break
+                while true {
+                    let w = s.writers.pop() ?! break
                     wake.append(w)
                 }
                 // Rendezvous senders take their values back
                 each s.handoff as sender {
-                    if isset(sender) : wake.append(sender)
+                    if isset(sender) && sender.is_active() : wake.append(sender.waker)
                 }
                 writers = wake
             }
@@ -347,27 +378,28 @@ class ChannelState[T] {
     + fn selectable() Selectable $auto @threadsafe {
         let channel = this.@cast(SELF)
         return Selectable {
-            watch: fn(waker: Waker) bool { return channel.watch_reader(waker) }
-            forget: fn(waker: Waker) { channel.forget_watch(waker) }
+            watch: fn(waker: Waker) ?WaitTicket { return channel.watch_reader(waker) }
+            forget: fn(ticket: WaitTicket) { channel.forget_watch(ticket) }
         }
     }
 
-    // Registers `waker` as a waiting receiver; true instead when a receive would not wait
-    fn watch_reader(waker: Waker) bool @threadsafe {
+    // Registers `waker` as a waiting receiver; returns null when a receive would not wait
+    fn watch_reader(waker: Waker) ?WaitTicket @threadsafe {
         lock this.state as s {
-            if s.items.length > 0 || s.closed : return true
-            s.readers.push_back(ReaderWaiter { waker: waker, committed: false })
+            let has_items = this.capacity == 0 ? s.pending_handoffs > 0 : s.items.length > 0
+            if has_items || s.closed : return null
+            return s.push_reader(waker, false)
         }
-        return false
     }
 
-    // Unregisters a `select` waker. A sender that woke it expected a receive: when the value
+    // Unregisters a `select` ticket. A sender that woke it expected a receive: when the value
     // is still there, the wake goes to the next waiting receiver instead.
-    fn forget_watch(waker: Waker) @threadsafe {
+    fn forget_watch(ticket: WaitTicket) @threadsafe {
+        if ticket.cancel() : return
         let next: ?Waker = null
         lock this.state as s {
-            let removed = s.remove_reader(waker)
-            if !removed && s.items.length > 0 : next = s.pop_reader()
+            let has_items = this.capacity == 0 ? s.pending_handoffs > 0 : s.items.length > 0
+            if has_items : next = s.pop_reader()
         }
         if isset(next) : next.wake()
     }
@@ -377,17 +409,11 @@ class ChannelState[T] {
     fn pass_on(reader: bool) @threadsafe {
         let next: ?Waker = null
         lock this.state as s {
-            if reader && s.items.length > 0 : next = s.pop_reader()
-            if !reader && s.items.length < this.capacity : next = s.writers.pop_front() !? null
+            let has_items = this.capacity == 0 ? s.pending_handoffs > 0 : s.items.length > 0
+            if reader && has_items : next = s.pop_reader()
+            if !reader && s.items.length < this.capacity : next = s.writers.pop()
         }
         if isset(next) : next.wake()
-    }
-
-    fn forget(waker: Waker, reader: bool) bool @threadsafe {
-        lock this.state as s {
-            if reader : return s.remove_reader(waker)
-            return deque_remove_waker(s.writers, waker)
-        }
     }
 
     // `each channel as value` receives until the channel is closed

@@ -5,6 +5,7 @@ use core
 use time
 use crypto
 use coro
+use sync
 #if OS != "win"
 use ext
 #end
@@ -13,6 +14,15 @@ global ca_paths: ?Array[String]
 shared default_client_ctx_lock: core.SyncMutex (core.SyncMutex.new())
 shared default_tls_client_ctx: uint (0)
 shared default_quic_client_ctx: uint (0)
+
+fn has_nul_byte(s: local &[u8]) bool {
+    let i: uint = 0
+    while i < s.length {
+        if s[i] == 0 : return true
+        i++
+    }
+    return false
+}
 
 fn create_client_ctx(quic: bool) SSL_CTX {
     @unsafe
@@ -83,12 +93,17 @@ fn get_default_client_ctx(quic: bool) SSL_CTX {
         cipher_suites: ?String (null)
     ) atomic SELF !NetError {
         @unsafe
+        if has_nul_byte(certificate_file) || has_nul_byte(private_key_file)
+            || (isset(cipher_list) && has_nul_byte(cipher_list))
+            || (isset(cipher_suites) && has_nul_byte(cipher_suites)) {
+            throw .ssl
+        }
         let ctx = SSL_CTX_new(TLS_server_method()) ?! throw .ssl
         if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_version.to(int), null) != 1 {
             SSL_CTX_free(ctx)
             throw .ssl
         }
-        if SSL_CTX_use_certificate_file(ctx, certificate_file.data_cstring, SSL_FILETYPE_PEM) != 1
+        if SSL_CTX_use_certificate_chain_file(ctx, certificate_file.data_cstring) != 1
             || SSL_CTX_use_PrivateKey_file(ctx, private_key_file.data_cstring, SSL_FILETYPE_PEM) != 1
             || SSL_CTX_check_private_key(ctx) != 1 {
             SSL_CTX_free(ctx)
@@ -148,6 +163,7 @@ fn get_default_client_ctx(quic: bool) SSL_CTX {
 
 fn ssl_ctx_set_client_ca(ctx: SSL_CTX, ca_file: String, required: bool) !NetError {
     @unsafe
+    if has_nul_byte(ca_file) : throw .ssl
     // The name list last: once loaded, nothing fails before the context owns it
     if SSL_CTX_load_verify_locations(ctx, ca_file.data_cstring, null) != 1 {
         ERR_clear_error()
@@ -229,6 +245,7 @@ fn x509_subject(cert: X509) ?String {
     - is_quic: bool (false)
     - closed: bool (false)
     - write_blocked: bool (false)
+    - write_waiter: ?sync.Waker (null)
     poll_owner: uint (0)
     stream: bool (false)
     tls13: ?Tls13 (null)
@@ -310,6 +327,8 @@ fn x509_subject(cert: X509) ?String {
     /// certificates loaded before stay trusted. On Windows a UNC path (`\\server\share`) is
     /// refused. Throws `ssl` when OpenSSL rejects the file or the directory.
     + fn set_ca_cert(path: ?String) !NetError {
+        if this.ssl_freed : throw .ssl
+        if isset(path) && has_nul_byte(path) : throw .ssl
         #if OS == "win"
         if isset(path) && path.starts_with("\\\\") : throw .ssl
         #end
@@ -323,6 +342,8 @@ fn x509_subject(cert: X509) ?String {
     /// stays trusted. On Windows a UNC path is refused. Throws `ssl` when OpenSSL rejects the
     /// directory or the file.
     + fn set_ca_cert_dir(dir: ?String) !NetError {
+        if this.ssl_freed : throw .ssl
+        if isset(dir) && has_nul_byte(dir) : throw .ssl
         #if OS == "win"
         if isset(dir) && dir.starts_with("\\\\") : throw .ssl
         #end
@@ -332,6 +353,7 @@ fn x509_subject(cert: X509) ?String {
     // Loads the stored CA file and directory together
     fn load_ca_locations() !NetError {
         @unsafe
+        if this.ssl_freed : throw .ssl
         let file = this.cert_file
         let dir = this.cert_dir
         if !isset(file) && !isset(dir) : return
@@ -356,6 +378,7 @@ fn x509_subject(cert: X509) ?String {
     /// the name or address.
     + fn set_host(host: local &[u8]) !NetError {
         @unsafe
+        if this.ssl_freed || has_nul_byte(host) : throw .ssl
         SocketAddress.parse(host) -> address {
             // A certificate names the address without its zone (`%eth0`)
             address.scope_id = 0
@@ -393,6 +416,10 @@ fn x509_subject(cert: X509) ?String {
     /// the certificate.
     + fn set_certificate(certificate_file: String, private_key_file: String, password: ?String (null)) !NetError {
         @unsafe
+        if this.ssl_freed || has_nul_byte(certificate_file) || has_nul_byte(private_key_file)
+            || (isset(password) && has_nul_byte(password)) {
+            throw .ssl
+        }
         // A password is always given, so OpenSSL never asks for one on the terminal
         // The buffer is read by the key loading below, before the thread converts 8 more strings
         let pass = password ?? ""
@@ -409,18 +436,21 @@ fn x509_subject(cert: X509) ?String {
 
     /// Turns verification of the peer certificate on or off for this session.
     + fn set_verify(enabled: bool) {
+        if this.ssl_freed : return
         @unsafe
         SSL_set_verify(this.ssl, enabled ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, null)
     }
 
     /// Sets the lowest TLS version this session accepts; throws `ssl` when OpenSSL rejects it.
     + fn set_min_version(version: TlsVersion) !NetError {
+        if this.ssl_freed : throw .ssl
         @unsafe
         if SSL_ctrl(this.ssl, SSL_CTRL_SET_MIN_PROTO_VERSION, version.to(int), null) != 1 : throw .ssl
     }
 
     /// Sets the highest TLS version this session accepts; throws `ssl` when OpenSSL rejects it.
     + fn set_max_version(version: TlsVersion) !NetError {
+        if this.ssl_freed : throw .ssl
         @unsafe
         if SSL_ctrl(this.ssl, SSL_CTRL_SET_MAX_PROTO_VERSION, version.to(int), null) != 1 : throw .ssl
     }
@@ -430,6 +460,7 @@ fn x509_subject(cert: X509) ?String {
     /// Throws `ssl` when no cipher in it is usable.
     + fn set_cipher_list(ciphers: local &[u8]) !NetError {
         @unsafe
+        if this.ssl_freed || has_nul_byte(ciphers) : throw .ssl
         if ciphers.length < 512 {
             let cbuf: [u8 x 512] = @undefined
             mem.copy_bytes(ciphers.data, @ref(cbuf), ciphers.length)
@@ -445,6 +476,7 @@ fn x509_subject(cert: X509) ?String {
     /// Throws `ssl` when OpenSSL rejects them.
     + fn set_cipher_suites(ciphers: local &[u8]) !NetError {
         @unsafe
+        if this.ssl_freed || has_nul_byte(ciphers) : throw .ssl
         if ciphers.length < 512 {
             let cbuf: [u8 x 512] = @undefined
             mem.copy_bytes(ciphers.data, @ref(cbuf), ciphers.length)
@@ -460,6 +492,7 @@ fn x509_subject(cert: X509) ?String {
     /// Throws `ssl` when the list is empty, a name is empty or longer than 255 bytes, or
     /// OpenSSL rejects it.
     + fn set_alpn(protocols: Array[String]) !NetError {
+        if this.ssl_freed : throw .ssl
         @unsafe
         let encoded = ByteBuffer.new()
         each protocols as protocol {
@@ -599,6 +632,16 @@ fn x509_subject(cert: X509) ?String {
     // Its socket is going away: waits in progress end before they touch the number again
     fn mark_closed() {
         this.closed = true
+        this.clear_write_blocked()
+    }
+
+    fn clear_write_blocked() {
+        this.write_blocked = false
+        let w = this.write_waiter
+        if isset(w) {
+            this.write_waiter = null
+            w.wake()
+        }
     }
 
     fn await_io(fd: Fd, read: bool, write: bool, timeout_ms: uint) io.PollEvent {
@@ -645,10 +688,12 @@ fn x509_subject(cert: X509) ?String {
         this.flush_bio_to_socket(wbio, this.fd, tx_buf, timeout_ms, time.mono_ms(), this.owner()) !>
     }
 
-    fn maybe_finish_mem_bio(timeout_ms: uint) !NetError {
+    fn maybe_finish_mem_bio(timeout_ms: uint, nonblocking: bool (false)) !NetError {
         @unsafe
         let rbio = this.mem_rbio ?! return
         if BIO_ctrl_pending(rbio) > 0 : return
+        let wbio = this.mem_wbio
+        if nonblocking && isset(wbio) && BIO_ctrl_pending(wbio) > 0 : return
         this.flush_mem_wbio(timeout_ms) !>
         if SSL_set_fd(this.ssl, this.fd.to(i32)) != 1 : throw .ssl
         SSL_ctrl(this.ssl, SSL_CTRL_SET_READ_AHEAD, 1, null)
@@ -786,6 +831,7 @@ fn x509_subject(cert: X509) ?String {
 
     fn handshake(fd: Fd, timeout_ms: uint, server: bool, already_nonblocking: bool (false)) !NetError {
         @unsafe
+        if this.ssl_freed : throw .ssl
         #if OS == "linux"
         core.signal_ignore(13)
         #end
@@ -899,19 +945,20 @@ fn x509_subject(cert: X509) ?String {
         } else if ev.is_closed() || !ev.is_writable() : throw .io(.closed)
     }
 
-    fn read_mem_rbio(buf: local mut &[u8], timeout_ms: uint, ignore_finish_err: bool) ?uint !NetError {
+    fn read_mem_rbio(buf: local mut &[u8], timeout_ms: uint, nonblocking: bool) ?uint !NetError {
         @unsafe
         ERR_clear_error()
         let rcvd = SSL_read(this.ssl, buf.data, buf.length)
         if rcvd > 0 {
-            if ignore_finish_err : this.maybe_finish_mem_bio(timeout_ms) ! {}
+            if nonblocking : this.maybe_finish_mem_bio(0, true) ! {}
             else : this.maybe_finish_mem_bio(timeout_ms) !>
             return rcvd.to(uint)
         }
         let err = SSL_get_error(this.ssl, rcvd)
         if err == ERROR.ZERO_RETURN : return 0
         if err == ERROR.WANT_READ {
-            this.maybe_finish_mem_bio(timeout_ms) !>
+            if nonblocking : this.maybe_finish_mem_bio(0, true) ! {}
+            else : this.maybe_finish_mem_bio(timeout_ms) !>
             return null
         }
         this.record_io_error("read", err)
@@ -950,12 +997,12 @@ fn x509_subject(cert: X509) ?String {
             if wbytes <= 0 {
                 let err = SSL_get_error(this.ssl, wbytes);
                 if err == ERROR.WANT_READ || err == ERROR.WANT_WRITE {
-                    this.write_blocked = err == ERROR.WANT_WRITE
+                    this.write_blocked = true
                     this.await_want(this.fd, err, timeout_ms, true) ! {
-                        this.write_blocked = false
+                        this.clear_write_blocked()
                         throw E
                     }
-                    this.write_blocked = false
+                    this.clear_write_blocked()
                     continue
                 }
                 this.record_io_error("write", err)
@@ -977,6 +1024,7 @@ fn x509_subject(cert: X509) ?String {
         if isset(this.mem_rbio) {
             let r = this.read_mem_rbio(buf, 0, true) !>
             if isset(r) : return r
+            if isset(this.mem_rbio) : return null
         }
         if this.write_blocked : return null
         ERR_clear_error()
@@ -1020,10 +1068,16 @@ fn x509_subject(cert: X509) ?String {
         while true {
             // OpenSSL requires retrying a blocked write before any other I/O.
             if this.write_blocked {
-                let waiting = time.mono_ms()
+                let deadline = timeout_ms > 0 ? time.deadline_ms(timeout_ms) : 0
                 while this.write_blocked {
-                    if timeout_ms > 0 && time.mono_ms() - waiting >= timeout_ms : throw .io(.timeout)
-                    time.sleep_ms(1)
+                    let rem: uint = 0
+                    if deadline > 0 {
+                        rem = net_remaining_ms(deadline)
+                        if rem == 0 : throw .io(.timeout)
+                    }
+                    let w = this.write_waiter ?? (sync.Waker.new() ! throw .io(.os))
+                    this.write_waiter = w
+                    w.wait(rem)
                     if this.closed : throw .io(.closed)
                 }
             }

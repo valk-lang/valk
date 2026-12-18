@@ -94,6 +94,9 @@ class H2ClientConnection {
     write_busy: bool (false)
     write_waiters: Deque[sync.Waker] (.new())
     window_waiters: Deque[sync.Waker] (.new())
+    ctrl_queue: Deque[String] (.new())
+    ctrl_waker: ?sync.Waker (null)
+    ctrl_started: bool (false)
 
     static fn open(con: net.TcpConnection, idle_timeout_ms: uint, write_timeout_ms: uint) SELF !HttpError {
         let conn = SELF {
@@ -160,6 +163,37 @@ class H2ClientConnection {
         this.lock_write()
         defer this.unlock_write()
         this.write_bytes_unlocked(data, timeout_ms) !>
+    }
+
+    fn enqueue_ctrl(data: local &[u8]) {
+        if this.closed : return
+        if this.ctrl_queue.length >= 256 {
+            this.close()
+            return
+        }
+        this.ctrl_queue.push_back(data.to_string())
+        if !this.ctrl_started {
+            this.ctrl_started = true
+            let w = sync.Waker.new() ! {
+                this.close()
+                return
+            }
+            this.ctrl_waker = w
+            co this.ctrl_writer_loop(w)
+        }
+        let w = this.ctrl_waker
+        if isset(w) : w.wake()
+    }
+
+    fn ctrl_writer_loop(waker: sync.Waker) {
+        while !this.closed {
+            let frame = this.ctrl_queue.pop_front() ! {
+                waker.wait(500)
+                continue
+            }
+            this.write_bytes(frame, this.write_timeout_ms) ! break
+        }
+        this.ctrl_queue.clear()
     }
 
     fn write_frame_raw(kind: u8, flags: u8, stream_id: u32, payload: local &[u8], timeout_ms: uint) !HttpError {
@@ -334,7 +368,7 @@ class H2ClientConnection {
                 }
             }
             let ack: [u8 x 9] = { 0, 0, 0, H2_SETTINGS, 1, 0, 0, 0, 0 }
-            this.write_bytes(&ack, this.write_timeout_ms) ! {}
+            this.enqueue_ctrl(&ack)
             return
         }
 
@@ -346,7 +380,7 @@ class H2ClientConnection {
                 pong[9 + pi] = payload.byte(pi)
                 pi++
             }
-            this.write_bytes(&pong, this.write_timeout_ms) ! {}
+            this.enqueue_ctrl(&pong)
             return
         }
 
@@ -547,7 +581,7 @@ class H2ClientConnection {
             (stream_id >> 24).to(u8), (stream_id >> 16).to(u8), (stream_id >> 8).to(u8), stream_id.to(u8),
             (value >> 24).to(u8), (value >> 16).to(u8), (value >> 8).to(u8), value.to(u8)
         }
-        this.write_bytes(&buf, this.write_timeout_ms) ! {}
+        this.enqueue_ctrl(&buf)
     }
 
     fn maybe_send_conn_window_update() {
@@ -581,6 +615,8 @@ class H2ClientConnection {
     fn close() {
         if this.closed : return
         this.closed = true
+        let cw = this.ctrl_waker
+        if isset(cw) : cw.wake()
         this.fail_all(H2_FAIL_CLOSED, false)
         this.con.close() ! core.cleanup_warning("Failed to close HTTP/2 connection", __FILE__, __LINE__)
     }
@@ -704,12 +740,14 @@ class H2ClientConnection {
             while !this.closed && !st.done && (this.send_window <= 0 || st.send_window <= 0) {
                 let wait_ms = ClientRequest.remaining_timeout(deadline_ms, write_timeout_ms) !>
                 let waiter = sync.Waker.new() ! throw .io(.write)
-                if this.send_window <= 0 {
+                let on_conn = this.send_window <= 0
+                if on_conn {
                     this.window_waiters.push_back(waiter)
                 } else {
                     st.send_window_waiters.push_back(waiter)
                 }
                 if !waiter.wait(wait_ms) {
+                    h2_remove_waker(on_conn ? this.window_waiters : st.send_window_waiters, waiter)
                     if this.send_window <= 0 || st.send_window <= 0 : throw .io(.timeout)
                 }
             }
@@ -732,6 +770,16 @@ class H2ClientConnection {
             this.write_frame_raw(H2_DATA, end_stream ? 1 : 0, st.id, body.view(pos, chunk), wt) !>
             pos += chunk
         }
+    }
+}
+
+fn h2_remove_waker(dq: Deque[sync.Waker], target: sync.Waker) {
+    let n = dq.length
+    let i: uint = 0
+    while i < n {
+        let w = dq.pop_front() ! break
+        if w != target : dq.push_back(w)
+        i++
     }
 }
 
@@ -832,6 +880,11 @@ fn h2_build_request_fields(method: String, target: url.Url, options: ?Options) A
     if isset(headers) {
         each headers as value, name {
             if h2_header_is_connection_specific(name) : continue
+            if name.equals_ignore_ascii_case("te") {
+                if !value.trim().equals_ignore_ascii_case("trailers") : continue
+                fields.append(HpackField { name: "te", value: "trailers" })
+                continue
+            }
             fields.append(HpackField { name: name.lower(), value: value })
         }
     }
@@ -839,21 +892,20 @@ fn h2_build_request_fields(method: String, target: url.Url, options: ?Options) A
 }
 
 fn h2_decompress_response(resp: ClientResponse, max_body_size: uint) !HttpError {
+    if resp.body.bytes == 0 : return
     let encoding = (resp.headers.get("content-encoding") !? "").trim()
     let is_gzip = encoding.equals_ignore_ascii_case("gzip")
     let is_zstd = !is_gzip && encoding.equals_ignore_ascii_case("zstd")
     if !is_gzip && !is_zstd : return
-    if resp.body.bytes > 0 {
-        if is_zstd {
-            resp.body = compress.unzstd(resp.body, max_body_size) ! {
-                if E == .too_large : throw .response_too_large
-                throw .invalid_response
-            }
-        } else {
-            resp.body = compress.gunzip(resp.body, max_body_size) ! {
-                if E == .too_large : throw .response_too_large
-                throw .invalid_response
-            }
+    if is_zstd {
+        resp.body = compress.unzstd(resp.body, max_body_size) ! {
+            if E == .too_large : throw .response_too_large
+            throw .invalid_response
+        }
+    } else {
+        resp.body = compress.gunzip(resp.body, max_body_size) ! {
+            if E == .too_large : throw .response_too_large
+            throw .invalid_response
         }
     }
     resp.headers.remove("content-encoding")

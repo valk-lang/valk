@@ -33,8 +33,11 @@ class H3ServerStream {
     req_target: String ("")
     req_body: ?ByteBuffer (null)
     req_body_len: uint (0)
+    body_reserved: uint (0)
     expected_length: ?uint (null)
     max_body_size: uint (0)
+    started_ms: uint (0)
+    last_read_ms: uint (0)
     got_headers: bool (false)
     got_trailers: bool (false)
     expect_continue: bool (false)
@@ -52,9 +55,19 @@ class H3ServerStream {
         if isset(w) : w.wake()
     }
 
+    fn release_body_room() $inline {
+        let r = this.body_reserved
+        if r == 0 : return
+        this.body_reserved = 0
+        let conn = this.conn
+        conn.buffered_body_bytes = conn.buffered_body_bytes > r ? conn.buffered_body_bytes - r : 0
+        conn.worker.give_body_room(r)
+    }
+
     fn release() {
         if this.closed : return
         this.closed = true
+        this.release_body_room()
         let w = this.write_waker
         if isset(w) : w.wake()
         let qst = this.qst
@@ -87,6 +100,7 @@ class H3ServerConn {
     bidi_streams: HashMap[u64, H3ServerStream] (.new(16))
     next_goaway_id: u64 (0)
     active_handlers: uint (0)
+    buffered_body_bytes: uint (0)
     last_activity_ms: uint (0)
     peer_cert_loaded: bool (false)
     client_subject: ?String (null)
@@ -129,6 +143,7 @@ class H3ServerConn {
         this.closed = true
         each this.bidi_streams as st, _ {
             st.cancelled = true
+            st.release_body_room()
             let w = st.write_waker
             if isset(w) : w.wake()
         }
@@ -147,12 +162,17 @@ class H3ServerConn {
         let i: uint = 0
         while i < ready.length && !this.closed {
             let qst = ready[i]
+            qst.in_rx_ready = false
             i++
             let sid = qst.id
             if (sid & 0x02) != 0 {
                 // Client unidirectional stream
                 let u = this.uni_streams.get(sid) !? null
                 if !isset(u) {
+                    if this.uni_streams.length >= 16 {
+                        this.qconn.release_stream(qst)
+                        continue
+                    }
                     let created = H3ServerUniStream { qst: qst }
                     this.uni_streams.set(sid, created)
                     u = created
@@ -182,6 +202,8 @@ class H3ServerConn {
                     }
                     if sid + 4 > this.next_goaway_id : this.next_goaway_id = sid + 4
                     let created = this.worker.take_h3_stream(this, qst)
+                    created.started_ms = now_ms
+                    created.last_read_ms = now_ms
                     // Fast path: complete single-packet request skips bidi_streams HashMap entirely!
                     if !qst.recv_fin && !qst.recv_reset {
                         qst.has_partial_app = true
@@ -203,6 +225,7 @@ class H3ServerConn {
                     continue
                 }
                 if !st.read_done && !st.cancelled {
+                    st.last_read_ms = now_ms
                     if qst.recv_buf.length > 0 : this.parse_request_frames(st)
                     if !this.closed && !st.cancelled && qst.recv_fin {
                         st.read_done = true
@@ -507,6 +530,17 @@ class H3ServerConn {
                     st.reset(H3_ERR_MESSAGE_ERROR)
                     return
                 }
+                let conn_body_limit = this.worker.server.max_buffered_body_size == 0 ? uint.$max : this.worker.server.max_buffered_body_size
+                if this.buffered_body_bytes > conn_body_limit || take > conn_body_limit - this.buffered_body_bytes {
+                    st.reset(H3_ERR_MESSAGE_ERROR)
+                    return
+                }
+                if !this.worker.take_body_room(take) {
+                    st.reset(H3_ERR_MESSAGE_ERROR)
+                    return
+                }
+                this.buffered_body_bytes += take
+                st.body_reserved += take
                 let bbuf = st.req_body ?? <{
                     let b = ByteBuffer.new(take < 1024 ? 1024 : take)
                     st.req_body = b
@@ -593,19 +627,56 @@ class H3ServerConn {
         return true
     }
 
+    fn finish_stream_cleanup(st: H3ServerStream) $inline {
+        this.active_handlers--
+        this.worker.total_active_handlers--
+        if !st.cancelled && !this.closed {
+            st.qst.finish_send()
+        }
+        if st.qst.has_partial_app {
+            st.qst.has_partial_app = false
+            this.bidi_streams.remove(st.qst.id)
+        }
+        st.release()
+        if !this.worker.in_dispatch : this.worker.wake()
+    }
+
+    fn complete_deferred(st: H3ServerStream, body: local &[u8], code: u16, content_type: String, headers: ?Headers, trailers: ?Headers, head: bool) {
+        if st.closed || st.cancelled || this.closed {
+            this.finish_stream_cleanup(st)
+            return
+        }
+        let resp = Response {
+            status: code,
+            body: body.to_string(),
+            content_type: content_type,
+            header_list: headers,
+            trailer_list: trailers,
+        }
+        let dummy_req = RequestView {
+            method: head ? "HEAD" : st.req_method,
+            path: st.req_target,
+            query_string: "",
+            body: "",
+            peer_address: net.SocketAddress {},
+        }
+        this.send_response(st, &dummy_req, resp, null, null, false) ! {
+            st.reset(H3_ERR_INTERNAL_ERROR)
+        }
+        this.finish_stream_cleanup(st)
+    }
+
+    fn cancel_deferred(st: H3ServerStream) {
+        if !st.closed && !st.cancelled && !this.closed {
+            st.reset(H3_ERR_REQUEST_CANCELLED)
+        }
+        this.finish_stream_cleanup(st)
+    }
+
     fn handle_stream(st: H3ServerStream) {
+        let deferred_out = false
         defer {
-            this.active_handlers--
-            this.worker.total_active_handlers--
-            if !st.cancelled && !this.closed {
-                st.qst.finish_send()
-            }
-            if st.qst.has_partial_app {
-                st.qst.has_partial_app = false
-                this.bidi_streams.remove(st.qst.id)
-            }
-            st.release()
-            if !this.worker.in_dispatch : this.worker.wake()
+            if !deferred_out : this.finish_stream_cleanup(st)
         }
         let fields = st.req_fields ?! return
         let method = st.req_method
@@ -617,6 +688,7 @@ class H3ServerConn {
         let rbody = st.req_body
         let body = isset(rbody) ? rbody.into_string() : ""
         st.req_body = null
+        if st.body_reserved != 0 : st.release_body_room()
 
         let server = this.worker.server
         let direct_handler = server.direct_handler
@@ -656,8 +728,15 @@ class H3ServerConn {
                 response = Response.empty(501)
             } else if isset(direct_handler) {
                 let rw = take_direct_rw()
+                rw.h3_conn = this
+                rw.h3_stream = st
+                rw.h2_head = method == "HEAD"
                 defer give_direct_rw(rw)
                 direct_handler(&req_view, rw)
+                if rw.deferred {
+                    deferred_out = true
+                    return
+                }
                 if st.cancelled || this.closed : return
                 response = rw.to_buffered_response()
                 if !isset(response) {
@@ -940,7 +1019,7 @@ fn h3_validate_request_headers(fields: Array[HpackField], st: H3ServerStream) bo
         }
     }
     if method.bytes == 0 || !response_header_name_is_safe(method) : return false
-    if isset(host) && authority.bytes > 0 && host != authority : return false
+    if isset(host) && authority.bytes > 0 && !host.equals_ignore_ascii_case(authority) : return false
     if method == "CONNECT" {
         if authority.bytes == 0 || scheme.bytes > 0 || path.bytes > 0 : return false
     } else {
@@ -958,6 +1037,12 @@ fn h3_validate_trailers(fields: Array[HpackField]) bool {
     each fields as f {
         if f.name.bytes == 0 || f.name[0] == ':' : return false
         if !h2_regular_field(f) : return false
+        let n = f.name
+        if n == "content-length" || n == "host" || n == "te"
+            || n == "transfer-encoding" || n == "connection"
+            || n == "keep-alive" || n == "proxy-connection" || n == "upgrade" {
+            return false
+        }
     }
     return true
 }
@@ -992,6 +1077,24 @@ class H3Worker {
         }
     }
 
+    fn take_body_room(bytes: uint) bool {
+        let limit = this.server.max_server_wide_body_size
+        if limit == 0 || bytes == 0 : return true
+        let counters = this.server.counters
+        let active = atomic(counters.active_body_size + bytes) + bytes
+        if active < bytes || active > limit {
+            atomic(counters.active_body_size - bytes)
+            return false
+        }
+        return true
+    }
+
+    fn give_body_room(bytes: uint) {
+        let limit = this.server.max_server_wide_body_size
+        if limit == 0 || bytes == 0 : return
+        atomic(this.server.counters.active_body_size - bytes)
+    }
+
     fn take_h3_stream(conn: H3ServerConn, qst: net.QuicStream) H3ServerStream {
         let st = this.h3_stream_pool.pop_last() !? null
         if isset(st) {
@@ -1006,8 +1109,11 @@ class H3Worker {
             st.req_target = ""
             st.req_body = null
             st.req_body_len = 0
+            st.body_reserved = 0
             st.expected_length = null
             st.max_body_size = 0
+            st.started_ms = 0
+            st.last_read_ms = 0
             st.got_headers = false
             st.got_trailers = false
             st.expect_continue = false
@@ -1105,7 +1211,7 @@ class H3Worker {
                 continue
             }
             let tms = this.watcher_timeout_ms
-            net.quic_await_fd(this.endpoint.fd, true, false, tms)
+            net.quic_await_fd(this.endpoint.fd, true, this.endpoint.tx_blocked, tms)
             this.watcher_armed = false
             this.waker.wake()
         }
@@ -1184,10 +1290,37 @@ class H3Worker {
             if do_sweep {
                 last_sweep_ms = now_ms
                 let idle_ms = this.server.idle_timeout_ms
+                let header_timeout = this.server.header_timeout_ms
+                let body_timeout = this.server.body_timeout_ms
                 ci = 0
                 while ci < this.conns.length {
                     let c = this.conns[ci]
                     let q = c.qconn
+                    if !c.closed && !q.closing && c.bidi_streams.length > 0 && (header_timeout > 0 || body_timeout > 0) {
+                        let timed_out: ?Array[u64] = null
+                        each c.bidi_streams as st, sid {
+                            if st.dispatched || st.cancelled : continue
+                            let expired = (!st.got_headers && header_timeout > 0 && now_ms > st.started_ms && now_ms - st.started_ms >= header_timeout)
+                                || (st.got_headers && body_timeout > 0 && now_ms > st.last_read_ms && now_ms - st.last_read_ms >= body_timeout)
+                            if expired {
+                                let list = timed_out ?? <{
+                                    let a = Array[u64]{}
+                                    timed_out = a
+                                    return a
+                                }
+                                list.append(sid)
+                            }
+                        }
+                        if isset(timed_out) {
+                            each timed_out as sid {
+                                let st = c.bidi_streams.get(sid) ! continue
+                                c.bidi_streams.remove(sid)
+                                st.qst.has_partial_app = false
+                                st.reset(H3_ERR_REQUEST_CANCELLED)
+                                st.release()
+                            }
+                        }
+                    }
                     let drop = q.closed || q.is_draining_expired(now_us) || (draining && (c.closed || q.closing))
                     if !drop && !c.closed && !q.closing && c.active_handlers == 0 && c.bidi_streams.length == 0 {
                         if draining {
@@ -1200,14 +1333,6 @@ class H3Worker {
                         c.close_with_error(H3_ERR_NO_ERROR)
                         ep.drop_conn(q)
                         this.conns.swap_remove(ci)
-                        let ei: uint = 0
-                        while ei < ep.conns.length {
-                            if ep.conns[ei] == q {
-                                ep.conns.swap_remove(ei)
-                                break
-                            }
-                            ei++
-                        }
                     } else {
                         ci++
                     }
@@ -1238,8 +1363,9 @@ class H3Worker {
             }
 
             if this.total_active_handlers == 0 && !this.watcher_armed {
+                let want_write = ep.tx_blocked
                 #if OS == "linux"
-                if !draining && this.conns.length == 0 {
+                if !draining && this.conns.length == 0 && !want_write {
                     if this.server.stopping != 0 : continue
                     this.idle_waiting = true
                     net.quic_await_fd(ep.fd, true, false, 0)
@@ -1247,7 +1373,7 @@ class H3Worker {
                     continue
                 }
                 #end
-                net.quic_await_fd(ep.fd, true, false, wait_ms)
+                net.quic_await_fd(ep.fd, true, want_write, wait_ms)
                 continue
             }
             if !this.watcher_started {

@@ -3,7 +3,9 @@
 // number to a pipe; a dispatcher thread reads it and does the actual work,
 // so nothing runs in signal context
 
+#if OS != "win"
 use io
+#end
 use ext
 use core
 use sync
@@ -84,9 +86,16 @@ class SignalState {
 }
 
 shared state: core.Lock[SignalState] (.new(SignalState.new()) !!)
+#if OS == "win"
+extern fn SetEvent(handle: ext.HANDLE) ext.BOOL;
+shared win_event: ext.HANDLE (0)
+shared win_pending_int: u32 (0)
+shared win_pending_term: u32 (0)
+#else
 // The self-pipe; read by the dispatcher, written by the handler
 shared pipe_read: i32 (-1)
 shared pipe_write: i32 (-1)
+#end
 
 /// Cancels `token` when `sig` arrives; several tokens may watch one signal.
 ///
@@ -209,10 +218,19 @@ fn clear(e: locked Registration) {
 
 fn ensure_started(s: locked SignalState) !SignalError {
     if s.started : return
-    let fds: [i32 x 2] = { -1, -1 }
     #if OS == "win"
-    if ext._pipe(@ref(fds), 4096, ext.O_BINARY) != 0 : throw .init
-    #elif OS == "linux"
+    @unsafe
+    let ev = ext.CreateEventW(null, 0, 0, null)
+    if ev == 0 : throw .init
+    win_event = ev
+    thread.start(fn() { dispatch_loop() }) ! {
+        ext.CloseHandle(ev)
+        win_event = 0
+        throw .init
+    }
+    #else
+    let fds: [i32 x 2] = { -1, -1 }
+    #if OS == "linux"
     if ext.pipe2(@ref(fds), ext.O_CLOEXEC) != 0 : throw .init
     io.set_nonblocking(fds[1], true) ! {
         ext.close(fds[0])
@@ -240,17 +258,13 @@ fn ensure_started(s: locked SignalState) !SignalError {
     pipe_read = fds[0]
     pipe_write = fds[1]
     thread.start(fn() { dispatch_loop() }) ! {
-        #if OS == "win"
-        ext._close(fds[0])
-        ext._close(fds[1])
-        #else
         ext.close(fds[0])
         ext.close(fds[1])
-        #end
         pipe_read = -1
         pipe_write = -1
         throw .init
     }
+    #end
     s.started = true
 }
 
@@ -282,15 +296,18 @@ fn set_disposition(number: i32, disposition: uint) {
     #end
 }
 
-// Runs in signal context: only the write is allowed here
+// Runs in signal context: only async-signal-safe signaling is allowed here
 fn handler(number: i32) {
     @unsafe
-    let byte: u8 = number.to(u8)
     #if OS == "win"
-    ext._write(pipe_write, @ref(byte), 1)
+    if number == 2 : atomic(win_pending_int + 1)
+    else if number == 15 : atomic(win_pending_term + 1)
+    let ev = win_event
+    if ev != 0 : SetEvent(ev)
     // The C runtime resets the disposition before calling the handler
     ext.signal(number, handler.@cast(ptr))
     #else
+    let byte: u8 = number.to(u8)
     let saved = ext.get_errno()
     ext.write(pipe_write, @ref(byte), 1)
     ext.set_errno(saved)
@@ -298,15 +315,41 @@ fn handler(number: i32) {
 }
 
 fn dispatch_loop() {
+    #if OS == "win"
+    while true {
+        let ev = win_event
+        if ev == 0 : return
+        gc.unlock()
+        ext.WaitForSingleObject(ev, ext.INFINITE)
+        gc.lock()
+        while true {
+            let n_int = atomic_load(win_pending_int)
+            let n_term = atomic_load(win_pending_term)
+            if n_int == 0 && n_term == 0 : break
+            if n_int > 0 {
+                atomic(win_pending_int - n_int)
+                let i: u32 = 0
+                while i < n_int {
+                    dispatch(2)
+                    i++
+                }
+            }
+            if n_term > 0 {
+                atomic(win_pending_term - n_term)
+                let i: u32 = 0
+                while i < n_term {
+                    dispatch(15)
+                    i++
+                }
+            }
+        }
+    }
+    #else
     @unsafe
     let buffer: [u8 x 64] = { 0... }
     while true {
         gc.unlock()
-        #if OS == "win"
-        let count = ext._read(pipe_read, @ref(buffer), 64)
-        #else
         let count = ext.read(pipe_read, @ref(buffer), 64)
-        #end
         gc.lock()
         if count <= 0 : continue
         let i: uint = 0
@@ -315,6 +358,7 @@ fn dispatch_loop() {
             i++
         }
     }
+    #end
 }
 
 fn dispatch(arrived: i32) {

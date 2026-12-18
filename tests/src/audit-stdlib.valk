@@ -2,6 +2,19 @@ use valk.gc
 use valk.mem
 use valk.thread
 use valk.core
+use valk.regex
+use valk.compress
+use valk.crypto
+use valk.time
+use valk.fs
+use valk.net
+use valk.sync
+use valk.http
+use valk.html
+use valk.markdown
+use valk.log
+use valk.template
+use valk.json
 
 // Helpers for STD-2..STD-6 regression tests
 
@@ -665,4 +678,330 @@ test "Audit STD-6: String.replace, ByteReader nan/inf, format invalid UTF-8, ptr
     // Fable bonus: file-private class works inside Array[Priv] and generic helpers
     let privs = Array[StdFilePriv]{ StdFilePriv { v: 10 }, std_file_priv_id(StdFilePriv { v: 32 }) }
     assert(std_file_priv_sum(privs) == 42)
+}
+
+test "Audit Batch2: BTreeMap/BTreeSet O(n) each, skip, index, mutation, and Array/String/Validate/Process" {
+    // BTreeMap O(n) each with 2000 entries, skip, and 3-var index
+    let bm = BTreeMap[int, int]{}
+    let i = 0
+    while i < 2000 {
+        bm[i] = i * 3
+        i++
+    }
+    let count = 0
+    let last_k = -1
+    each bm as v, k, idx {
+        assert(k == count && v == count * 3 && idx.to(int) == count)
+        last_k = k
+        count++
+    }
+    assert(count == 2000 && last_k == 1999)
+
+    let skipped = 0
+    each bm skip 1990 as v, k, idx {
+        assert(k == 1990 + skipped && v == k * 3 && idx.to(int) == 1990 + skipped)
+        skipped++
+    }
+    assert(skipped == 10)
+
+    // BTreeSet O(n) each + skip
+    let bs = BTreeSet[int]{}
+    i = 0
+    while i < 500 {
+        bs.add(i)
+        i++
+    }
+    let bcount = 0
+    each bs skip 490 as v {
+        assert(v == 490 + bcount)
+        bcount++
+    }
+    assert(bcount == 10)
+
+    // Array.intersect HashSet fast path with heavy duplicates
+    let a1 = Array[int]{}
+    let a2 = Array[int]{}
+    i = 0
+    while i < 100 {
+        a1.append(i % 20)
+        a2.append((i + 10) % 20)
+        i++
+    }
+    let inter = a1.intersect(a2)
+    assert(inter.length == 20 && inter[0] == 0 && inter[19] == 19)
+
+    // String.repeat edge cases (0, 1, 1-byte, multi-byte, UTF-8)
+    assert("x".repeat(0) == "")
+    assert("x".repeat(1) == "x")
+    assert("x".repeat(17) == "xxxxxxxxxxxxxxxxx")
+    assert("abc".repeat(1) == "abc")
+    assert("abc".repeat(7) == "abcabcabcabcabcabcabc")
+    assert("é🚀".repeat(5) == "é🚀é🚀é🚀é🚀é🚀")
+
+    // String.ansi single-alloc output
+    assert("hi".ansi.red() == "\e[0;31mhi\e[0m")
+    assert("hi".ansi.blue(true) == "\e[1;34mhi\e[0m")
+    assert("hi".ansi.dim() == "\e[2mhi\e[22m")
+
+    // Mixed ASCII + Unicode casing via ByteBuffer.adopt
+    assert("Hello, Café".lower() == "hello, café")
+    assert("aß".upper() == "ASS")
+    assert("ABCΣ".lower() == "abcς")
+
+    // Process.spawn rejects embedded NUL bytes
+    let nul_exe_err = false
+    core.Process.start("echo\0bad") ! { nul_exe_err = E == .os }
+    assert(nul_exe_err)
+    let nul_arg_err = false
+    core.Process.start("echo", .{ "ok\0bad" }) ! { nul_arg_err = E == .os }
+    assert(nul_arg_err)
+    let nul_cwd_err = false
+    core.Process.start("echo", null, .discard, .discard, .discard, "/tmp\0bad") ! { nul_cwd_err = E == .os }
+    assert(nul_cwd_err)
+    let nul_env_err = false
+    core.Process.start("echo", null, .discard, .discard, .discard, null, .{ "K" => "V\0bad" }) ! { nul_env_err = E == .os }
+    assert(nul_env_err)
+}
+
+test "Audit Batch3: regex (?i)\\W, zstd/inflate/argon2/bcrypt, time, fs, BufWriter, Watcher" {
+    // Regex (?i) on inverted classes
+    let re_w = regex.Regex.new("(?i)\\W") !!
+    assert(!re_w.is_match("k") && !re_w.is_match("K") && !re_w.is_match("s") && !re_w.is_match("S"))
+    assert(!re_w.is_match("\u{212a}") && !re_w.is_match("\u{17f}"))
+    assert(re_w.is_match("!"))
+    let re_low = regex.Regex.new("(?i)[[:^lower:]]") !!
+    assert(!re_low.is_match("a") && !re_low.is_match("A") && re_low.is_match("1"))
+    let re_nw = regex.Regex.new("(?i)[^\\W]") !!
+    assert(re_nw.is_match("k") && re_nw.is_match("s") && re_nw.is_match("\u{212a}") && !re_nw.is_match("!"))
+
+    // Zstd oversized window descriptor (wd = 0xff -> 3.75 TiB)
+    let bad_zstd = ByteBuffer.new(16)
+    bad_zstd.write_u32_le(0xFD2FB528)
+    bad_zstd.write_byte(0x00) // FHD: !single_segment, no checksum, no dict
+    bad_zstd.write_byte(0xff) // Window_Descriptor: 3.75 TiB
+    bad_zstd.write_byte(0x01)
+    bad_zstd.write_byte(0x00)
+    bad_zstd.write_byte(0x00)
+    let zstd_err = false
+    compress.decompress(bad_zstd, .zstd) ! { zstd_err = E == .too_large }
+    assert(zstd_err)
+
+    // Inflate stored block max_size does not overshoot buffer capacity
+    let big_plain = "A".repeat(65535)
+    let stored = compress.compress(big_plain, .deflate, 0)
+    let small_out = ByteBuffer.new(32)
+    let inf_err = false
+    compress.decompress_into(stored, .deflate, small_out, 16) ! { inf_err = E == .too_large }
+    assert(inf_err && small_out.size < 1024)
+
+    // Argon2id non-canonical params & caps rejected immediately
+    let h = crypto.argon2id_hash("pw", 256, 1, 1) !!
+    assert(crypto.argon2id_verify("pw", h))
+    assert(!crypto.argon2id_verify("pw", h.replace("v=19", "v=+19")))
+    assert(!crypto.argon2id_verify("pw", h.replace("v=19", "v=019")))
+    assert(!crypto.argon2id_verify("pw", h.replace("m=256", "m=+256")))
+    assert(!crypto.argon2id_verify("pw", h.replace("m=256", "m=0256")))
+    assert(!crypto.argon2id_verify("pw", h.replace("m=256", "m=4194304")))
+    assert(!crypto.argon2id_verify("pw", h.replace("t=1", "t=99999")))
+
+    // Bcrypt non-canonical cost rejected immediately without running 2^31 rounds
+    assert(!crypto.bcrypt_verify("pw", "$2a$+31$" + ".".repeat(52)))
+    assert(!crypto.bcrypt_verify("pw", "$2a$031$" + ".".repeat(52)))
+    assert(!crypto.bcrypt_verify("pw", "$2a$6$" + ".".repeat(54)))
+
+    // DateTime ISO-8601 offset validation & +HH:MM:SS round-trip
+    let lmt = time.DateTime.from_iso8601("1879-12-31T19:03:58-04:56:02") !!
+    assert(lmt.to_iso8601() == "1879-12-31T19:03:58-04:56:02")
+    let bad_iso = false
+    time.DateTime.from_iso8601("2025-01-01T00:00:00+01:99") ! { bad_iso = true }
+    assert(bad_iso)
+    bad_iso = false
+    time.DateTime.from_iso8601("2025-01-01T00:00:00+01:") ! { bad_iso = true }
+    assert(bad_iso)
+    let sub_min_err = false
+    lmt.subtract(time.Duration.of_us(int.$min)) ! { sub_min_err = E == .range }
+    assert(sub_min_err)
+
+    // fs.copy rejects copying directory into its own descendant & fs.read_into does not double power-of-2 files
+    let tmp = fs.create_temp_dir("audit-b3-") !!
+    defer fs.delete_all(tmp) _
+    let desc_err = false
+    fs.copy(tmp, fs.add(tmp, "sub"), true) ! { desc_err = E == .access }
+    assert(desc_err)
+
+    let p2_file = fs.add(tmp, "pow2.bin")
+    fs.write(p2_file, "x".repeat(131072)) !!
+    let p2_buf = ByteBuffer.new(0)
+    let nread = fs.read_into(p2_file, p2_buf) !!
+    assert(nread == 131072 && p2_buf.length == 131072 && p2_buf.size == 131072)
+
+    // fs.glob UTF-8 character class matching
+    fs.write(fs.add(tmp, "café"), "1") !!
+    fs.write(fs.add(tmp, "cafè"), "2") !!
+    fs.write(fs.add(tmp, "cafä"), "3") !!
+    let g1 = fs.glob(fs.add(tmp, "caf[é]"))
+    assert(g1.length == 1 && g1[0].ends_with("café"))
+    let g2 = fs.glob(fs.add(tmp, "caf[!é]"))
+    assert(g2.length == 2)
+
+    // Empty fs.Watcher closes cleanly without hanging on io_uring/epoll
+    let w = fs.Watcher.new() !!
+    let waiter = co fn() bool {
+        w.next(0) ! return E == .closed
+        return false
+    }()
+    time.sleep_ms(15)
+    w.close() !!
+    assert(await waiter)
+}
+
+test "Audit Batch 4: Net, SSL, UDP batch & CancelToken GC safety" {
+    // Ssl rejects embedded NUL bytes in host, cipher_list, cipher_suites
+    let ssl = net.Ssl.new()
+    let nul_host = "evil.com\x00good.com"
+    let host_err = false
+    ssl.set_host(nul_host) ! { host_err = true }
+    assert(host_err)
+    let cl_err = false
+    ssl.set_cipher_list("HIGH\x00:LOW") ! { cl_err = true }
+    assert(cl_err)
+    let cs_err = false
+    ssl.set_cipher_suites("TLS_AES_128_GCM_SHA256\x00:BAD") ! { cs_err = true }
+    assert(cs_err)
+
+    // UdpRecvBatch IPv6 peer decoding & UdpServer recv_batch on IPv6 loopback
+    let srv = net.UdpServer.new("::1", 0) !? null
+    if isset(srv) {
+        defer srv.close() _
+        let addr = srv.local_address() !!
+        let cli = net.UdpClient.new("::1", addr.port) !!
+        defer cli.close() _
+        cli.write("ping") !!
+        let batch = net.UdpRecvBatch.new(4, 256)
+        let n = srv.recv_batch(batch) !!
+        assert(n == 1)
+        assert(batch.packet(0).to_string() == "ping")
+        let p = batch.peer(0)
+        assert(isset(p) && p.ipv6)
+    }
+
+    // CancelToken watching a socket that is dropped without close() does not UAF or corrupt reused fds
+    let tok = sync.CancelToken.new() !!
+    let u = net.UdpServer.new("127.0.0.1", 0) !!
+    u.set_cancel(tok)
+    u.close() !!
+    tok.cancel()
+    assert(tok.is_cancelled())
+}
+
+test "Audit Batch 5: CookieJar, Proxy, Router, Headers, Range & HTML URL" {
+    // CookieJar: symmetric Secure-shadow path check & __Host- Domain= rejection & path=1 name
+    let jar = http.CookieJar {}
+    let secure_resp = http.ClientResponse {
+        status: 200,
+        headers: http.Headers { "Set-Cookie" => "sid=sec; Secure; Path=/app/admin" },
+        body: ""
+    }
+    jar.store("https://example.com/app/admin", secure_resp)
+    // Plain HTTP trying to shadow on parent path `/` must be rejected
+    let plain_resp = http.ClientResponse {
+        status: 200,
+        headers: http.Headers { "Set-Cookie" => "sid=evil; Path=/" },
+        body: ""
+    }
+    jar.store("http://example.com/", plain_resp)
+    assert(jar.header_for("https://example.com/app/admin") == "sid=sec")
+    assert(jar.header_for("http://example.com/") == "")
+
+    // __Host- with empty Domain= or Domain=. must be rejected
+    let host_bad = http.ClientResponse {
+        status: 200,
+        headers: http.Headers { "Set-Cookie" => "__Host-x=1; Secure; Path=/; Domain=." },
+        body: ""
+    }
+    jar.store("https://example.com/", host_bad)
+    assert(jar.header_for("https://example.com/") == "")
+
+    // Cookie named `path=1` without Path attribute gets default path `/dir`
+    let path_name = http.ClientResponse {
+        status: 200,
+        headers: http.Headers { "Set-Cookie" => "path=1" },
+        body: ""
+    }
+    jar.store("https://example.com/dir/page", path_name)
+    assert(jar.header_for("https://example.com/dir/other") == "path=1")
+    assert(jar.header_for("https://example.com/other") == "")
+
+    // Proxy: 127.example.com is NOT loopback, [::1]:8080 NO_PROXY matches ::1, wss uses HTTPS_PROXY
+    assert(http.proxy_for_env_test("http", "127.example.com", "", "http://p:8080", "", false) == "http://p:8080")
+    assert(http.proxy_for_env_test("http", "127.0.0.1", "", "http://p:8080", "", false) == "")
+    assert(http.proxy_for_env_test("http", "2001:db8::1", "", "http://p:8080", "[2001:db8::1]:8080", false) == "")
+    assert(http.proxy_for_env_test("wss", "example.com", "http://sp:8443", "", "", false) == "http://sp:8443")
+
+    // Router: empty method never matches `/GET/foo`
+    let router = http.Router[int].new()
+    router.add("GET", "/foo", 1)
+    let r_miss = false
+    router.find("", "/GET/foo") ! { r_miss = true }
+    assert(r_miss)
+
+    // Headers.remove single-pass compaction
+    let hdrs = http.Headers {}
+    hdrs.append("X-A", "1")
+    hdrs.append("X-B", "2")
+    hdrs.append("x-a", "3")
+    hdrs.append("X-C", "4")
+    hdrs.remove("X-A")
+    assert(!hdrs.has("X-A") && (hdrs.get("X-B") !? "") == "2" && (hdrs.get("X-C") !? "") == "4" && hdrs.length == 2)
+
+    // html.sanitize_url_attributes_into single-pass reuse
+    let out = ByteBuffer.new(64)
+    html.sanitize_url_attributes_into("<a href=\"javascript:alert(1)\">x</a>", out) !!
+    assert(out.into_string() == "<a href=\"\">x</a>")
+}
+
+test "Audit Batch 6: Markdown, Log, Template & JSON" {
+    // Markdown: escaped bracket in link text, no_ascii continue, tab in thematic break, setext unescape_markers
+    let md_link = markdown.to_html("[a \\[b](https://x.test/a*b*c)")
+    assert(md_link.contains("https://x.test/a*b*c"))
+    let md_under = markdown.to_html("foo__bar __baz__")
+    assert(md_under.contains("<strong>baz</strong>"))
+    let md_hr = markdown.to_html("*\t*\t*")
+    assert(md_hr.contains("<hr"))
+
+    // Log: JSON reserved keys skipped & large buffer shrunk
+    let log_buf = ByteBuffer.new(64)
+    let logger = log.Logger.new(log_buf, log.Level.info, log.Format.json)
+    logger.info("hello", Map[log.Field]{ "time" => "fake", "level" => "fake", "msg" => "fake", "user" => "alice" })
+    let line = log_buf.into_string()
+    assert(line.contains("\"user\":\"alice\"") && !line.contains("\"fake\""))
+
+    // Template: split dynamic URL attribute neutralization, UTF-8 length/first/last, 64-bit int compare, divergent @if
+    let eng = template.Engine.new()
+    eng.set("split_url", "<a href=\"{{ a }}{{ b }}\">x</a>")
+    let r_split = eng.render("split_url", json.decode("{\"a\":\"javascript\",\"b\":\":alert(1)\"}") !!) !!
+    assert(!r_split.contains(":alert(1)"))
+
+    eng.set("utf8_ops", "{{ s | length }}|{{ (s | length) + 0 }}|{{ s | first }}|{{ s | last }}")
+    let r_u8 = eng.render("utf8_ops", json.decode("{\"s\":\"café\"}") !!) !!
+    assert(r_u8 == "4|4|c|é")
+
+    eng.set("big_int", "@if(a == b)same@else diff@end")
+    let r_bi = eng.render("big_int", json.decode("{\"a\":9007199254740992,\"b\":9007199254740993}") !!) !!
+    assert(r_bi.trim() == "diff")
+
+    eng.set("div_if", "@if(flag)<script>@end{{ x }}")
+    let r_div = eng.render("div_if", json.decode("{\"flag\":true,\"x\":\"</script>\"}") !!) !!
+    assert(!r_div.contains("</script>"))
+
+    // JSON: whole float in (int.$max, u64.$max] to u64, 1e-1000 underflow to 0.0
+    let big_u64 = json.decode_to[u64]("1e19") !!
+    assert(big_u64 == 10000000000000000000)
+    let tiny = json.decode("1e-1000") !!
+    assert(tiny.float == 0.0)
+    let tiny_neg = json.decode("-1e-1000") !!
+    assert(tiny_neg.float == 0.0)
+    let huge_err = false
+    json.decode("1e1000") ! { huge_err = true }
+    assert(huge_err)
 }

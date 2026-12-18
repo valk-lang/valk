@@ -1,6 +1,9 @@
 use ext
 use io
 use time
+#if URING
+use coro
+#end
 
 /// The kind of filesystem change reported by `fs.Watcher`.
 + enum WatchEventKind {
@@ -57,6 +60,14 @@ class MacWatchEntry {
     fd: i32
     is_dir: bool
     children: HashMap[String, WatchChildMeta] (.{})
+
+    fn gc_free() {
+        if this.fd >= 0 {
+            let fd = this.fd
+            this.fd = -1
+            ext.close(fd)
+        }
+    }
 }
 #else
 class PollWatchEntry {
@@ -82,10 +93,14 @@ class PollWatchEntry {
     - fd: i32 (-1)
     - wd_to_path: HashMap[u32, String] (.{})
     - path_to_wd: HashMap[String, uint] (.{})
+    #if URING
+    - waiters: Array[coro.Coro] (.{})
+    #end
     #elif OS == "macos"
     - kq: i32 (-1)
     - fd_to_entry: HashMap[u32, MacWatchEntry] (.{})
     - path_to_fd: HashMap[String, uint] (.{})
+    - last_dir_poll_ms: uint (0)
     #else
     - entries: HashMap[String, PollWatchEntry] (.{})
     #end
@@ -173,7 +188,9 @@ class PollWatchEntry {
         #elif OS == "macos"
         let fd = this.path_to_fd.get(resolved) ! return
         this.path_to_fd.remove(resolved)
+        let entry = this.fd_to_entry.get(fd.to(u32)) !? null
         this.fd_to_entry.remove(fd.to(u32))
+        if isset(entry) : entry.fd = -1
         ext.close(fd.to(i32))
         #else
         this.entries.remove(resolved)
@@ -201,23 +218,43 @@ class PollWatchEntry {
             #if OS == "linux"
             this.read_inotify_events() !>
             if !this.queue.is_empty() : continue
+            #if URING
+            let cur = coro.current_coro
+            if isset(cur) : this.waiters.append(cur)
             let ev = io.await_fd(this.fd, true, false, remaining)
+            if isset(cur) : this.waiters.remove_value(cur)
+            #else
+            let ev = io.await_fd(this.fd, true, false, remaining)
+            #end
             if this.closed : throw .closed
             if ev.is_timeout() : return null
             if ev.is_closed() : throw .closed
             #elif OS == "macos"
             this.read_kqueue_events() !>
-            this.mac_poll_dirs()
             if !this.queue.is_empty() : continue
             let has_dirs = this.mac_has_dirs()
             let wait_ms = remaining
-            if has_dirs && (wait_ms == 0 || wait_ms > 50) : wait_ms = 50
+            if has_dirs {
+                let now = time.mono_ms()
+                if this.last_dir_poll_ms == 0 || now - this.last_dir_poll_ms >= 50 {
+                    this.mac_poll_dirs()
+                    this.last_dir_poll_ms = now
+                    if !this.queue.is_empty() : continue
+                    if wait_ms == 0 || wait_ms > 50 : wait_ms = 50
+                } else {
+                    let until_poll = 50 - (now - this.last_dir_poll_ms)
+                    if wait_ms == 0 || wait_ms > until_poll : wait_ms = until_poll
+                }
+            }
             let ev = io.await_fd(this.kq, true, false, wait_ms)
             if this.closed : throw .closed
             if ev.is_closed() : throw .closed
             if ev.is_timeout() && deadline > 0 && time.mono_ms() >= deadline {
                 this.read_kqueue_events() !>
-                this.mac_poll_dirs()
+                if has_dirs {
+                    this.mac_poll_dirs()
+                    this.last_dir_poll_ms = time.mono_ms()
+                }
                 if !this.queue.is_empty() : continue
                 return null
             }
@@ -239,30 +276,31 @@ class PollWatchEntry {
         if this.fd >= 0 {
             let fd = this.fd
             this.fd = -1
-            // Removing a watch enqueues IN_IGNORED on `fd`, immediately waking any io_uring/epoll poll
-            let woke = false
+            // Removing a watch enqueues IN_IGNORED on `fd`, immediately waking any epoll/uring poll
             each this.wd_to_path as _, wd {
-                if inotify_rm_watch(fd, wd.to(i32)) == 0 : woke = true
+                inotify_rm_watch(fd, wd.to(i32))
             }
-            if !woke {
-                @unsafe
-                let tmp = inotify_add_watch(fd, "/".data_cstring, IN_ATTRIB)
-                if tmp >= 0 : inotify_rm_watch(fd, tmp)
-            }
+            #if URING
+            each this.waiters as w : io.cancel_uring_wait(w)
+            this.waiters.clear()
+            #end
             io.close(fd) !>
         }
         this.wd_to_path.clear()
         this.path_to_wd.clear()
         #elif OS == "macos"
         each this.fd_to_entry as entry {
-            ext.close(entry.fd)
+            if entry.fd >= 0 {
+                let efd = entry.fd
+                entry.fd = -1
+                ext.close(efd)
+            }
         }
         this.fd_to_entry.clear()
         this.path_to_fd.clear()
         if this.kq >= 0 {
             let kq = this.kq
             this.kq = -1
-            io.interrupt_fd(kq)
             io.close(kq) !>
         }
         #else
@@ -349,8 +387,15 @@ class PollWatchEntry {
                     continue
                 }
                 let fflags = ev.fflags
-                if entry.is_dir && (fflags & (KQ_NOTE_WRITE | KQ_NOTE_EXTEND | KQ_NOTE_LINK)) != 0 {
-                    entry.children = watch_diff_dir(entry.path, entry.children, this.queue)
+                if entry.is_dir {
+                    if (fflags & (KQ_NOTE_WRITE | KQ_NOTE_EXTEND | KQ_NOTE_LINK)) != 0 {
+                        entry.children = watch_diff_dir(entry.path, entry.children, this.queue)
+                    }
+                    if (fflags & KQ_NOTE_DELETE) != 0 {
+                        this.queue.push_back(WatchEvent { path: entry.path, kind: WatchEventKind.remove })
+                    } else if (fflags & KQ_NOTE_RENAME) != 0 {
+                        this.queue.push_back(WatchEvent { path: entry.path, kind: WatchEventKind.rename })
+                    }
                 } else if (fflags & KQ_NOTE_DELETE) != 0 {
                     this.queue.push_back(WatchEvent { path: entry.path, kind: WatchEventKind.remove })
                 } else if (fflags & KQ_NOTE_RENAME) != 0 {
@@ -441,9 +486,11 @@ fn watch_diff_dir(dir: String, prev_map: HashMap[String, WatchChildMeta], queue:
         if !next_map.has(child) : removed.append(child)
     }
 
-    // Match removed + added pairs with the same inode or (size, mtime) as renames
+    // Match removed + added pairs strictly by inode when nonzero, else by (size, mtime) in O(R + A)
     let add_matched = Array[bool].fill(false, added.length)
     let rem_matched = Array[bool].fill(false, removed.length)
+    let by_inode = HashMap[uint, Array[uint]]{}
+    let by_meta = HashMap[String, Array[uint]]{}
 
     let ri: uint = 0
     while ri < removed.length {
@@ -452,26 +499,46 @@ fn watch_diff_dir(dir: String, prev_map: HashMap[String, WatchChildMeta], queue:
             ri++
             continue
         }
-        let ai: uint = 0
-        while ai < added.length {
-            if !(add_matched.get(ai) !? true) {
-                let ap = added.get(ai) ! break
-                let am = next_map.get(ap) ! {
-                    ai++
-                    continue
-                }
-                let same_inode = rm.inode != 0 && rm.inode == am.inode
-                let same_meta = rm.size == am.size && rm.mtime == am.mtime
-                if same_inode || same_meta {
-                    rem_matched.set(ri, true) _
-                    add_matched.set(ai, true) _
-                    queue.push_back(WatchEvent { path: ap, kind: WatchEventKind.rename })
-                    break
-                }
+        if rm.inode != 0 {
+            let bucket = by_inode.get(rm.inode) !? null
+            if !isset(bucket) {
+                bucket = Array[uint]{}
+                by_inode.set(rm.inode, bucket)
             }
-            ai++
+            bucket.append(ri)
+        } else {
+            let mkey = rm.size.to_string() + ":" + rm.mtime.to_string()
+            let bucket = by_meta.get(mkey) !? null
+            if !isset(bucket) {
+                bucket = Array[uint]{}
+                by_meta.set(mkey, bucket)
+            }
+            bucket.append(ri)
         }
         ri++
+    }
+
+    let ai: uint = 0
+    while ai < added.length {
+        let ap = added.get(ai) ! break
+        let am = next_map.get(ap) ! {
+            ai++
+            continue
+        }
+        let bucket: ?Array[uint] = null
+        if am.inode != 0 {
+            bucket = by_inode.get(am.inode) !? null
+        } else if by_meta.length > 0 {
+            let mkey = am.size.to_string() + ":" + am.mtime.to_string()
+            bucket = by_meta.get(mkey) !? null
+        }
+        if isset(bucket) && bucket.length > 0 {
+            let matched_ri = bucket.pop_last() !? 0
+            rem_matched.set(matched_ri, true) _
+            add_matched.set(ai, true) _
+            queue.push_back(WatchEvent { path: ap, kind: WatchEventKind.rename })
+        }
+        ai++
     }
 
     let i: uint = 0

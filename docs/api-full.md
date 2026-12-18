@@ -1528,9 +1528,9 @@ it is absent.
 
 Removes the elements for which `func` returns true, keeping the order of the rest.
 
-`func` may append to the array; only elements present when the call started are
-tested. Without `func`, empty strings and nulls are removed; for other element types
-nothing happens.
+`func` may append to the array, but must not remove elements; only elements present
+when the call started are tested. Without `func`, empty strings and nulls are removed;
+for other element types nothing happens.
 
 #### reverse
 
@@ -19152,6 +19152,8 @@ Throws `write` when the send fails (such as a datagram too large for the network
     + static fn new(capacity: uint (64), packet_size: uint (2048)) UdpRecvBatch
     // Returns a zero-copy byte view of datagram `index` (empty when out of range).
     + fn packet(index: uint) &[u8]
+    // Returns the sender address for datagram `index`, supporting both IPv4 and IPv6.
+    + fn peer(index: uint) ?SocketAddress
 }
 ```
 
@@ -19182,6 +19184,10 @@ Creates a reusable receive batch with room for `capacity` datagrams of up to `pa
 #### packet
 
 Returns a zero-copy byte view of datagram `index` (empty when out of range).
+
+#### peer
+
+Returns the sender address for datagram `index`, supporting both IPv4 and IPv6.
 
 ```js
 // A reusable batch of outgoing UDP payloads (with optional Linux UDP GSO segmentation).
@@ -22055,7 +22061,7 @@ Returns the zone's abbreviation at this instant, such as `CET`, or `UTC`.
 + struct Duration {
     + microseconds: int
 
-    // Returns the duration without its sign.
+    // Returns the duration without its sign. Panics on `int.$min`, as `int.abs` does.
     + fn abs() Duration
     // The whole days.
     + fn days() int
@@ -22119,7 +22125,7 @@ toward zero: a duration of 90 minutes has `hours()` 1 and `minutes()` 90.
 
 #### abs
 
-Returns the duration without its sign.
+Returns the duration without its sign. Panics on `int.$min`, as `int.abs` does.
 
 #### days
 

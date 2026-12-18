@@ -5844,6 +5844,8 @@ type c_long (int)
     + static fn new(capacity: uint (64), packet_size: uint (2048)) UdpRecvBatch
     // Returns a zero-copy byte view of datagram `index` (empty when out of range).
     + fn packet(index: uint) &[u8]
+    // Returns the sender address for datagram `index`, supporting both IPv4 and IPv6.
+    + fn peer(index: uint) ?SocketAddress
 }
 ```
 
@@ -6752,7 +6754,7 @@ type Loader (fn(String)(?String))
 + struct Duration {
     + microseconds: int
 
-    // Returns the duration without its sign.
+    // Returns the duration without its sign. Panics on `int.$min`, as `int.abs` does.
     + fn abs() Duration
     // The whole days.
     + fn days() int

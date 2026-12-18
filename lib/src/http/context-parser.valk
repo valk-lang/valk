@@ -133,21 +133,22 @@ trait ContextParser {
         if isset(data) : return data
         let type = this.header("content-type") !? ""
         let media_type = content_media_type(type)
+        let body = this.body_bytes_view()
         let cap: uint = 0
         if media_type == "application/x-www-form-urlencoded" {
-            cap = this.body.length / 8
+            cap = body.length / 8
             if cap > HTTP_MAX_FORM_FIELDS : cap = HTTP_MAX_FORM_FIELDS
         }
         let new = Map[String].new(cap)
         if media_type == "application/x-www-form-urlencoded" {
-            this.data_urlencoded(new)
+            parse_urlencoded_view(body, new)
         } else if media_type == "multipart/form-data" {
             let files = Map[fs.InMemoryFile]{}
             let boundary = content_type_param(type, "boundary")
-            if isset(boundary) && boundary.bytes > 0 : this.data_multipart(new, files, boundary)
+            if isset(boundary) && boundary.bytes > 0 : parse_multipart_view(body, new, files, boundary)
             this.cache().files_map = files
         } else if media_type == "application/json" {
-            this.data_json_body(new)
+            parse_json_body_view(body, new)
         }
         this.cache().data_map = new
         return new
@@ -164,7 +165,7 @@ trait ContextParser {
         let files: ?Map[fs.InMemoryFile] = content_media_type_view(ct).equals_ignore_ascii_case("multipart/form-data")
             ? Map[fs.InMemoryFile]{}
             : null
-        let new = parse_form_body_view(ct, this.body, max_fields, files) !>
+        let new = parse_form_body_view(ct, this.body_bytes_view(), max_fields, files) !>
         if max_fields == HTTP_MAX_FORM_FIELDS {
             this.cache().data_map = new
             if isset(files) : this.cache().files_map = files
@@ -193,7 +194,7 @@ trait ContextParser {
             }
             res = object
         } else {
-            let body = this.body
+            let body = this.body_bytes_view()
             res = json.decode(body) !? <{
                 this.cache().data_json_invalid = true
                 return json.new_object()
@@ -217,7 +218,7 @@ trait ContextParser {
         if isset(cached) && !this.cache().data_json_invalid : return cached
         let type = content_media_type(this.header("content-type") !? "")
         if type == "application/x-www-form-urlencoded" || type == "multipart/form-data" : return this.json()
-        let res = json.decode(this.body) !>
+        let res = json.decode(this.body_bytes_view()) !>
         this.cache().data_json_cache = res
         this.cache().data_json_invalid = false
         return res
@@ -315,11 +316,9 @@ fn parse_form_body_view(content_type: local &[u8], body: local &[u8], max_fields
         let boundary = content_type_param_view(content_type, "boundary") ?! throw .invalid
         if boundary.bytes == 0 : throw .invalid
         let delimiter = "\r\n--" + boundary
-        let parts = count_multipart_parts(body, delimiter, max_fields)
-        if parts > max_fields : throw .too_many_fields
-        let result = Map[String].new(parts)
+        let result = Map[String].new()
         let files = files_out ?? Map[fs.InMemoryFile]{}
-        parse_multipart_view_delim(body, result, files, delimiter, max_fields)
+        if parse_multipart_view_delim(body, result, files, delimiter, max_fields, true) : throw .too_many_fields
         return result
     }
     if media.equals_ignore_ascii_case("application/json") {
@@ -363,10 +362,10 @@ fn parse_multipart_view(body: local &[u8], result: Map[String], files: Map[fs.In
     // A delimiter is "--boundary" at the start of a line (RFC 2046 §5.1.1), so the same
     // text inside a value does not end the part
     let delimiter = "\r\n--" + boundary
-    parse_multipart_view_delim(body, result, files, delimiter, limit)
+    parse_multipart_view_delim(body, result, files, delimiter, limit, false)
 }
 
-fn parse_multipart_view_delim(body: local &[u8], result: Map[String], files: Map[fs.InMemoryFile], delimiter: String, limit: uint) {
+fn parse_multipart_view_delim(body: local &[u8], result: Map[String], files: Map[fs.InMemoryFile], delimiter: String, limit: uint, check_limit: bool) bool {
     let headers = Headers.new()
     let dispos = Map[String].new()
     let dlen = delimiter.bytes
@@ -374,15 +373,16 @@ fn parse_multipart_view_delim(body: local &[u8], result: Map[String], files: Map
     if body.starts_with(delimiter.view(2, dlen - 2)) {
         pos = dlen - 2
     } else {
-        pos = (find_bytes(body, delimiter, 0) ! return) + dlen
+        pos = (find_bytes(body, delimiter, 0) ! return false) + dlen
     }
     let parts_seen: uint = 0
-    while parts_seen < limit {
+    while true {
         // "--" after the delimiter closes the body; otherwise a line break opens a part
-        if pos + 2 > body.length || body[pos] != '\r' || body[pos + 1] != '\n' : return
+        if pos + 2 > body.length || body[pos] != '\r' || body[pos + 1] != '\n' : return false
         parts_seen++
+        if parts_seen > limit : return check_limit
         let part_start = pos + 2
-        let part_end = find_bytes(body, delimiter, part_start) ! return
+        let part_end = find_bytes(body, delimiter, part_start) ! return false
         pos = part_end + dlen
         let part = body.view(part_start, part_end - part_start)
         // Parse headers
@@ -408,17 +408,19 @@ fn parse_multipart_view_delim(body: local &[u8], result: Map[String], files: Map
 }
 
 fn parse_content_disposition(value: String, result: Map[String]) {
-    // form-data name="avatar" filename="avatar.jpg"
+    // form-data; name="avatar"; filename="avatar.jpg" (also tolerates space-separated and spaces/tabs around '=')
     let buf = ByteBuffer.new(128)
     let in_str = false
     let in_value = false
     let key = ""
     let val = ""
     let last_ch: u8 = 0
-    each value as ch {
+    let len = value.bytes
+    let idx: uint = 0
+    while idx < len {
+        let ch = value.get(idx)
+        idx++
         if in_str {
-            // A quoted-pair stands for the byte after its backslash, which is not
-            // the quote it would otherwise look like
             if last_ch == '\\' {
                 buf.write_byte(ch)
                 last_ch = 0
@@ -440,15 +442,32 @@ fn parse_content_disposition(value: String, result: Map[String]) {
             in_str = true
             continue
         }
-        // An unquoted value may hold '=', which only separates a key when one is
-        // still being read: "name=a=b" is the name "a=b", not a stray key "a"
         if ch == '=' && !in_value {
             key = buf
             buf.clear()
             in_value = true
             continue
         }
-        if ch == ' ' || ch == ';' {
+        if ch == ';' {
+            if buf.length > 0 {
+                if in_value : val = buf
+                else : key = buf
+                buf.clear()
+            }
+            if key.length > 0 : result.set(key.lower(), val)
+            key = ""
+            val = ""
+            in_value = false
+            continue
+        }
+        if ch == ' ' || ch == '\t' {
+            if in_value && buf.length == 0 : continue
+            if !in_value && buf.length > 0 {
+                // Peek past whitespace: if '=' follows, keep `buf` as the key
+                let peek = idx
+                while peek < len && (value.get(peek) == ' ' || value.get(peek) == '\t') : peek++
+                if peek < len && value.get(peek) == '=' : continue
+            }
             if buf.length > 0 {
                 if in_value : val = buf
                 else : key = buf

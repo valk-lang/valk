@@ -72,6 +72,43 @@ class QuicListener {
     }
 }
 
+struct QuicCidKey {
+    len: u8 (0)
+    bytes: [u8 x 20] ({ 0... })
+
+    static fn from_ptr(src: ptr, len: uint) SELF $inline {
+        @unsafe
+        let k = SELF {}
+        let n = len > 20 ? 20 : len
+        k.len = n.to(u8)
+        if n > 0 : mem.copy_bytes(src, @ref(k.bytes).@cast(ptr), n)
+        return k
+    }
+
+    fn hash() uint $inline {
+        let h: u64 = 14695981039346656037
+        let n = this.len.to(uint)
+        let i: uint = 0
+        while i < n {
+            h = (h ^ this.bytes[i].to(u64)) * 1099511628211
+            i++
+        }
+        return h.to(uint)
+    }
+
+    fn eq(other: SELF) bool $eq $inline {
+        @unsafe
+        if this.len != other.len : return false
+        let n = this.len.to(uint)
+        return n == 0 || mem.equals_bytes(@ref(this.bytes).@cast(ptr), @ref(other.bytes).@cast(ptr), n)
+    }
+}
+
+struct QuicTimerEntry {
+    due_us: u64 (0)
+    conn: QuicConn
+}
+
 // Per-worker thread-local QUIC endpoint managing connections, batch UDP I/O, and GSO.
 class QuicEndpoint {
     listener: atomic QuicListener
@@ -81,11 +118,15 @@ class QuicEndpoint {
     scid_salt: u64 (0)
     conns: Array[QuicConn] (.new(32))
     conns_by_scid: HashMap[u64, QuicConn] (.new(64))
-    conns_by_odcid: HashMap[String, QuicConn] (.new(32))
+    conns_by_odcid: HashMap[QuicCidKey, QuicConn] (.new(32))
     dirty_conns: Array[QuicConn] (.new(32))
     flush_scratch: Array[QuicConn] (.new(32))
     new_conns: Array[QuicConn] (.new(16))
     stream_pool: Array[QuicStream] (.new(128))
+    timer_heap: Array[QuicTimerEntry] (.new(32))
+    scratch_init_rx: QuicCipher (.{})
+    scratch_init_tx: QuicCipher (.{})
+    scratch_init_pkt: ByteBuffer (.new(QUIC_RX_SLOT_SIZE))
 
     // Pre-allocated I/O buffers (freed on close/gc_free)
     rx_mem: ByteBuffer (.new(QUIC_RX_BATCH * QUIC_RX_SLOT_SIZE))
@@ -95,7 +136,14 @@ class QuicEndpoint {
     tx_addrs: ByteBuffer (.new(QUIC_TX_BATCH * 28))
     tx_addr_lens: [u32 x 64] ({ 0... })
     tx_lens: [uint x 64] ({ 0... })
+    tx_head: uint (0)
     tx_count: uint (0)
+    tx_blocked: bool (false)
+    gso_pending_buf: ByteBuffer (.new(QUIC_GSO_BUF_SIZE))
+    gso_pending_len: uint (0)
+    gso_pending_seg: u16 (0)
+    gso_pending_addr: [u8 x 28] ({ 0... })
+    gso_pending_alen: u32 (0)
     gso_enabled: bool (true)
     reset_window_us: u64 (0)
     reset_sent_in_window: u32 (0)
@@ -142,6 +190,7 @@ class QuicEndpoint {
             st.conn = conn
             st.recv_buf.clear()
             st.recv_off = 0
+            st.recv_highest_off = 0
             st.recv_consumed = 0
             st.recv_fin = false
             st.recv_fin_off = 0
@@ -149,6 +198,7 @@ class QuicEndpoint {
             st.recv_max_data = recv_max
             st.recv_reset = false
             st.recv_ooo = null
+            st.recv_ooo_bytes = 0
             st.send_hdr.clear()
             st.send_body = ""
             st.send_tail = null
@@ -163,9 +213,11 @@ class QuicEndpoint {
             st.send_reset = false
             st.send_reset_code = 0
             st.send_reset_sent = false
+            st.send_reset_acked = false
             st.send_retrans = null
             st.need_max_stream_data = false
             st.in_send_queue = false
+            st.in_rx_ready = false
             st.app_done = false
             st.has_partial_app = false
             st.closed = false
@@ -198,8 +250,13 @@ class QuicEndpoint {
     fn remove_odcid(conn: QuicConn) {
         if conn.odcid_len == 0 : return
         @unsafe
-        let key = String.copy_from_ptr(@ref(conn.odcid).@cast(ptr), conn.odcid_len)
+        let key = QuicCidKey.from_ptr(@ref(conn.odcid).@cast(ptr), conn.odcid_len)
         this.conns_by_odcid.remove(key)
+    }
+
+    fn add_conn(conn: QuicConn) {
+        conn.ep_index = this.conns.length
+        this.conns.append(conn)
     }
 
     fn drop_conn(conn: QuicConn) {
@@ -208,7 +265,127 @@ class QuicEndpoint {
             conn.odcid_mapped = false
             this.remove_odcid(conn)
         }
+        let idx = conn.ep_index
+        if idx < this.conns.length && this.conns[idx] == conn {
+            this.conns.swap_remove(idx)
+            if idx < this.conns.length : this.conns[idx].ep_index = idx
+        }
+        conn.ep_index = uint.$max
+        this.timer_heap_remove(conn)
         conn.free_resources()
+    }
+
+    fn timer_heap_swap(a: uint, b: uint) $inline {
+        let h = this.timer_heap
+        let tmp = h[a]
+        h[a] = h[b]
+        h[b] = tmp
+        h[a].conn.timer_heap_idx = a
+        h[b].conn.timer_heap_idx = b
+    }
+
+    fn timer_heap_sift_up(idx: uint) {
+        let h = this.timer_heap
+        while idx > 0 {
+            let parent = (idx - 1) / 2
+            if h[parent].due_us <= h[idx].due_us : break
+            this.timer_heap_swap(parent, idx)
+            idx = parent
+        }
+    }
+
+    fn timer_heap_sift_down(idx: uint) {
+        let h = this.timer_heap
+        let n = h.length
+        while true {
+            let left = idx * 2 + 1
+            if left >= n : break
+            let right = left + 1
+            let smallest = right < n && h[right].due_us < h[left].due_us ? right : left
+            if h[idx].due_us <= h[smallest].due_us : break
+            this.timer_heap_swap(idx, smallest)
+            idx = smallest
+        }
+    }
+
+    fn timer_heap_upsert(conn: QuicConn, due_us: u64) {
+        let h = this.timer_heap
+        let idx = conn.timer_heap_idx
+        if idx == uint.$max {
+            idx = h.length
+            conn.timer_heap_idx = idx
+            conn.heap_due_us = due_us
+            h.append(QuicTimerEntry { due_us: due_us, conn: conn })
+            this.timer_heap_sift_up(idx)
+            return
+        }
+        let old_due = h[idx].due_us
+        h[idx] = QuicTimerEntry { due_us: due_us, conn: conn }
+        conn.heap_due_us = due_us
+        if due_us < old_due {
+            this.timer_heap_sift_up(idx)
+        } else if due_us > old_due {
+            this.timer_heap_sift_down(idx)
+        }
+    }
+
+    fn timer_heap_remove(conn: QuicConn) {
+        let idx = conn.timer_heap_idx
+        if idx == uint.$max : return
+        let h = this.timer_heap
+        let last_idx = h.length - 1
+        conn.timer_heap_idx = uint.$max
+        conn.heap_due_us = 0
+        if idx == last_idx {
+            h.pop_last() _
+            return
+        }
+        let moved = h.pop_last() ! return
+        h[idx] = moved
+        moved.conn.timer_heap_idx = idx
+        if idx > 0 && h[(idx - 1) / 2].due_us > h[idx].due_us {
+            this.timer_heap_sift_up(idx)
+        } else {
+            this.timer_heap_sift_down(idx)
+        }
+    }
+
+    fn schedule_timer(conn: QuicConn) $inline {
+        if conn.closed {
+            this.timer_heap_remove(conn)
+            return
+        }
+        let t = conn.next_timer_us()
+        if t == 0 {
+            this.timer_heap_remove(conn)
+            return
+        }
+        if conn.timer_heap_idx == uint.$max || t < conn.heap_due_us {
+            this.timer_heap_upsert(conn, t)
+        }
+    }
+
+    // Verifies Initial packet header protection and AEAD tag before allocating SSL*/QuicConn.
+    fn verify_initial_packet(pkt: ptr, len: uint, dcid_ptr: ptr, dcid_len: uint, scid_len: uint) bool {
+        @unsafe
+        let pos: uint = 7 + dcid_len + scid_len
+        if pos > len : return false
+        let ok_tok, tok_len_u64, p1 = quic_get_varint(pkt, pos, len)
+        if !ok_tok || tok_len_u64 > (len - p1).to(u64) : return false
+        let p2 = p1 + tok_len_u64.to(uint)
+        let ok_len, pkt_len_u64, pn_off = quic_get_varint(pkt, p2, len)
+        if !ok_len || pkt_len_u64 > (len - pn_off).to(u64) : return false
+        let total = pn_off + pkt_len_u64.to(uint)
+        if total > QUIC_RX_SLOT_SIZE : return false
+
+        if !quic_derive_initial_ciphers(dcid_ptr, dcid_len, this.scratch_init_rx, this.scratch_init_tx) : return false
+        let scratch = this.scratch_init_pkt.data
+        mem.copy_bytes(pkt, scratch, total)
+        let ok_hp, pn_len, _, trunc_pn = this.scratch_init_rx.unprotect_header(scratch, total, pn_off)
+        if !ok_hp : return false
+        let pn = quic_decode_pn(0, false, trunc_pn, pn_len)
+        let ok_dec, _ = this.scratch_init_rx.decrypt_payload(scratch, total, pn_off, pn_len, pn)
+        return ok_dec
     }
 
     // Receives up to a batch of UDP datagrams and dispatches them to connections.
@@ -332,6 +509,7 @@ class QuicEndpoint {
             let conn = this.conns_by_scid.get(scid) !? null
             if isset(conn) {
                 conn.on_datagram(pkt, len, addr, alen, now_us)
+                if !conn.in_dirty_list : this.schedule_timer(conn)
             } else {
                 this.maybe_send_stateless_reset(pkt, len, addr, alen, now_us)
             }
@@ -363,15 +541,17 @@ class QuicEndpoint {
             let conn = this.conns_by_scid.get(cid_u64) !? null
             if isset(conn) {
                 conn.on_datagram(pkt, len, addr, alen, now_us)
+                if !conn.in_dirty_list : this.schedule_timer(conn)
                 return
             }
         }
         // Lookup by client's original DCID (retransmitted Initial packets)
         if dcid_len > 0 && dcid_len <= 20 {
-            let key = String.copy_from_ptr(dcid_ptr, dcid_len)
+            let key = QuicCidKey.from_ptr(dcid_ptr, dcid_len)
             let conn = this.conns_by_odcid.get(key) !? null
             if isset(conn) {
                 conn.on_datagram(pkt, len, addr, alen, now_us)
+                if !conn.in_dirty_list : this.schedule_timer(conn)
                 return
             }
         }
@@ -380,20 +560,23 @@ class QuicEndpoint {
         if ptype != QUIC_PKT_INITIAL || len < QUIC_MAX_DATAGRAM_INIT || !allow_new : return
         if dcid_len == 0 || dcid_len > 20 || scid_len > 20 : return
         if this.max_connections > 0 && this.conns.length >= this.max_connections : return
+        if !this.verify_initial_packet(pkt, len, dcid_ptr, dcid_len, scid_len) : return
 
         let conn = QuicConn.create(this, dcid_ptr, dcid_len, scid_ptr, scid_len, addr, alen) ?! return
-        this.conns.append(conn)
+        this.add_conn(conn)
         this.conns_by_scid.set(conn.scid_u64, conn)
-        let odcid_key = String.copy_from_ptr(dcid_ptr, dcid_len)
+        let odcid_key = QuicCidKey.from_ptr(dcid_ptr, dcid_len)
         this.conns_by_odcid.set(odcid_key, conn)
         conn.odcid_mapped = true
         this.new_conns.append(conn)
         conn.on_datagram(pkt, len, addr, alen, now_us)
+        if !conn.in_dirty_list : this.schedule_timer(conn)
     }
 
     fn queue_tx_datagram(src: ptr, len: uint, addr: ptr, alen: u32) {
         if len == 0 || len > QUIC_TX_SLOT_SIZE : return
         if this.tx_count >= QUIC_TX_BATCH : this.flush_tx_batch()
+        if this.tx_count >= QUIC_TX_BATCH : return
         let idx = this.tx_count
         @unsafe
         mem.copy_bytes(src, this.tx_mem.data.@offset(idx * QUIC_TX_SLOT_SIZE), len)
@@ -403,25 +586,56 @@ class QuicEndpoint {
         this.tx_count = idx + 1
     }
 
+    fn flush_gso_pending() bool {
+        if this.gso_pending_len == 0 : return true
+        @unsafe
+        let len = this.gso_pending_len
+        let seg = this.gso_pending_seg
+        let alen = this.gso_pending_alen
+        this.gso_pending_len = 0
+        this.send_gso(this.gso_pending_buf.data, len, seg, @ref(this.gso_pending_addr).@cast(ptr), alen)
+        return this.gso_pending_len == 0
+    }
+
     fn flush_tx_batch() {
+        this.tx_blocked = false
+        if !this.flush_gso_pending() {
+            this.tx_blocked = true
+            return
+        }
+        let head = this.tx_head
         let cnt = this.tx_count
-        if cnt == 0 : return
-        this.tx_count = 0
+        if head >= cnt {
+            this.tx_head = 0
+            this.tx_count = 0
+            return
+        }
+        let rem = cnt - head
         @unsafe
         #if OS == "linux"
-        if cnt == 1 {
-            ext.sendto(this.fd, this.tx_mem.data, this.tx_lens[0], ext.MSG_DONTWAIT, this.tx_addrs.data.@cast(*ext.libc_sockaddr), this.tx_addr_lens[0])
+        if rem == 1 {
+            let r = ext.sendto(this.fd, this.tx_mem.data.@offset(head * QUIC_TX_SLOT_SIZE), this.tx_lens[head], ext.MSG_DONTWAIT, this.tx_addrs.data.@offset(head * 28).@cast(*ext.libc_sockaddr), this.tx_addr_lens[head])
+            if r < 0 {
+                let err = ext.get_errno()
+                if err == ext.EAGAIN || err == ext.EWOULDBLOCK {
+                    this.tx_blocked = true
+                    return
+                }
+            }
+            this.tx_head = 0
+            this.tx_count = 0
             return
         }
         let tx_base = this.tx_mem.data
         let addr_base = this.tx_addrs.data
         let i: uint = 0
-        while i < cnt {
-            this.tx_iovs[i].base = tx_base.@offset(i * QUIC_TX_SLOT_SIZE)
-            this.tx_iovs[i].length = this.tx_lens[i]
+        while i < rem {
+            let src_i = head + i
+            this.tx_iovs[i].base = tx_base.@offset(src_i * QUIC_TX_SLOT_SIZE)
+            this.tx_iovs[i].length = this.tx_lens[src_i]
             let hdr = @ref(this.tx_msgs[i].hdr)
-            hdr.name = addr_base.@offset(i * 28)
-            hdr.name_length = this.tx_addr_lens[i]
+            hdr.name = addr_base.@offset(src_i * 28)
+            hdr.name_length = this.tx_addr_lens[src_i]
             hdr.iov = @ref(this.tx_iovs[i]).@cast(ptr)
             hdr.iov_count = 1
             hdr.control = null
@@ -430,25 +644,55 @@ class QuicEndpoint {
             this.tx_msgs[i].len = 0
             i++
         }
-        ext.sendmmsg(this.fd, @ref(this.tx_msgs[0]).@cast(ptr), cnt.to(u32), ext.MSG_DONTWAIT)
+        let r = ext.sendmmsg(this.fd, @ref(this.tx_msgs[0]).@cast(ptr), rem.to(u32), ext.MSG_DONTWAIT)
+        if r < 0 {
+            let err = ext.get_errno()
+            if err == ext.EAGAIN || err == ext.EWOULDBLOCK {
+                this.tx_blocked = true
+                return
+            }
+            this.tx_head = 0
+            this.tx_count = 0
+            return
+        }
+        let sent = r.to(uint)
+        if sent < rem {
+            this.tx_head = head + sent
+            this.tx_blocked = true
+            return
+        }
+        this.tx_head = 0
+        this.tx_count = 0
         #elif OS == "win"
         let tx_base = this.tx_mem.data
         let addr_base = this.tx_addrs.data
-        let i: uint = 0
+        let i = head
         while i < cnt {
             let wbuf = QuicWsaBuf { len: this.tx_lens[i].to(u32), buf: tx_base.@offset(i * QUIC_TX_SLOT_SIZE) }
             let nsent: u32 = 0
             ext.WSASendTo(this.fd, @ref(wbuf).@cast(ptr), 1, @ref(nsent), 0, addr_base.@offset(i * 28), this.tx_addr_lens[i].to(i32), null, null)
             i++
         }
+        this.tx_head = 0
+        this.tx_count = 0
         #else
         let tx_base = this.tx_mem.data
         let addr_base = this.tx_addrs.data
-        let i: uint = 0
+        let i = head
         while i < cnt {
-            ext.sendto(this.fd, tx_base.@offset(i * QUIC_TX_SLOT_SIZE), this.tx_lens[i], 0, addr_base.@offset(i * 28).@cast(*ext.libc_sockaddr), this.tx_addr_lens[i])
+            let r = ext.sendto(this.fd, tx_base.@offset(i * QUIC_TX_SLOT_SIZE), this.tx_lens[i], 0, addr_base.@offset(i * 28).@cast(*ext.libc_sockaddr), this.tx_addr_lens[i])
+            if r < 0 {
+                let err = ext.get_errno()
+                if err == ext.EAGAIN || err == ext.EWOULDBLOCK {
+                    this.tx_head = i
+                    this.tx_blocked = true
+                    return
+                }
+            }
             i++
         }
+        this.tx_head = 0
+        this.tx_count = 0
         #end
     }
 
@@ -477,7 +721,21 @@ class QuicEndpoint {
             let r = ext.sendmsg(this.fd, @ref(msg).@cast(ptr), ext.MSG_DONTWAIT)
             if r >= 0 : return
             let err = ext.get_errno()
-            if err == ext.EAGAIN || err == ext.EWOULDBLOCK : return
+            if err == ext.EAGAIN || err == ext.EWOULDBLOCK {
+                if this.gso_pending_len == 0 && total_len <= QUIC_GSO_BUF_SIZE && alen <= 28 {
+                    if buf != this.gso_pending_buf.data {
+                        mem.copy_bytes(buf, this.gso_pending_buf.data, total_len)
+                    }
+                    if addr != @ref(this.gso_pending_addr).@cast(ptr) && alen > 0 {
+                        mem.copy_bytes(addr, @ref(this.gso_pending_addr).@cast(ptr), alen.to(uint))
+                    }
+                    this.gso_pending_len = total_len
+                    this.gso_pending_seg = seg_size
+                    this.gso_pending_alen = alen
+                    this.tx_blocked = true
+                }
+                return
+            }
             // Only permanently disable GSO when the kernel/NIC rejects UDP_SEGMENT itself
             // (Linux EIO=5, EINVAL, ENOPROTOOPT=92, EOPNOTSUPP); transient/per-peer errors fall back for this burst only.
             if err == 5 || err == ext.EINVAL || err == 92 || err == ext.EOPNOTSUPP {
@@ -499,6 +757,10 @@ class QuicEndpoint {
     // Flushes all dirty connections and emits any queued sendmmsg datagrams.
     // Returns true if any connection still has pending dirty work.
     fn flush_all(now_us: u64) bool {
+        if this.tx_blocked || this.gso_pending_len > 0 || this.tx_head < this.tx_count {
+            this.flush_tx_batch()
+            if this.tx_blocked : return false
+        }
         let count = this.dirty_conns.length
         if count == 0 {
             this.flush_tx_batch()
@@ -517,26 +779,52 @@ class QuicEndpoint {
         this.dirty_conns.clear()
         i = 0
         while i < count {
-            batch[i].flush(now_us)
+            let c = batch[i]
+            c.flush(now_us)
+            if c.timer_heap_idx == uint.$max || !c.handshake_confirmed
+                || c.spaces[QUIC_LVL_APP].ack.ack_deadline_us != 0
+                || c.spaces[QUIC_LVL_APP].loss_time_us != 0
+                || c.rx_prev_discard_us != 0 {
+                this.schedule_timer(c)
+            }
+            if this.tx_blocked {
+                // Re-mark remaining connections so they flush once socket is writable
+                let j = i + 1
+                while j < count {
+                    batch[j].mark_dirty()
+                    j++
+                }
+                break
+            }
             i++
         }
         batch.clear()
         this.flush_tx_batch()
-        return this.dirty_conns.length > 0
+        return !this.tx_blocked && this.dirty_conns.length > 0
     }
 
-    // Drives timers across connections and returns the next wakeup timeout in milliseconds.
+    // Drives expired timers via indexed min-heap and returns the next wakeup timeout in milliseconds.
     fn process_timers(now_us: u64, max_ms: uint) uint {
         let best_us: u64 = 0
-        let i: uint = 0
-        while i < this.conns.length {
-            let c = this.conns[i]
-            if !c.closed {
-                c.on_timeout(now_us)
-                let t = c.next_timer_us()
-                if t > 0 && (best_us == 0 || t < best_us) : best_us = t
+        while this.timer_heap.length > 0 {
+            let top = this.timer_heap[0]
+            let c = top.conn
+            if c.closed {
+                this.timer_heap_remove(c)
+                continue
             }
-            i++
+            if top.due_us > now_us {
+                best_us = top.due_us
+                break
+            }
+            this.timer_heap_remove(c)
+            c.on_timeout(now_us)
+            if !c.closed {
+                let next_t = c.next_timer_us()
+                if next_t > now_us {
+                    this.timer_heap_upsert(c, next_t)
+                }
+            }
         }
         if this.dirty_conns.length > 0 : return 0
         if best_us == 0 : return max_ms
@@ -547,12 +835,19 @@ class QuicEndpoint {
     }
 
     fn close() {
-        each this.conns as c : c.free_resources()
+        each this.conns as c {
+            c.timer_heap_idx = uint.$max
+            c.heap_due_us = 0
+            c.free_resources()
+        }
         this.conns.clear()
         this.conns_by_scid.clear()
         this.conns_by_odcid.clear()
         this.dirty_conns.clear()
         this.new_conns.clear()
+        this.timer_heap.clear()
+        this.scratch_init_rx.free()
+        this.scratch_init_tx.free()
         this.listener.close()
     }
 }
