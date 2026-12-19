@@ -486,8 +486,8 @@ repo_root="$(cd "$DIR/../.." && pwd)"
 for target in linux-x64 linux-arm64 macos-x64 macos-arm64 win-x64; do
     for mode in default lld stdlib; do
         case "$mode" in
-            default) clean_lint=$("$VALK" build "$repo_root" --lint --target "$target" 2>&1) ;;
-            lld) clean_lint=$("$VALK" build "$repo_root" --lint --def "LLD=1" --target "$target" 2>&1) ;;
+            default) clean_lint=$("$VALK" build "$repo_root" --lint --no-warn-deprecated --target "$target" 2>&1) ;;
+            lld) clean_lint=$("$VALK" build "$repo_root" --lint --no-warn-deprecated --def "LLD=1" --target "$target" 2>&1) ;;
             stdlib) clean_lint=$("$VALK" build "$repo_root/lib" --lint --target "$target" 2>&1) ;;
         esac
         status=$?
@@ -964,7 +964,7 @@ echo "fn main() { let a = $(repeat '(' 500)1$(repeat ')' 500) println(a) }" > "$
 build_deep 1
 echo "fn main() { $(repeat '{ ' 500)println(1)$(repeat ' }' 500) }" > "$deep_src"
 build_deep 1
-echo "struct Big { data: [u8 x 100000] } fn main() { let b = Big{} let a: [u8 x 100000] = { 7... } println(b.data[5] + a[99999]) }" > "$deep_src"
+echo "struct Big { data: [u8 x 100000] } fn main() { let b = Big{} let a: [u8 x 100000] = .{ 7... } println(b.data[5] + a[99999]) }" > "$deep_src"
 build_deep 7
 cat > "$deep_src" <<'EOF'
 class FlagTest {
@@ -2514,5 +2514,46 @@ if [ "$chk_recover_ok" -ne 1 ]; then
     exit 1
 fi
 
+echo "> Deprecated syntax (?!, !?, is_a) warns on --lint and is silenced by --no-warn-deprecated"
+depr_src="$workdir/deprecated-syntax.valk"
+cat > "$depr_src" <<'EOF'
+union E { err }
+interface I { fn id() int; }
+class C is I { fn id() int { return 1 } }
+fn fallible() int !E { return 1 }
+fn use_old(opt: ?int, iface: I) int {
+    let a = opt ?! return 0
+    let b = fallible() !? 0
+    return (iface is_a C) ? a + b : 0
+}
+fn main() {
+    let c: I = C {}
+    println("%{use_old(1, c)}")
+}
+EOF
+depr_out=$("$VALK" build "$depr_src" --lint 2>&1) || {
+    echo "# deprecated syntax lint failed:"
+    echo "$depr_out"
+    exit 1
+}
+for expected_warn in "'?!' is deprecated: use '??' instead" "'!?' is deprecated: use '!' instead" "'is_a' is deprecated: use 'is' instead"; do
+    if ! printf '%s\n' "$depr_out" | grep -qF "$expected_warn"; then
+        echo "# Missing deprecation warning: $expected_warn"
+        echo "$depr_out"
+        exit 1
+    fi
+done
+depr_quiet=$("$VALK" build "$depr_src" --lint --no-warn-deprecated 2>&1) || {
+    echo "# --no-warn-deprecated lint failed:"
+    echo "$depr_quiet"
+    exit 1
+}
+depr_quiet=$(printf '%s' "$depr_quiet" | tr -d '\r')
+if [ "$depr_quiet" != "> Lint passed" ]; then
+    echo "# --no-warn-deprecated did not silence syntax deprecations:"
+    echo "$depr_quiet"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 104"
+echo "# Test count: 105"

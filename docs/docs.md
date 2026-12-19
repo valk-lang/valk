@@ -246,7 +246,7 @@ let count = 5                  // Inferred as int
 let unsigned: uint = 5         // Explicit type
 let converted = count.to(uint)
 let text: String = count       // Converted to String automatically
-let parsed = "100".to(u8) !? 0 // Parsing text throws SyntaxError: not a number, or outside the u8 range
+let parsed = "100".to(u8) ! 0 // Parsing text throws SyntaxError: not a number, or outside the u8 range
 ```
 
 Unary `-` accepts any integer or floating-point expression, including variables,
@@ -310,7 +310,7 @@ patterns cannot hang a program. Offsets are byte offsets into the text.
 use valk.regex
 
 let re = regex.Regex.new("(?P<user>\\w+)@(?P<host>[\\w.]+)") ! panic("bad pattern")
-let m = re.find("mail me@example.com today") ?! return
+let m = re.find("mail me@example.com today") ?? return
 println(m.to_string())                 // me@example.com
 println(m.named("host") ?? "")         // example.com
 println(m.get(1) ?? "")                // me
@@ -581,7 +581,7 @@ m.set(key, value)
 m.remove(key) // The last entry takes the removed slot, so iteration order changes
 m.has(key)
 m.clear()
-let v = m.get("a") !? 0 // get throws when the key is missing
+let v = m.get("a") ! 0 // get throws when the key is missing
 let w = m["a"]          // [] gives the zero value (0, false, or null) for a missing key
 //
 each m as value {}
@@ -675,15 +675,15 @@ Full API: [core](api.md#core)
 
 An indexed assignment goes through the type's `$offset_assign` hook, and
 that hook may throw. The handler then follows the assignment: `deque[i] = v
-!!`, `deque[i] = v ! { ... }` or `deque[i] = v !? _`, and without one the
+!!`, `deque[i] = v ! { ... }` or `deque[i] = v _`, and without one the
 error passes to the caller like any other. When the right-hand side itself
 throws, the handler belongs to that value; parenthesize it to give the
-assignment its own: `deque[i] = (compute() !? 0) !!`. `Type{ v x n }` builds
+assignment its own: `deque[i] = (compute() ! 0) !!`. `Type{ v x n }` builds
 any class with a `static fn fill(value, amount)`, as `Array` has.
 
 A compound assignment such as `values[i] += 1` reads the element through
 `$offset` and stores it back through `$offset_assign`, evaluating `values` and
-`i` once. A handler after the value covers both: `counts[word] += 1 !? 0`
+`i` once. A handler after the value covers both: `counts[word] += 1 ! 0`
 starts a missing key at 0.
 
 ## Arenas and links
@@ -1057,15 +1057,14 @@ union SyntaxError { syntax } // Parsing failures
 When calling this function the error must always be handled. There are many ways to do this:
 
 ```rust
-// !? Provide an alternative value when an error occurs
-let v = my_func() !? "hello"
+// ! Provide an alternative value when an error occurs
+let v = my_func() ! "hello"
 // ! Run code if the function returns an error
 my_func() ! { print("error") }
-// If the call's value is needed, the handler must return an alternative value
+// If the call's value is needed, the handler must yield a value with `<-`
 // or exit through return, break, continue, throw, panic, or an exit function.
+let v = my_func() ! { print("error"); <- "fallback" }
 let v = my_func() ! { print("error"); return }
-// A value scope may also exit instead of returning a value
-let v = my_func() !? <{ log("failed"); throw .failed }
 // ! You can also use a single line
 let v = my_func() ! return
 // !> pass the error to the parent caller (auto-wrapping via `$auto` when needed)
@@ -1076,12 +1075,12 @@ my_func() _
 let v = my_func() !!
 ```
 
-The alternative after `!?` ends at a comparison, `&&`, `||` or `? :`, the same as the right side
+The alternative after `!` ends at a comparison, `&&`, `||` or `? :`, the same as the right side
 of `??`. Arithmetic still belongs to it:
 
 ```rust
-if count() !? 0 == limit { }   // (count() !? 0) == limit
-let n = count() !? 1 + 2       // count() !? (1 + 2)
+if count() ! 0 == limit { }   // (count() ! 0) == limit
+let n = count() ! 1 + 2       // count() ! (1 + 2)
 ```
 
 An `if`, `while` or `each` may carry a handler on its condition; the `{` that follows opens the
@@ -1352,10 +1351,10 @@ the interface declaration. A method that cannot fail may implement an interface
 method that can; callers of the type then never handle an error, while callers
 of the interface do.
 
-Use `is_a` to check the concrete class or struct held by an interface value:
+Use `is` to check the concrete class or struct held by an interface value:
 
 ```rust
-if printable is_a User {
+if printable is User {
     print("user")
 }
 ```
@@ -1816,7 +1815,7 @@ fn print(msg: ?String) {
     // Option 3
     println(msg ?? "alternative-msg")
     // Option 4
-    println(msg ?! return)
+    println(msg ?? return)
     // Option 5
     if !isset(msg) : return
     println(msg)
@@ -1828,7 +1827,7 @@ fn print(msg: ?String) {
 `?.` reads through a value that may be null: `user?.address?.city` is null when
 `user` or its `address` is, and a null ends the rest of the chain, so steps that
 cannot be null use a plain `.`. The result is nullable, which combines with
-`??` and `?!`. A call without a result, like `user?.save()`, is skipped when the
+`??`. A call without a result, like `user?.save()`, is skipped when the
 value is null. Values cannot be changed through `?.`.
 
 ```rust
@@ -2155,7 +2154,7 @@ let datetime = time.DateTime.new(2026, 8, 8, 19, 7, 6, 123_456) ! panic("Invalid
 let from_str = time.DateTime.from_format(text, "Y-m-d H:i:s.u") ! panic("Invalid date")
 
 // Change
-let changed = datetime.add_days(1) !? datetime // Returns a new DateTime
+let changed = datetime.add_days(1) ! datetime // Returns a new DateTime
 datetime.modify_add_hours(2) _                 // Modifies the existing object
 
 // Format to string
@@ -2200,7 +2199,7 @@ use valk.time
 let amsterdam = time.zone("Europe/Amsterdam") ! panic("Unknown zone")
 let meeting = time.DateTime.new_in_zone(amsterdam, 2026, 3, 30, 9) ! panic("Invalid date")
 println(meeting)                             // 2026-03-30T09:00:00+02:00
-println(meeting.in_utc() !? meeting)         // 2026-03-30T07:00:00Z
+println(meeting.in_utc() ! meeting)         // 2026-03-30T07:00:00Z
 println(meeting.zone_abbreviation())         // CEST
 
 let here = time.DateTime.now_in_zone(time.local_zone())
@@ -2287,13 +2286,13 @@ vars.set("PORT", "8081")
 let worker = core.Process.start("./worker", env: vars) ! panic("worker failed to start")
 println(worker.id())
 worker.signal(.terminate) ! {}
-let status = worker.wait(timeout_ms: 5000) !? -1
+let status = worker.wait(timeout_ms: 5000) ! -1
 
 // Pipe data through a program
 let sorter = core.Process.start("sort", stdin: .pipe, stdout: .pipe) ! panic("sort failed to start")
 sorter.stdin.write("b\na\n") ! {}
 sorter.stdin.close() ! {}
-println(sorter.stdout.read_all() !? "") // a, b
+println(sorter.stdout.read_all() ! "") // a, b
 ```
 
 Each standard stream is `.inherit` (the default), `.pipe` or `.discard`, and
@@ -2310,8 +2309,8 @@ Coroutines let multiple functions make progress on one thread.
 ```rust
 let request_1 = co http.request("GET", "http://some-website/api/endpoint1")
 let request_2 = co http.request("GET", "http://some-website/api/endpoint2")
-let response_1 = await request_1 !? http.Response.empty(400)
-let response_2 = await request_2 !? http.Response.empty(400)
+let response_1 = await request_1 ! http.Response.empty(400)
+let response_2 = await request_2 ! http.Response.empty(400)
 ```
 
 Use `co` to start a coroutine and `await` to wait for its result.
@@ -2319,7 +2318,7 @@ An error's payload fields reach the `await` with its code.
 An error thrown by a coroutine reaches the `await`; a coroutine that is never
 awaited drops its error silently. A handler written after `await task` handles
 the await, including when the task is a direct call: write
-`await (task !? alt)` to handle the task expression instead.
+`await (task ! alt)` to handle the task expression instead.
 
 ```rust
 fn hi() { println("Hello") }
@@ -2406,7 +2405,7 @@ fn main() {
     jobs.send(Job { id: 1 }) ! panic("closed")
     jobs.send(Job { id: 2 }) ! panic("closed")
     jobs.close()
-    let total = (results.recv(1000) !? 0) + (results.recv(1000) !? 0)
+    let total = (results.recv(1000) ! 0) + (results.recv(1000) ! 0)
     worker.await()
     println(total) // 6
 }
@@ -2588,23 +2587,23 @@ Low-level code can place `@ignore_access` in a scope to bypass access checks.
 
 ## Value scopes
 
-With `value scopes` we can execute code that eventually returns a value.
+With value scopes `{ ... }`, we can execute statements and yield a value using `<-` (while `return` still returns from the enclosing function). Use `<--` to yield from an outer value scope across a nested block or error handler.
 
 ```rust
 let a = 5
-let b = <{
+let b = {
     println("Add 10")
-    return a + 10
+    <- a + 10
 }
 println(b) // 15
 ```
 
-This feature is very useful in error handling for when we want to provide an alternative value but also want to execute some code when it happens. e.g. for logging.
+This is useful in error and null handlers when you want to run code and yield an alternative value:
 
 ```rust
-let a = might_error() !? <{
+let a = might_error() ! {
     Mylogger.log("might_error() returned an error, this should not happen!")
-    return 0
+    <- 0
 }
 ```
 
@@ -2886,7 +2885,7 @@ Cookies are read from the request by name and set on the response:
 
 ```rust
 fn handler(req: http.Request) http.Response {
-    let session = req.cookie("session") !? ""
+    let session = req.cookie("session") ! ""
     let res = http.Response.html("Hello world!")
     let cookie = http.Cookie.new("session", new_id)
     cookie.max_age = 3600
@@ -2929,7 +2928,7 @@ let route = router.find(req.method, req.path) ! {
     if allowed.length == 0 : return http.Response.empty(404)
     return http.Response.empty(405, http.Headers { "Allow" => allowed.join(", ") })
 }
-let id = route.param(req.path, "id") !? ""
+let id = route.param(req.path, "id") ! ""
 ```
 
 `Response.stream(reader)` without a size sends the body as it is read, for
@@ -2972,7 +2971,7 @@ fn handler(req: &http.RequestView, res: http.ResponseWriter) {
         res.send_status(404)
         return
     }
-    let name = req.query_param("name") !? "world"
+    let name = req.query_param("name") ! "world"
     res.send("Hello " + name + "!", 200, "text/html")
 }
 
@@ -3380,7 +3379,7 @@ fn load_views() template.Engine {
 }
 
 fn handler(req: http.Request) http.Response {
-    return http.Response.html(views.render("index.html", data) !? "render failed")
+    return http.Response.html(views.render("index.html", data) ! "render failed")
 }
 ```
 
@@ -3762,7 +3761,7 @@ local struct Line {
 }
 
 fn parse_line(text: local &[u8]) Line {
-    let colon = text.index_of_byte(':') !? text.length
+    let colon = text.index_of_byte(':') ! text.length
     let rest = colon < text.length ? colon + 1 : colon
     return Line { key: text.view(0, colon), value: text.view(rest, text.length - rest) }
 }

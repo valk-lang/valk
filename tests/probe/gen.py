@@ -36,7 +36,7 @@ union UnionRef : &Item | int {}
 union UnionSlice : &[int] | int {}
 global probe_flag: bool (true)
 global probe_item: Item (Item{})
-global probe_ints: [int x 2] ({ 1, 2 })
+global probe_ints: [int x 2] (.{ 1, 2 })
 global keep: ?Item (null)
 global keep_ref: ?&Item (null)
 fn id_item(x: Item) Item { return x }
@@ -83,7 +83,7 @@ class ProbeImpl is ProbeIds {
 fn stash(x: Item) { keep = x }
 fn kept_n() int { return keep?.n ?? -1 }
 fn set_kept(n: int) {
-    let k = keep ?! return
+    let k = keep ?? return
     k.n = n
 }
 fn view2(p: &[int]) &[int] { return p.view(0, 2) }
@@ -103,7 +103,7 @@ def wrappers():
         return f
     return {
         "plain": W(lambda e, t, n: ([], e)),
-        "vscope": W(lambda e, t, n: ([], "<{ return %s }" % e)),
+        "vscope": W(lambda e, t, n: ([], "{ <- %s }" % e)),
         "ternary": W(lambda e, t, n: ([], "(probe_flag ? %s : %s)" % (e, e))),
         "ternary-other": W(lambda e, t, n: ([], "(probe_flag ? %s : %s)" % (e, TYPES[t][1]))),
         "tuple": W(lambda e, t, n: (["let t%d = (%s, 1)" % (n, e)], "t%d[0]" % n)),
@@ -132,7 +132,7 @@ def wrappers():
         "interface": W(lambda e, t, n: (["let pi%d: ProbeIds = ProbeImpl{}" % n], "pi%d.%s(%s)" % (n, TYPES[t][2], e))),
         "recursive": W(lambda e, t, n: ([], "rec_%s(%s, 2)" % (TYPES[t][2], e))),
         "co": W(lambda e, t, n: None if t != "item" else ([], "(await co id_item(%s))" % e)),
-        "nested-vscope-call": W(lambda e, t, n: ([], "<{ return id_%s(%s) }" % (TYPES[t][2], e))),
+        "nested-vscope-call": W(lambda e, t, n: ([], "{ <- id_%s(%s) }" % (TYPES[t][2], e))),
         "nested-ternary-tuple": W(lambda e, t, n: (["let t%d = (probe_flag ? %s : %s, 1)" % (n, e, e)], "t%d[0]" % n)),
     }
 
@@ -231,7 +231,7 @@ x.n = 5
 lock st as s { println((s.list.get(0) !? null)?.n ?? -1) }""", "0"),
     ("copy", "shared-fixed-array-then-reuse", "item",
      """let x = Item{}
-let s: atomic [Item x 1] = { @W(x) }
+let s: atomic [Item x 1] = .{ @W(x) }
 x.n = 5
 println(s[0].n)""", "0"),
     ("copy", "shared-list-literal-then-reuse", "item",
@@ -269,7 +269,7 @@ lock b as y { println((y.list.get(0) !? null)?.n ?? -1) }""", "0"),
 }
 println(probe_make()[0])""",
      """FN fn probe_make() &[int] {
-    let a: [int x 4] = { 1, 2, 3, 4 }
+    let a: [int x 4] = .{ 1, 2, 3, 4 }
     return @W(view2(a))
 }
 println(probe_make()[0])"""),
@@ -278,7 +278,7 @@ println(probe_make()[0])"""),
 let a = [int]{ 1, 2, 3, 4 }
 probe_kept = @W(view2(a))""",
      """FN global probe_kept: ?&[int] (null)
-let a: [int x 4] = { 1, 2, 3, 4 }
+let a: [int x 4] = .{ 1, 2, 3, 4 }
 probe_kept = @W(view2(a))"""),
     ("refuse", "lent-view-kept", "slice",
      """FN global probe_lent: ?&[int] (null)
@@ -287,7 +287,7 @@ let a = [int]{ 1, 2, 3, 4 }
 probe_lent = @W(probe_lend(a))""",
      """FN global probe_lent: ?&[int] (null)
 FN fn probe_lend(d: local &[int]) local &[int] { return d.view(1, 2) }
-let a: [int x 4] = { 1, 2, 3, 4 }
+let a: [int x 4] = .{ 1, 2, 3, 4 }
 probe_lent = @W(probe_lend(a))"""),
     ("refuse", "locked-escape", "item",
      """let st: atomic Lock[Store] = .new(Store{}) !!

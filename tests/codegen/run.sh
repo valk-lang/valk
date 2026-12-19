@@ -1536,14 +1536,14 @@ class VsNode {
 }
 fn susp_noop() $suspend {}
 fn find_in_vscope(limit: uint) uint {
-    let res = <{
+    let res = {
         let i: uint = 0
         while i < limit {
             let t = VsNode.tree(3)
-            if t.sum() > 2 && i > 2 : return i
+            if t.sum() > 2 && i > 2 : <- i
             i++
         }
-        return 0
+        <- 0
     }
     susp_noop()
     return res
@@ -1695,7 +1695,7 @@ echo "> Emit constant fixed-array initializers as private constant globals + mem
 ca_src="$workdir/const-array-init.valk"
 ca_ir="$workdir/const-array-init.ll"
 cat > "$ca_src" << 'EOF'
-global LUT: [u8 x 16] ({ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 })
+global LUT: [u8 x 16] (.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 })
 fn read_lut(i: uint) u8 {
     return LUT[i & 15]
 }
