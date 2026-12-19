@@ -1383,6 +1383,29 @@ for broken in 'X-Junk-Without-Colon\r\n\r\n' 'X-No-Length: 1\r\n\r\n{"x":1}' 'Co
     esac
 done
 
+# Hover on .* dereference and codeAction quickfix on deprecated syntax (?!, !?, is_a)
+mkdir -p "$workdir/v012-pkg/src/app"
+printf '{}\n' > "$workdir/v012-pkg/valk.json"
+printf 'union E { err }\ninterface I { fn id() int; }\nclass C is I { fn id() int { return 1 } }\nfn fallible() int !E { return 1 }\nfn deref_and_old(out: local mut &int, opt: ?int, iface: I) int {\n    out.* = 5\n    let a = opt ?! return 0\n    let b = fallible() !? 0\n    return (iface is_a C) ? a + b + out.* : 0\n}\n' > "$workdir/v012-pkg/src/app/v012.valk"
+
+count=$((count + 1))
+echo "> hover on .* shows dereferenced type and codeAction offers quickfix for ?!, !?, is_a"
+open_v012=$(notify_open_path "$workdir/v012-pkg/src/app/v012.valk")
+hover_deref=$(printf '{"jsonrpc":"2.0","id":30,"method":"textDocument/hover","params":{"textDocument":{"uri":"file://%s"},"position":{"line":5,"character":8}}}' "$workdir/v012-pkg/src/app/v012.valk")
+ca_v012=$(printf '{"jsonrpc":"2.0","id":31,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file://%s"},"range":{"start":{"line":6,"character":0},"end":{"line":9,"character":0}},"context":{"diagnostics":[]}}}' "$workdir/v012-pkg/src/app/v012.valk")
+out=$(printf '%s%s%s' \
+    "$(frame "$init")$(frame "$open_v012")" \
+    "$(frame "$hover_deref")" \
+    "$(frame "$ca_v012")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":30'*'```valk\nint\n```'*'"id":31'*'"title":"Replace '\''?!'\'' with '\''??'\''"'*'"title":"Replace '\''!?'\'' with '\''!'\''"'*'"title":"Replace '\''is_a'\'' with '\''is'\''"'*) ;;
+    *)
+        echo "# v0.12 hover on .* or deprecated syntax codeAction failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
 echo ""
 if [ "$failed" -ne 0 ]; then
     echo "# LSP tests failed"

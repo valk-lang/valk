@@ -185,7 +185,6 @@ extend Coro {
 
     // Takes events from the thread's epoll set, blocking when no coroutine is runnable
     static fn wait_for_events_epoll() {
-        @unsafe
         let events: [u8 x (io.EPOLL_EVENT_SIZE * EVENT_BATCH)] = @undefined
         let base = @ref(events[0]).@cast(ptr)
         if pending_sends.length > 0 : flush_sends()
@@ -195,26 +194,28 @@ extend Coro {
         let count: i32 = 0
         let failed = false
         let waited = false
-        if run_coros.length > 0 {
-            // Coroutines that only hand the thread to each other would pay a system call per
-            // round: events wait at most POLL_GAP_NS for them
-            if now - last_poll < POLL_GAP_NS : return
-            last_poll = now
-            count = io.epoll_wait_ns(base, EVENT_BATCH, 0)
-            failed = count < 0 && ext.get_errno() != ext.EINTR
-            if count == EVENT_BATCH : last_poll = 0
-        } else {
-            waited = true
-            // The nearest deadline, of a timer or a park, bounds the wait
-            let wait_ns = timer_wait_ns(now)
-            let cb_ns = cb_timer_wait_ns(now)
-            if cb_ns < wait_ns : wait_ns = cb_ns
-            let park_ms = park_wait_ms()
-            if park_ms != uint.$max && park_ms < wait_ns / 1_000_000 : wait_ns = park_ms * 1_000_000
-            gc.unlock()
-            count = io.epoll_wait_ns(base, EVENT_BATCH, wait_ns)
-            failed = count < 0 && ext.get_errno() != ext.EINTR
-            gc.lock()
+        @unsafe {
+            if run_coros.length > 0 {
+                // Coroutines that only hand the thread to each other would pay a system call per
+                // round: events wait at most POLL_GAP_NS for them
+                if now - last_poll < POLL_GAP_NS : return
+                last_poll = now
+                count = io.epoll_wait_ns(base, EVENT_BATCH, 0)
+                failed = count < 0 && ext.get_errno() != ext.EINTR
+                if count == EVENT_BATCH : last_poll = 0
+            } else {
+                waited = true
+                // The nearest deadline, of a timer or a park, bounds the wait
+                let wait_ns = timer_wait_ns(now)
+                let cb_ns = cb_timer_wait_ns(now)
+                if cb_ns < wait_ns : wait_ns = cb_ns
+                let park_ms = park_wait_ms()
+                if park_ms != uint.$max && park_ms < wait_ns / 1_000_000 : wait_ns = park_ms * 1_000_000
+                gc.unlock()
+                count = io.epoll_wait_ns(base, EVENT_BATCH, wait_ns)
+                failed = count < 0 && ext.get_errno() != ext.EINTR
+                gc.lock()
+            }
         }
         if failed : panic("Coroutine event wait failed")
         let i = 0
@@ -345,27 +346,28 @@ fn fd_input_drained(fd: Fd, owner: uint) {
 // Does the receive `waiter` asked for, if any, so the receives of a round follow each other
 // without the coroutines' own work in between. False when nothing was there: it waits on
 fn fd_receive(waiter: Coro, fd: Fd, slot: uint) bool {
-    @unsafe
     let buf = waiter.fd_recv_buf ?? return true
     let size = waiter.fd_recv_size
-    while true {
-        let got = ext.recv(fd, buf, size, ext.MSG_DONTWAIT)
-        if got >= 0 {
-            waiter.completion_res = got
-            // Less than asked for: that emptied the socket
-            let owned = fd_owners.get(slot) ! 0
-            if got > 0 && got.to(uint) < size && (owned & OWNER_CLOSED) == 0 : fd_owners.set(slot, owned | OWNER_EMPTY) _
+    @unsafe {
+        while true {
+            let got = ext.recv(fd, buf, size, ext.MSG_DONTWAIT)
+            if got >= 0 {
+                waiter.completion_res = got
+                // Less than asked for: that emptied the socket
+                let owned = fd_owners.get(slot) ! 0
+                if got > 0 && got.to(uint) < size && (owned & OWNER_CLOSED) == 0 : fd_owners.set(slot, owned | OWNER_EMPTY) _
+                break
+            }
+            let error = ext.get_errno()
+            if error == ext.EINTR : continue
+            if error == ext.EAGAIN {
+                let owned = fd_owners.get(slot) ! 0
+                if (owned & OWNER_CLOSED) == 0 : fd_owners.set(slot, owned | OWNER_EMPTY) _
+                return false
+            }
+            waiter.completion_res = 0 - error
             break
         }
-        let error = ext.get_errno()
-        if error == ext.EINTR : continue
-        if error == ext.EAGAIN {
-            let owned = fd_owners.get(slot) ! 0
-            if (owned & OWNER_CLOSED) == 0 : fd_owners.set(slot, owned | OWNER_EMPTY) _
-            return false
-        }
-        waiter.completion_res = 0 - error
-        break
     }
     waiter.fd_recv_buf = null
     return true
@@ -375,27 +377,28 @@ fn fd_receive(waiter: Coro, fd: Fd, slot: uint) bool {
 // in a row cost less than each between the work of two coroutines. A coroutine whose data
 // went out whole waits on for its input; another one runs, and deals with the rest
 fn flush_sends() {
-    @unsafe
-    each pending_sends as coro {
-        // Null: its wait ended in the meantime
-        let buf = coro.fd_send_buf ?? continue
-        coro.fd_send_buf = null
-        let size = coro.fd_send_size
-        let sent: int = 0
-        while true {
-            sent = ext.send(coro.fd_wait_fd, buf, size, ext.MSG_DONTWAIT | ext.MSG_NOSIGNAL)
-            if sent >= 0 || ext.get_errno() != ext.EINTR : break
+    @unsafe {
+        each pending_sends as coro {
+            // Null: its wait ended in the meantime
+            let buf = coro.fd_send_buf ?? continue
+            coro.fd_send_buf = null
+            let size = coro.fd_send_size
+            let sent: int = 0
+            while true {
+                sent = ext.send(coro.fd_wait_fd, buf, size, ext.MSG_DONTWAIT | ext.MSG_NOSIGNAL)
+                if sent >= 0 || ext.get_errno() != ext.EINTR : break
+            }
+            if sent < 0 {
+                let error = ext.get_errno()
+                sent = error == ext.EAGAIN ? 0 : 0 - error
+            }
+            coro.fd_send_done = sent
+            if sent >= 0 && sent.to(uint) == size : continue
+            fd_wait_leave(coro)
+            timer_remove(coro)
+            coro.poll_event = 0
+            schedule(coro)
         }
-        if sent < 0 {
-            let error = ext.get_errno()
-            sent = error == ext.EAGAIN ? 0 : 0 - error
-        }
-        coro.fd_send_done = sent
-        if sent >= 0 && sent.to(uint) == size : continue
-        fd_wait_leave(coro)
-        timer_remove(coro)
-        coro.poll_event = 0
-        schedule(coro)
     }
     pending_sends.clear()
 }

@@ -2555,5 +2555,56 @@ if [ "$depr_quiet" != "> Lint passed" ]; then
     exit 1
 fi
 
+echo "> valk fix rewrites deprecated ?!, !?, and is_a in place"
+"$VALK" fix "$depr_src" >/dev/null 2>&1 || {
+    echo "# valk fix failed on deprecated syntax"
+    exit 1
+}
+depr_fixed=$("$VALK" build "$depr_src" --lint 2>&1) || {
+    echo "# lint after valk fix failed:"
+    echo "$depr_fixed"
+    exit 1
+}
+depr_fixed=$(printf '%s' "$depr_fixed" | tr -d '\r')
+if [ "$depr_fixed" != "> Lint passed" ]; then
+    echo "# valk fix did not eliminate deprecated syntax warnings:"
+    echo "$depr_fixed"
+    exit 1
+fi
+
+echo "> Bare @unsafe directive warns on --lint and is silenced by --no-warn-deprecated"
+bare_unsafe_src="$workdir/bare-unsafe.valk"
+cat > "$bare_unsafe_src" <<'EOF'
+fn read0(p: *[u8]) u8 {
+    @unsafe
+    return p[0]
+}
+fn main() {
+    let a: [u8 x 1] = .{ 7 }
+    println("%{read0(@ref(a).@cast(*[u8]))}")
+}
+EOF
+bare_unsafe_out=$("$VALK" build "$bare_unsafe_src" --lint 2>&1) || {
+    echo "# bare @unsafe lint failed:"
+    echo "$bare_unsafe_out"
+    exit 1
+}
+if ! printf '%s\n' "$bare_unsafe_out" | grep -qF "Bare '@unsafe' is deprecated: use '@unsafe { ... }' or '@unsafe : ...'"; then
+    echo "# Missing bare @unsafe deprecation warning:"
+    echo "$bare_unsafe_out"
+    exit 1
+fi
+bare_unsafe_quiet=$("$VALK" build "$bare_unsafe_src" --lint --no-warn-deprecated 2>&1) || {
+    echo "# bare @unsafe --no-warn-deprecated failed:"
+    echo "$bare_unsafe_quiet"
+    exit 1
+}
+bare_unsafe_quiet=$(printf '%s' "$bare_unsafe_quiet" | tr -d '\r')
+if [ "$bare_unsafe_quiet" != "> Lint passed" ]; then
+    echo "# --no-warn-deprecated did not silence bare @unsafe:"
+    echo "$bare_unsafe_quiet"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 105"
+echo "# Test count: 107"

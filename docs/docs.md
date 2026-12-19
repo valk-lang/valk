@@ -3687,12 +3687,11 @@ let n : u32 = 7
 let bytes = @ref(n).@cast(*[u8 x 4])
 ```
 
-Place `@unsafe` in a scope to use these features in that scope and its child scopes:
+Use `@unsafe { ... }` or `@unsafe : ...` to allow these features in a scope:
 
 ```rust
 fn first(data: *[u8]) u8 {
-    @unsafe
-    return data[0]
+    @unsafe : return data[0]
 }
 ```
 
@@ -3740,9 +3739,10 @@ fn main() {
     println(first.a)  // 5
     println(second.a) // 10
 
-    @unsafe // mem.free takes a raw pointer
-    let pointer = mem.new[MyStruct](.{ a: 5, b: 100 })
-    defer mem.free(pointer)
+    @unsafe { // mem.free takes a raw pointer
+        let pointer = mem.new[MyStruct](.{ a: 5, b: 100 })
+        defer mem.free(pointer)
+    }
 }
 ```
 
@@ -3799,9 +3799,8 @@ functions cannot declare them.
 extern fn printf(format: cstring, ...) i32;
 
 fn main() {
-    @unsafe
     let count: i32 = 7
-    printf("\%d \%f\n".data_cstring, count, 1.5)
+    @unsafe : printf("\%d \%f\n".data_cstring, count, 1.5)
 }
 ```
 
