@@ -4,7 +4,24 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.11.7
+- Release 0.12.0
++ Language & syntax (with deprecations & `valk fix`):
+  + Postfix dereference `p.*` (replacing prefix `*p`, with LSP hover), `{ ... }` value scopes with `<-` / `<--`, unified `.{ ... }` initializers, and unified `??` / `!` / `is` operators (deprecating `?!`, `!?`, and `is_a` with `valk fix` and LSP quick-fixes)
+  + Scoped `@unsafe { ... }` / `@unsafe : ...` blocks (deprecating bare `@unsafe`)
+  + Non-escaping stack closures (`local fn`), adopted across stdlib collection callbacks (`Array`, `HashMap`, `FlatMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `Deque`)
+  + `$cold` function flag and `$likely` / `$unlikely` branch hints
+  + Unified `each` iteration hooks under `_each_*` (`_each_next`, `_each_value` preferred for single-variable `each`, `_each_iter`, `_each_begin`, `_each_end`, `_each_skip`), deprecating `_next` with `valk fix`
+  + Renamed finalizer hook `gc_free` to `_on_free` and deprecated `gc_free` and `.$offset` (in favor of `.@offset`) with `valk fix`; renamed `$noNewProperties` to `$no_new_properties`, `@willexit` to `$willexit`, and `@nobuffers` to `$nobuffers`; removed legacy `.$to` and `@shared_unsafe`
++ Breaking (stdlib API):
+  + `valk.http`: consolidated `form()` with `parse_form()` (`form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError`) and `json()` with `parse_json()` (`json() json.Value !json.ParseError`) on `Request`, `RequestView`, and `Context`, removing `parse_form()` and `parse_json()`
++ Standard library (`json`):
+  + Expanded `json.Document` / `json.View` into an owned mutable arena DOM (`clear`, `set_root`, `new_*`, `View.set*`, `remove`, `append*`, `prepend`) with `ViewIter` cursor iteration and faster parsing and encoding
++ Compiler & stdlib performance:
+  + Added `--prof-gen` and `--prof-opt {file}` CLI flags for LLVM IR profile-guided optimization (PGO)
+  + Added LLVM IR optimization hints (`fastcc` on internal functions, shared release out-of-bounds panic helpers)
+  + Embedded inline struct buffers in `json.Document`, `http.Headers`, and `core.Deque` (and fixed `locked Deque.grow` GC-ref offset transfer), marked `Mutex`/`RwLock` slow paths `$noinline $cold`, and added HTTP/1.1 parser fast paths (direction-specialized `parse_http_impl`, inline POST/chunked serving, and outlined cold parser paths)
++ Fixes (compiler, runtime & stdlib audit):
+  + Fixed compiler, codegen, loop-scratch bounds/aliasing, GC, TLS 1.3, QUIC, HTTP/1.1–3, WebSocket, `fs` static path boundary, `template` JS attribute escaping, `signal` pipe, `compress` zstd compaction, `io`, `sync`, and `core` audit issues
 
 + Release 0.11.6
 + Performance (`http`): fixed HTTP/1.1 head `read_size` oscillation on non-power-of-two requests (decaying only when read bytes are strictly below half of the current size) and tracked mid-handle flushes (`batch_flushed`) so HTTP/2 `heavy_responses` stays enabled for large streamed/static-file responses
