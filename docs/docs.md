@@ -1794,13 +1794,13 @@ each 0 .. 3 : print("x") // Without names: xxx
 each Array[int]{ 1, 2, 3, 4 } skip 2 as v, i : print("%v@%i ") // 3@2 4@3
 ```
 
-A class of your own works with `each` when it has `_next(index: uint) T !IterError`, which
+A class of your own works with `each` when it has `_each_next(index: uint) T !IterError`, which
 returns the item at `index` or throws `.end`:
 
 ```rust
 class Countdown {
     from: uint
-    fn _next(index: uint) uint !IterError {
+    fn _each_next(index: uint) uint !IterError {
         if index >= this.from : throw .end
         return this.from - index
     }

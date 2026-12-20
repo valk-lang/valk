@@ -615,7 +615,7 @@ for name in fixed_read bounded_read named_bounded_read fixed_write; do
 done
 
 native_each_body=$(sed -n '/^define .*__native_array_each__/,/^}/p' "$bounds_ir")
-if [[ "$native_each_body" != *"icmp ult"* ]] || [[ "$native_each_body" == *"_next"* ]]; then
+if [[ "$native_each_body" != *"icmp ult"* ]] || [[ "$native_each_body" == *"_each_next"* ]] || [[ "$native_each_body" == *"_next"* ]]; then
     echo "# Array each did not use native length/data iteration"
     echo "$native_each_body"
     exit 1
@@ -1892,19 +1892,19 @@ if grep -q 'alloc_typed\|gc_alloc\|__alloc' <<< "$lfn_body"; then
     exit 1
 fi
 
-echo "> Prefer _next_value over _next for single-variable each"
+echo "> Prefer _each_value over _each_next for single-variable each"
 nv_src="$workdir/each-next-value.valk"
 nv_ir="$workdir/each-next-value.ll"
 cat > "$nv_src" <<'EOF'
 class Seq {
     len: uint
 
-    fn _next(i: uint) (uint, String) !IterError $noinline {
+    fn _each_next(i: uint) (uint, String) !IterError $noinline {
         if i >= this.len : throw .end
         return (i, "k")
     }
 
-    fn _next_value(i: uint) uint !IterError $noinline {
+    fn _each_value(i: uint) uint !IterError $noinline {
         if i >= this.len : throw .end
         return i
     }
@@ -1926,13 +1926,13 @@ if ! out=$("$VALK" build "$nv_src" --ir --no-warn -o "$nv_ir" 2>&1); then
     exit 1
 fi
 nv_body=$(awk '/^define .*@.*__sum_values__/,/^}/' "$nv_ir")
-if ! grep -q '_next_value__' <<< "$nv_body"; then
-    echo "# Expected sum_values to call _next_value"
+if ! grep -q '_each_value__' <<< "$nv_body"; then
+    echo "# Expected sum_values to call _each_value"
     echo "$nv_body"
     exit 1
 fi
-if grep -q '_next__' <<< "$nv_body"; then
-    echo "# Expected sum_values not to call _next"
+if grep -q '_each_next__' <<< "$nv_body"; then
+    echo "# Expected sum_values not to call _each_next"
     echo "$nv_body"
     exit 1
 fi

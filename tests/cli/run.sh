@@ -2686,5 +2686,61 @@ if command -v llvm-profdata >/dev/null 2>&1 && command -v clang >/dev/null 2>&1;
     fi
 fi
 
+echo "> Deprecated _next iterator hook warns on --lint and is silenced by --no-warn-deprecated"
+depr_next_src="$workdir/deprecated-next.valk"
+cat > "$depr_next_src" <<'EOF'
+class OldSeq {
+    len: uint
+
+    fn _next(index: uint) uint !IterError {
+        if index >= this.len : throw .end
+        return index
+    }
+}
+fn main() {
+    let sum: uint = 0
+    each OldSeq { len: 4 } as n : sum += n
+    println("%sum")
+}
+EOF
+depr_next_out=$("$VALK" build "$depr_next_src" --lint 2>&1) || {
+    echo "# deprecated _next lint failed:"
+    echo "$depr_next_out"
+    exit 1
+}
+if ! printf '%s\n' "$depr_next_out" | grep -qF "'_next' is deprecated: use '_each_next' instead"; then
+    echo "# Missing deprecation warning for _next:"
+    echo "$depr_next_out"
+    exit 1
+fi
+depr_next_quiet=$("$VALK" build "$depr_next_src" --lint --no-warn-deprecated 2>&1) || {
+    echo "# deprecated _next --no-warn-deprecated failed:"
+    echo "$depr_next_quiet"
+    exit 1
+}
+depr_next_quiet=$(printf '%s' "$depr_next_quiet" | tr -d '\r')
+if [ "$depr_next_quiet" != "> Lint passed" ]; then
+    echo "# --no-warn-deprecated did not silence _next deprecation:"
+    echo "$depr_next_quiet"
+    exit 1
+fi
+
+echo "> valk fix rewrites deprecated _next to _each_next in place"
+"$VALK" fix "$depr_next_src" >/dev/null 2>&1 || {
+    echo "# valk fix failed on deprecated _next"
+    exit 1
+}
+depr_next_fixed=$("$VALK" build "$depr_next_src" --lint 2>&1) || {
+    echo "# lint after valk fix on _next failed:"
+    echo "$depr_next_fixed"
+    exit 1
+}
+depr_next_fixed=$(printf '%s' "$depr_next_fixed" | tr -d '\r')
+if [ "$depr_next_fixed" != "> Lint passed" ]; then
+    echo "# valk fix did not eliminate _next deprecation warning:"
+    echo "$depr_next_fixed"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 108"
+echo "# Test count: 110"

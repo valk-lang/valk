@@ -1125,7 +1125,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 ```
 
 ```js
-// Ends an iteration: an iterator's `_next` method throws `end` when no items are left.
+// Ends an iteration: an iterator's `_each_next` method throws `end` when no items are left.
 + union IterError {
     end
 

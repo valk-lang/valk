@@ -3673,7 +3673,7 @@ Returns the items as a new array in heap order, which is not sorted.
 A resource could not be created or set up (`init`).
 
 ```js
-// Ends an iteration: an iterator's `_next` method throws `end` when no items are left.
+// Ends an iteration: an iterator's `_each_next` method throws `end` when no items are left.
 + union IterError {
     end
 
@@ -3683,7 +3683,7 @@ A resource could not be created or set up (`init`).
 
 ### IterError
 
-Ends an iteration: an iterator's `_next` method throws `end` when no items are left.
+Ends an iteration: an iterator's `_each_next` method throws `end` when no items are left.
 
 ```js
 // A typed reference to an item of an `Arena[T]`: one 32-bit number, and `?Link[T]` takes no more room, so items can refer to each other at a fraction of the cost of objects.
