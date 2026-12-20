@@ -1179,6 +1179,8 @@ You can create anonymous functions using the `fn` keyword. A function literal th
 
 A raw function pointer can convert to a closure with a compatible signature. Use `fn` for callbacks that accept both raw function pointers and closures.
 
+Use `local fn(...)` for callbacks that do not escape the call (such as `Array.filter` or `Array.sort`). Any `fn` widens to `local fn`, and a closure passed to a `local fn` parameter keeps its captured values on the stack without allocating on the heap and may capture `local` borrows such as `local &[u8]` or `local mut &T`.
+
 `object.method` binds the object as its receiver and requires a `fn` callback. It cannot convert to `fnptr`. `Type.method` leaves the receiver as the first argument and can be used as either kind of callback. An atomic callback can bind an atomic receiver.
 
 Where the function type is known, such as an argument or a typed variable, a

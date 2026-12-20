@@ -1859,6 +1859,39 @@ if ! grep -q 'call i1 @llvm.expect.i1(i1 .*, i1 true)' "$hint_ir"; then
     exit 1
 fi
 
+echo "> Stack-allocate local fn closure env without GC allocation"
+lfn_src="$workdir/local-fn.valk"
+lfn_ir="$workdir/local-fn.ll"
+cat > "$lfn_src" <<'EOF'
+fn run_local(x: int, cb: local fn(int)(int)) int $noinline {
+    return cb(x)
+}
+
+fn call_local(a: int, b: int) int $noinline {
+    return run_local(a, fn(v) => v + b)
+}
+
+fn main() {
+    if call_local(10, 5) != 15 : panic("bad")
+}
+EOF
+if ! out=$("$VALK" build "$lfn_src" --ir --no-warn -o "$lfn_ir" 2>&1); then
+    echo "# Failed to emit local-fn IR"
+    echo "$out"
+    exit 1
+fi
+lfn_body=$(awk '/^define .*@.*__call_local__/,/^}/' "$lfn_ir")
+if ! grep -q 'alloca \[[0-9]* x i8\]' <<< "$lfn_body"; then
+    echo "# Expected stack alloca for local fn capture env in call_local"
+    echo "$lfn_body"
+    exit 1
+fi
+if grep -q 'alloc_typed\|gc_alloc\|__alloc' <<< "$lfn_body"; then
+    echo "# Unexpected GC allocation for local fn capture env in call_local"
+    echo "$lfn_body"
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 61"
+echo "# Test count: 62"
 echo ""

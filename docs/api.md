@@ -356,15 +356,15 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     ~ size: uint
 
     // Returns whether `func` returns true for every element; true when empty.
-    + fn all(func: fn(T)(bool)) bool
+    + fn all(func: local fn(T)(bool)) bool
     // Returns whether `func` returns true for at least one element; false when empty.
-    + fn any(func: fn(T)(bool)) bool
+    + fn any(func: local fn(T)(bool)) bool
     // Appends `item` to the end, growing the storage when it is full.
     + fn append(item: T, unique: bool (false)) void
     // Appends every element of `items` in order; with `unique`, each one is skipped when an equal item is already present (tracked in a set for integers and types with `hash`).
     + fn append_many(items: local &[T], unique: bool (false)) void
     // Searches this sorted array for `value` in O(log n).
-    + fn binary_search(value: T, func: ?fn(T, T)(bool) (null)) (bool, uint)
+    + fn binary_search(value: T, func: ?local fn(T, T)(bool) (null)) (bool, uint)
     // Removes every element.
     + fn clear(reduce_size: bool (false)) void
     // Returns a deep copy: a new array holding a clone of every element.
@@ -374,27 +374,27 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Returns a shallow copy: a new array holding the same elements.
     + fn copy() Array[T]
     // Returns how many elements satisfy `func`.
-    + fn count(func: fn(T)(bool)) uint
+    + fn count(func: local fn(T)(bool)) uint
     // Returns whether both arrays have the same length and equal elements at each index.
     + fn equals(array: Array[T]) bool
     // Returns whether both arrays hold the same elements the same number of times, in any order.
     + fn equals_ignore_order(array: Array[T]) bool
     // Removes the elements for which `func` returns true and returns them in their original order.
-    + fn extract(func: ?fn(T)(bool) (null)) Array[T]
+    + fn extract(func: ?local fn(T)(bool) (null)) Array[T]
     // Creates an array holding `amount` copies of `value`; backs `Array[T]{ value x amount }`.
     + static fn fill(value: T, amount: uint) Array[T]
     // Returns a new array of the elements for which `func` returns true; this array is unchanged.
-    + fn filter(func: ?fn(T)(bool) (null)) Array[T]
+    + fn filter(func: ?local fn(T)(bool) (null)) Array[T]
     // Returns the first element for which `func` returns true.
-    + fn find(func: fn(T)(bool)) T !LookupError
+    + fn find(func: local fn(T)(bool)) T !LookupError
     // Returns the index of the first element for which `func` returns true.
-    + fn find_index(func: fn(T)(bool)) uint !LookupError
+    + fn find_index(func: local fn(T)(bool)) uint !LookupError
     // Returns the first element without removing it.
     + fn first() T !LookupError
     // Grows the storage, doubling its size, until `index` is a valid slot; the length does not change.
     + fn fit_index(index: uint) void
     // Applies `func` to each element and flattens the returned arrays into a single array.
-    + fn flat_map[R](func: fn(T)(Array[R])) Array[R]
+    + fn flat_map[R](func: local fn(T)(Array[R])) Array[R]
     // Builds an array from a JSON array, converting each item with `to_type`.
     + static fn from_json_value_auto[X](value: X) Array[T] !LookupError
     // Returns the element at `index`.
@@ -418,13 +418,13 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Returns the last element without removing it.
     + fn last() T !LookupError
     // Returns a new array holding `func` applied to each element, in order.
-    + fn map[R](func: fn(T)(R)) Array[R]
+    + fn map[R](func: local fn(T)(R)) Array[R]
     // Returns the element with the largest key; on a tie, the first of them.
-    + fn max_by[K](key: fn(T)(K)) T !LookupError
+    + fn max_by[K](key: local fn(T)(K)) T !LookupError
     // Returns a new array with the elements of this array followed by those of `items`.
     + fn merge(items: Array[T]) Array[T]
     // Returns the element with the smallest key; on a tie, the first of them.
-    + fn min_by[K](key: fn(T)(K)) T !LookupError
+    + fn min_by[K](key: local fn(T)(K)) T !LookupError
     // Creates an empty array with room for `capacity` elements before it has to grow.
     + static fn new(capacity: uint (0)) Array[T]
     // Removes and returns the first element, shifting the rest down (O(n)).
@@ -438,7 +438,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Returns a new array with a copy of up to `amount` elements starting at `start`.
     + fn range(offset: uint, length: uint) Array[T]
     // Folds the elements left to right into one value, starting from `init`.
-    + fn reduce[R](init: R, func: fn(R, T)(R)) R
+    + fn reduce[R](init: R, func: local fn(R, T)(R)) R
     // Removes the element at `index` and shifts the following elements down.
     + fn remove(index: uint) void
     // Removes every element equal to an earlier one, keeping first occurrences in order.
@@ -446,7 +446,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Removes the first element equal to `value`, shifting the rest down; does nothing when it is absent.
     + fn remove_value(value: T) void
     // Removes the elements for which `func` returns true, keeping the order of the rest.
-    + fn remove_where(func: ?fn(T)(bool) (null)) void
+    + fn remove_where(func: ?local fn(T)(bool) (null)) void
     // Reverses the order of the elements in place.
     + fn reverse() void
     // Returns a copy with the elements in reverse order.
@@ -462,13 +462,13 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Returns a copy with the elements in random order; see `shuffle`.
     + fn shuffled(rng: ?Rng (null)) Array[T]
     // Sorts the elements in place, ascending by default.
-    + fn sort(func: ?fn(T, T)(bool) (null)) void
+    + fn sort(func: ?local fn(T, T)(bool) (null)) void
     // Sorts the elements in place by the value `key` gives for each, ascending.
-    + fn sort_by[K](key: fn(T)(K)) void
+    + fn sort_by[K](key: local fn(T)(K)) void
     // Returns a sorted copy, ascending by default; `func` works as in `sort`.
-    + fn sorted(func: ?fn(T, T)(bool) (null)) Array[T]
+    + fn sorted(func: ?local fn(T, T)(bool) (null)) Array[T]
     // Returns a copy sorted by `key`; see `sort_by`.
-    + fn sorted_by[K](key: fn(T)(K)) Array[T]
+    + fn sorted_by[K](key: local fn(T)(K)) Array[T]
     // Exchanges the elements at `index_a` and `index_b`; does nothing when either is out of range.
     + fn swap(index_a: uint, index_b: uint) void
     // Removes the element at `index` by moving the last element into its slot.
@@ -535,15 +535,15 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Removes `key` and its value; does nothing when `key` is not in the map.
     + fn remove(key: K) void
     // Removes the entries for which `func` returns true.
-    + fn remove_where(func: fn(T, K)(bool)) void
+    + fn remove_where(func: local fn(T, K)(bool)) void
     // Keeps only the entries for which `func` returns true.
-    + fn retain(func: fn(T, K)(bool)) void
+    + fn retain(func: local fn(T, K)(bool)) void
     // Stores `value` under `key`, replacing the value of an existing entry in place.
     + fn set(key: K, value: T) void
     // Adds a new entry for `key`.
     + fn set_unique(key: K, value: T) void !LookupError
     // Replaces the value under `key` with what `change` returns and returns the new value.
-    + fn update(key: K, change: fn(?T)(T)) T
+    + fn update(key: K, change: local fn(?T)(T)) T
     // Returns a new array of the values in ascending key order.
     + fn values() Array[T]
 }
@@ -617,9 +617,9 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Removes `value` and returns true when it was present.
     + fn remove(value: T) bool
     // Removes the values for which `func` returns true.
-    + fn remove_where(func: fn(T)(bool)) void
+    + fn remove_where(func: local fn(T)(bool)) void
     // Keeps only the values for which `func` returns true; the opposite of `remove_where`.
-    + fn retain(func: fn(T)(bool)) void
+    + fn retain(func: local fn(T)(bool)) void
     // Returns a new set with the values in this set or in `other`; backs `a + b` (`$add`).
     + fn union(other: BTreeSet[T]) BTreeSet[T]
 }
@@ -940,9 +940,9 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Removes the entry for `key`, keeping the order of the rest; does nothing when absent.
     + fn remove(key: K) void
     // Removes the entries for which `func` returns true; the rest keep their order.
-    + fn remove_where(func: fn(T, K)(bool)) void
+    + fn remove_where(func: local fn(T, K)(bool)) void
     // Keeps only the entries for which `func` returns true; the opposite of `remove_where`.
-    + fn retain(func: fn(T, K)(bool)) void
+    + fn retain(func: local fn(T, K)(bool)) void
     // Stores `value` under `key`, replacing the value of an existing entry in place.
     + fn set(key: K, value: T) void
     // Adds a new entry for `key` at the end.
@@ -1002,9 +1002,9 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + static fn new(capacity: uint (0)) HashMap[K, T]
     + fn remove(key: K) void
     // Removes the entries for which `func` returns true; the rest keep their order.
-    + fn remove_where(func: fn(T, K)(bool)) void
+    + fn remove_where(func: local fn(T, K)(bool)) void
     // Keeps only the entries for which `func` returns true; the opposite of `remove_where`.
-    + fn retain(func: fn(T, K)(bool)) void
+    + fn retain(func: local fn(T, K)(bool)) void
     // Stores `value` under `key`, replacing the value of an existing entry in place.
     + fn set(key: K, value: T) void
     // Adds a new entry for `key`.
@@ -1012,7 +1012,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     // Reorders the entries so iteration, `keys` and `values` follow ascending key order.
     + fn sort_keys() void
     // Stores what `change` makes of the current value (`null` when there is none), and returns it.
-    + fn update(key: K, change: fn(?T)(T)) T
+    + fn update(key: K, change: local fn(?T)(T)) T
     // Returns a new array of the values, in entry order.
     + fn values() Array[T]
 }
@@ -1077,9 +1077,9 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + static fn new(capacity: uint (0)) HashSet[T]
     + fn remove(value: T) bool
     // Removes the values for which `func` returns true; the rest keep their order.
-    + fn remove_where(func: fn(T)(bool)) void
+    + fn remove_where(func: local fn(T)(bool)) void
     // Keeps only the values for which `func` returns true; the opposite of `remove_where`.
-    + fn retain(func: fn(T)(bool)) void
+    + fn retain(func: local fn(T)(bool)) void
     // Returns a new set with the values in this set or in `other`; backs `a + b` (`$add`).
     + fn union(other: HashSet[T]) HashSet[T]
 }
