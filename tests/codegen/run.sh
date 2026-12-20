@@ -524,7 +524,7 @@ if ! grep -q '^define dso_local i64 @"exported_function"' "$export_ir" \
     exit 1
 fi
 
-if ! grep -q '^define dso_local i64 @".*__export_helper__' "$export_ir" \
+if ! grep -q '^define dso_local .*i64 @".*__export_helper__' "$export_ir" \
     || grep -q 'unreachable_function' "$export_ir" \
     || grep -q 'unreachable_global' "$export_ir"; then
     echo "# Export reachability did not retain dependencies and discard unused definitions"
@@ -927,7 +927,7 @@ for target in linux-x64 macos-x64 macos-arm64 win-x64; do
         fi
     done
     invoke=$(sed -n '/^define .*__<fnptr.invoke\./,/^}/p' "$ir")
-    if [[ "$invoke" != *'(ptr %closure.data, i64 %arg.0)'* ]] \
+    if ! grep -Eq '\(ptr %closure\.data, i64 (noundef )?%arg\.0\)' <<< "$invoke" \
         || ! grep -Eq 'call i64 %[^ ]+\(i64 %[^)]+\)' <<< "$invoke"; then
         echo "# Dynamic closure adapter did not forward the raw pointer signature on $target"
         echo "$invoke"
@@ -1381,7 +1381,7 @@ host_body=$(sed -n '/^define .*__in_region__[0-9]*"(/,/^}/p' "$region_ir")
 if [[ -z "$copy_body" || "$copy_body" == *'__Pool__get__'* || "$copy_body" == *'br i1 false, label %rg.object'* ]] \
     || [ "$(grep -c '__region_alloc__.*(ptr %rg\.in\.0, ' <<< "$copy_body")" -ne 2 ] \
     || [ "$(grep -c 'call .*__Node__tree__[0-9]*\.rg"(ptr %rg\.in\.0, ' <<< "$copy_body")" -ne 2 ] \
-    || [[ "$host_body" == *' = alloca [32 x i64]'* || "$host_body" != *'%"rg.0" = call ptr @'*'__region_init__'* || "$host_body" != *'__region_exit__'* ]] \
+    || [[ "$host_body" == *' = alloca [32 x i64]'* || "$host_body" != *'%"rg.0" = call '*'ptr @'*'__region_init__'* || "$host_body" != *'__region_exit__'* ]] \
     || [ "$(grep -c 'call .*__Node__tree__[0-9]*\.rg"(ptr %"rg\.0", ' <<< "$host_body")" -ne 1 ] \
     || grep -q 'call .*__Node__tree__[0-9]*"(' <<< "$host_body"; then
     echo "# The tree is not built in a region of in_region, or its copy still asks the collector"
@@ -1715,6 +1715,111 @@ if ! grep -Eq '@"valk\.const\.[0-9]+" = private unnamed_addr constant \[16 x i8\
     exit 1
 fi
 
+echo "> Emit LLVM param/return attrs, class-field TBAA, throw branch weights, release OOB helper, and fastcc"
+opt6_src="$workdir/llvm-opt-hints.valk"
+opt6_ir="$workdir/llvm-opt-hints.ll"
+opt6_bin="$workdir/llvm-opt-hints"
+cat > "$opt6_src" << 'EOF'
+union OptErr { bad }
+
+interface Getter {
+    fn get_val() int;
+}
+
+class OptBox is Getter {
+    v: int (0)
+    f: f64 (1.5)
+    p: ?ptr (null)
+
+    fn get_val() int $noinline {
+        return this.v
+    }
+}
+
+fn opt_work(box: OptBox, buf: local &[u8], i: uint) int !OptErr $noinline {
+    if i >= buf.length : throw .bad
+    box.v = buf[i].to(int)
+    box.f = 2.5
+    box.p = null
+    return box.v
+}
+
+fn opt_plain(x: int) int $noinline {
+    return x + 1
+}
+
+fn main(args: Array[String]) {
+    let b = OptBox { v: 7 }
+    let data: [u8 x 2] = .{ 10, 20 }
+    if args.length > 1 && args[1] == "oob" {
+        let idx: uint = 5
+        println(data[idx])
+        return
+    }
+    let r = opt_work(b, &data, 1) ! 0
+    let g: Getter = b
+    let fp: fnptr(int)(int) = opt_plain
+    let cl: fn(int)(int) = opt_plain
+    let bm: fn()(int) = b.get_val
+    if r != 20 || g.get_val() != 20 || fp(4) != 5 || cl(6) != 7 || bm() != 20 {
+        panic("unexpected result")
+    }
+}
+EOF
+if ! "$VALK" build "$opt6_src" --release --ir --no-warn -o "$opt6_ir" >/dev/null 2>&1; then
+    echo "# Failed to emit IR for llvm-opt-hints fixture"
+    "$VALK" build "$opt6_src" --release --ir --no-warn -o "$opt6_ir" || true
+    exit 1
+fi
+opt6_work=$(sed -n '/^define .*__opt_work__/,/^}/p' "$opt6_ir")
+if ! grep -q 'fastcc ' <<< "$opt6_work"; then
+    echo "# Expected fastcc on internal function opt_work"
+    echo "$opt6_work"
+    exit 1
+fi
+if ! grep -q 'noundef nonnull align 8 dereferenceable(' <<< "$opt6_work"; then
+    echo "# Expected noundef nonnull align 8 dereferenceable(N) on class parameter"
+    echo "$opt6_work"
+    exit 1
+fi
+if ! grep -q '!tbaa !11' <<< "$opt6_work" || ! grep -q '!tbaa !12' <<< "$opt6_work" || ! grep -q '!tbaa !13' <<< "$opt6_work"; then
+    echo "# Expected class-field TBAA tags !11, !12, !13 in opt_work"
+    echo "$opt6_work"
+    exit 1
+fi
+if ! grep -q '!prof !14' <<< "$opt6_work"; then
+    echo "# Expected unlikely branch weight !prof !14 on throw branch in opt_work"
+    echo "$opt6_work"
+    exit 1
+fi
+if ! grep -q 'call fastcc void @.*__panic_index_oob__' <<< "$opt6_work"; then
+    echo "# Expected 0-arg panic_index_oob helper in release IR"
+    echo "$opt6_work"
+    exit 1
+fi
+if ! grep -q '^define .*noalias noundef nonnull align 8 ptr @.*__alloc_typed' "$opt6_ir" \
+    && ! grep -q '^define .*noalias ' "$opt6_ir"; then
+    echo "# Expected noalias return attribute on allocator"
+    exit 1
+fi
+if ! out=$("$VALK" build "$opt6_src" --release --no-warn -o "$opt6_bin" 2>&1); then
+    echo "# Failed to compile llvm-opt-hints release binary"
+    echo "$out"
+    exit 1
+fi
+if ! "$opt6_bin"; then
+    echo "# llvm-opt-hints release binary failed normal run"
+    exit 1
+fi
+if out=$("$opt6_bin" oob 2>&1); then
+    echo "# llvm-opt-hints release binary did not panic on OOB"
+    exit 1
+fi
+if [[ "$out" != *'Index out of bounds'* ]]; then
+    echo "# Unexpected OOB panic output in release binary: $out"
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 59"
+echo "# Test count: 60"
 echo ""
