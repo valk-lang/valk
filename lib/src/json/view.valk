@@ -1,6 +1,7 @@
 @ignore_access
 
 use core
+use gc
 use mem
 use io
 
@@ -41,7 +42,95 @@ struct DocNode {
 
 // The members of the containers being parsed; parsing never suspends, so a thread needs one
 global doc_stack: Array[u32] (Array[u32]{})
+global doc_escape_buf: ByteBuffer (ByteBuffer.new(0))
 value DOC_STACK_KEEP (65536)
+
+struct DocBuf[T] {
+    owner: ?gc.GcPtr (null)
+    data: *[T] (0.@cast(*[T]))
+    size: uint (0)
+    length: uint (0)
+
+    fn items() *[T] $inline {
+        return this.data
+    }
+
+    fn get(index: uint) T $offset $inline {
+        if index >= this.length : panic("DocBuf index out of bounds")
+        @unsafe : return this.data[index]
+    }
+
+    fn set(index: uint, value: T) $offset_assign $inline {
+        if index >= this.length : panic("DocBuf index out of bounds")
+        @unsafe : this.data[index] = value
+    }
+
+    fn clear() $inline {
+        this.length = 0
+    }
+
+    fn grow(need: uint) $noinline $cold {
+        let new_cap = this.size == 0 ? 16 : this.size * 2
+        while new_cap < need : new_cap *= 2
+        @unsafe {
+            let block = [T]{ @undefined x new_cap }
+            if this.length > 0 : mem.copy_bytes(this.data.@cast(ptr), block.data.@cast(ptr), this.length * size_of(T))
+            this.owner = block.owner
+            this.data = block.data
+            this.size = new_cap
+        }
+    }
+
+    fn fit(need: uint) $inline {
+        if $unlikely(need > this.size) : this.grow(need)
+    }
+
+    fn append(item: T) $inline {
+        let len = this.length
+        if $unlikely(len >= this.size) : this.grow(len + 1)
+        @unsafe : this.data[len] = item
+        this.length = len + 1
+    }
+}
+
+struct DocBytes {
+    block: String ("")
+    data: *[u8] (0.@cast(*[u8]))
+    size: uint (0)
+    length: uint (0)
+
+    fn clear() $inline {
+        this.length = 0
+    }
+
+    fn view(offset: uint (0), len: uint (uint.$max)) local &[u8] $inline {
+        if offset >= this.length : return [u8]{}
+        let remain = this.length - offset
+        let count = len > remain ? remain : len
+        @unsafe : return [u8]{ owner: this.block.owner, data: this.data.@offset(offset), length: count }
+    }
+
+    fn grow(need: uint) $noinline $cold {
+        let new_cap = this.size == 0 ? 64 : this.size * 2
+        while new_cap < need : new_cap *= 2
+        let storage = String.alloc_unfilled(new_cap)
+        let dst: *[u8] = storage.data
+        @unsafe {
+            if this.length > 0 : mem.copy_bytes(this.data, dst, this.length)
+        }
+        this.block = storage
+        this.data = dst
+        this.size = new_cap
+    }
+
+    fn shrink(max_cap: uint) $noinline $cold {
+        let storage = String.alloc_unfilled(max_cap)
+        this.block = storage
+        this.data = storage.data
+        this.size = max_cap
+        this.length = 0
+    }
+}
 
 fn doc_stack_push(item: u32) $inline {
     let stack = doc_stack
@@ -88,11 +177,11 @@ fn doc_copy_bytes(src: *[u8], dst: *[u8], len: uint) $inline {
     }
 }
 
-// The storage of a parsed document: nodes, links, and owned string bytes live in flat buffers
+// The storage of a parsed document: nodes, links, and owned string bytes live in inline flat buffers
 class Doc {
-    - nodes: Array[DocNode] (Array[DocNode]{})
-    - links: Array[u32] (Array[u32]{})
-    - text_buf: ByteBuffer (ByteBuffer.new(256))
+    - nodes: DocBuf[DocNode] (.{})
+    - links: DocBuf[u32] (.{})
+    - text_buf: DocBytes (.{})
     - maps: ?Array[Map[uint]] (null)
     - root_index: u32 (0)
 
@@ -101,27 +190,20 @@ class Doc {
     }
 
     - fn append_text(src: *[u8], len: uint) u32 $inline {
-        let buf = this.text_buf
-        let off = buf.length
+        let off = this.text_buf.length
         if len > 0 {
-            if buf.size - off < len : buf.reserve(len)
-            @unsafe {
-                doc_copy_bytes(src, buf.data.@cast(*[u8]).@offset(off), len)
-                buf.length = off + len
-            }
+            if $unlikely(this.text_buf.size - off < len) : this.text_buf.grow(off + len)
+            @unsafe : doc_copy_bytes(src, this.text_buf.data.@offset(off), len)
+            this.text_buf.length = off + len
         }
         return off.to(u32)
     }
 
     - fn add(tag: u8, a: u32, b: u32) u32 $inline {
-        let nodes = this.nodes
-        let len = nodes.length
-        if len < nodes.size {
-            @ptrv(nodes.items(), DocNode, len) = DocNode { tag: tag, a: a, b: b }
-            @unsafe : nodes.length = len + 1
-            return len.to(u32)
-        }
-        nodes.append(DocNode { tag: tag, a: a, b: b })
+        let len = this.nodes.length
+        if $unlikely(len >= this.nodes.size) : this.nodes.grow(len + 1)
+        @ptrv(this.nodes.data, DocNode, len) = DocNode { tag: tag, a: a, b: b }
+        this.nodes.length = len + 1
         return len.to(u32)
     }
 
@@ -161,25 +243,24 @@ class Doc {
     // Moves the links a container collected from the stack to their final place
     - fn close_container(node: u32, mark: uint) {
         let stack = doc_stack
-        let links = this.links
         let stack_count = stack.length - mark
         let is_obj = this.nodes[node.to(uint)].tag == DOC_OBJECT
         let count = is_obj ? (stack_count >> 1) : stack_count
         let has_map = is_obj && count > DOC_MAP_MEMBERS
         if has_map {
-            links.append(DOC_MAP_UNBUILT)
+            this.links.append(DOC_MAP_UNBUILT)
         }
-        let first = links.length.to(u32)
+        let first = this.links.length.to(u32)
         if stack_count > 0 {
             let end_idx = first.to(uint) + stack_count
-            if end_idx > links.size : links.fit_index(end_idx - 1)
+            this.links.fit(end_idx)
             @unsafe {
-                mem.copy_bytes(stack.items().@cast(ptr) + mark * size_of(u32), links.items().@cast(ptr) + first.to(uint) * size_of(u32), stack_count * size_of(u32))
-                links.length = end_idx
+                mem.copy_bytes(stack.items().@cast(ptr) + mark * size_of(u32), this.links.data.@cast(ptr) + first.to(uint) * size_of(u32), stack_count * size_of(u32))
+                this.links.length = end_idx
                 stack.length = mark
             }
         }
-        let item = @ref(@ptrv(this.nodes.items(), DocNode, node.to(uint)))
+        let item = @ref(@ptrv(this.nodes.data, DocNode, node.to(uint)))
         item.a = first
         item.b = count.to(u32)
         item.flags = has_map ? DOC_FLAG_MAP : 0
@@ -259,17 +340,16 @@ class Doc {
         let new_exp: uint = 2
         while (1.to(uint) << new_exp) < need : new_exp++
         let new_cap = 1.to(uint) << new_exp
-        let links = this.links
-        let new_first = links.length
+        let new_first = this.links.length
         let end_idx = new_first + new_cap
-        if end_idx > links.size : links.fit_index(end_idx - 1)
+        this.links.fit(end_idx)
         @unsafe {
             if count > 0 {
-                mem.copy_bytes(links.items().@cast(ptr) + node.a.to(uint) * size_of(u32), links.items().@cast(ptr) + new_first * size_of(u32), count * size_of(u32))
+                mem.copy_bytes(this.links.data.@cast(ptr) + node.a.to(uint) * size_of(u32), this.links.data.@cast(ptr) + new_first * size_of(u32), count * size_of(u32))
             }
-            links.length = end_idx
+            this.links.length = end_idx
         }
-        let item = @ref(@ptrv(this.nodes.items(), DocNode, node_idx.to(uint)))
+        let item = @ref(@ptrv(this.nodes.data, DocNode, node_idx.to(uint)))
         item.a = new_first.to(u32)
         item.flags = new_exp.to(u8)
     }
@@ -285,20 +365,19 @@ class Doc {
         let new_exp: uint = 2
         while (1.to(uint) << new_exp) < need : new_exp++
         let new_cap = 1.to(uint) << new_exp
-        let links = this.links
         let old_first = node.a.to(uint)
-        let old_map_idx = has_map ? links[old_first - 1] : DOC_MAP_UNBUILT
-        if need_map : links.append(old_map_idx)
-        let new_first = links.length
+        let old_map_idx = has_map ? this.links[old_first - 1] : DOC_MAP_UNBUILT
+        if need_map : this.links.append(old_map_idx)
+        let new_first = this.links.length
         let end_idx = new_first + new_cap * 2
-        if end_idx > links.size : links.fit_index(end_idx - 1)
+        this.links.fit(end_idx)
         @unsafe {
             if count > 0 {
-                mem.copy_bytes(links.items().@cast(ptr) + old_first * size_of(u32), links.items().@cast(ptr) + new_first * size_of(u32), count * 2 * size_of(u32))
+                mem.copy_bytes(this.links.data.@cast(ptr) + old_first * size_of(u32), this.links.data.@cast(ptr) + new_first * size_of(u32), count * 2 * size_of(u32))
             }
-            links.length = end_idx
+            this.links.length = end_idx
         }
-        let item = @ref(@ptrv(this.nodes.items(), DocNode, node_idx.to(uint)))
+        let item = @ref(@ptrv(this.nodes.data, DocNode, node_idx.to(uint)))
         item.a = new_first.to(u32)
         item.flags = (need_map ? DOC_FLAG_MAP : 0) | new_exp.to(u8)
     }
@@ -526,12 +605,11 @@ class Doc {
     - fn reset(nodes_est: uint, links_est: uint, text_est: uint) {
         this.nodes.clear()
         this.links.clear()
-        if this.nodes.size < nodes_est : this.nodes.fit_index(nodes_est - 1)
-        if this.links.size < links_est : this.links.fit_index(links_est - 1)
-        let tb = this.text_buf
-        tb.clear()
-        if tb.size > DOC_KEEP_CAP && text_est <= DOC_KEEP_CAP : tb.shrink_capacity(DOC_KEEP_CAP)
-        if tb.size < text_est : tb.reserve(text_est)
+        this.nodes.fit(nodes_est)
+        this.links.fit(links_est)
+        this.text_buf.clear()
+        if this.text_buf.size > DOC_KEEP_CAP && text_est <= DOC_KEEP_CAP : this.text_buf.shrink(DOC_KEEP_CAP)
+        if this.text_buf.size < text_est : this.text_buf.grow(text_est)
         let maps = this.maps
         if isset(maps) : maps.clear()
         this.root_index = 0
@@ -1314,8 +1392,12 @@ fn parse_into_doc[S](doc: Doc, source: S, length: uint, max_depth: uint, max_ent
 struct ViewWriter {
     nodes: *[DocNode]
     links: *[u32]
-    text_buf: ByteBuffer
+    text_owner: ?gc.GcPtr
     text_data: *[u8]
+
+    fn text_view(off: u32, len: u32) local &[u8] $inline {
+        @unsafe : return [u8]{ owner: this.text_owner, data: this.text_data.@offset(off.to(uint)), length: len.to(uint) }
+    }
 }
 
 fn write_plain_string(src: *[u8], len: uint, jb: local mut &JsonBuf, output: ByteBuffer) $inline {
@@ -1355,12 +1437,11 @@ struct WriteFrame {
 
 fn write_view[const PRETTY: bool](view: View, jb: local mut &JsonBuf, output: ByteBuffer, depth: uint) {
     let doc = view.doc
-    let text_buf = doc.text_buf
     let w = ViewWriter {
-        nodes: doc.nodes.items()
-        links: doc.links.items()
-        text_buf: text_buf
-        text_data: text_buf.view().data
+        nodes: doc.nodes.data
+        links: doc.links.data
+        text_owner: doc.text_buf.block.owner
+        text_data: doc.text_buf.data
     }
     #if !PRETTY
     if depth == 0 {
@@ -1374,7 +1455,6 @@ fn write_view[const PRETTY: bool](view: View, jb: local mut &JsonBuf, output: By
 fn write_view_compact(w: local &ViewWriter, root_idx: u32, jb: local mut &JsonBuf, output: ByteBuffer) {
     let nodes = w.nodes
     let links = w.links
-    let text_buf = w.text_buf
     let text_data = w.text_data
     let stack = [WriteFrame x 64]{ WriteFrame { cur: 0, end: 0, is_object: false }... }
     let sp: uint = 0
@@ -1426,10 +1506,10 @@ fn write_view_compact(w: local &ViewWriter, root_idx: u32, jb: local mut &JsonBu
                 if key_node.tag == DOC_PLAIN_STRING {
                     @unsafe : write_plain_key_compact(text_data.@offset(key_node.a.to(uint)), key_node.b.to(uint), false, jb, output)
                 } else if key_node.tag == DOC_STRING {
-                    write_json_valid_utf8_buf(text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+                    write_json_valid_utf8_buf(w.text_view(key_node.a, key_node.b), jb, output)
                     jb.write_byte(output, ':')
                 } else {
-                    write_json_string_buf(text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+                    write_json_string_buf(w.text_view(key_node.a, key_node.b), jb, output)
                     jb.write_byte(output, ':')
                 }
                 idx = val_idx
@@ -1449,9 +1529,9 @@ fn write_view_compact(w: local &ViewWriter, root_idx: u32, jb: local mut &JsonBu
             jb.ensure(output, 4)
             jb.write_null_unchecked()
         } else if tag == DOC_STRING {
-            write_json_valid_utf8_buf(text_buf.view(node.a.to(uint), node.b.to(uint)), jb, output)
+            write_json_valid_utf8_buf(w.text_view(node.a, node.b), jb, output)
         } else {
-            write_json_string_buf(text_buf.view(node.a.to(uint), node.b.to(uint)), jb, output)
+            write_json_string_buf(w.text_view(node.a, node.b), jb, output)
         }
 
         while true {
@@ -1472,11 +1552,11 @@ fn write_view_compact(w: local &ViewWriter, root_idx: u32, jb: local mut &JsonBu
                     @unsafe : write_plain_key_compact(text_data.@offset(key_node.a.to(uint)), key_node.b.to(uint), true, jb, output)
                 } else if key_node.tag == DOC_STRING {
                     jb.write_byte(output, ',')
-                    write_json_valid_utf8_buf(text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+                    write_json_valid_utf8_buf(w.text_view(key_node.a, key_node.b), jb, output)
                     jb.write_byte(output, ':')
                 } else {
                     jb.write_byte(output, ',')
-                    write_json_string_buf(text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+                    write_json_string_buf(w.text_view(key_node.a, key_node.b), jb, output)
                     jb.write_byte(output, ':')
                 }
                 idx = val_idx
@@ -1499,11 +1579,11 @@ fn write_view_node[const PRETTY: bool](w: local &ViewWriter, index: u32, jb: loc
         return
     }
     if tag == DOC_STRING {
-        write_json_valid_utf8_buf(w.text_buf.view(node.a.to(uint), node.b.to(uint)), jb, output)
+        write_json_valid_utf8_buf(w.text_view(node.a, node.b), jb, output)
         return
     }
     if tag == DOC_RAW_STRING {
-        write_json_string_buf(w.text_buf.view(node.a.to(uint), node.b.to(uint)), jb, output)
+        write_json_string_buf(w.text_view(node.a, node.b), jb, output)
         return
     }
     if tag == DOC_INT {
@@ -1569,9 +1649,9 @@ fn write_view_node[const PRETTY: bool](w: local &ViewWriter, index: u32, jb: loc
         if key_node.tag == DOC_PLAIN_STRING {
             @unsafe : write_plain_string(w.text_data.@offset(key_node.a.to(uint)), key_node.b.to(uint), jb, output)
         } else if key_node.tag == DOC_STRING {
-            write_json_valid_utf8_buf(w.text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+            write_json_valid_utf8_buf(w.text_view(key_node.a, key_node.b), jb, output)
         } else {
-            write_json_string_buf(w.text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+            write_json_string_buf(w.text_view(key_node.a, key_node.b), jb, output)
         }
         jb.write_str(output, ": ")
         #else
@@ -1580,9 +1660,9 @@ fn write_view_node[const PRETTY: bool](w: local &ViewWriter, index: u32, jb: loc
         } else {
             if i > 0 : jb.write_byte(output, ',')
             if key_node.tag == DOC_STRING {
-                write_json_valid_utf8_buf(w.text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+                write_json_valid_utf8_buf(w.text_view(key_node.a, key_node.b), jb, output)
             } else {
-                write_json_string_buf(w.text_buf.view(key_node.a.to(uint), key_node.b.to(uint)), jb, output)
+                write_json_string_buf(w.text_view(key_node.a, key_node.b), jb, output)
             }
             jb.write_byte(output, ':')
         }
@@ -1765,10 +1845,13 @@ extend Parser[S] {
     }
 
     fn doc_escaped_string(doc: Doc, start: uint) u32 !ParseError $noinline $cold {
-        let buf = doc.text_buf
-        let off = buf.length
+        let buf = doc_escape_buf
+        buf.clear()
         let plain = this.decode_string_into(buf, start) !>
-        return doc.add(plain ? DOC_PLAIN_STRING : DOC_STRING, off.to(u32), (buf.length - off).to(u32))
+        let len = buf.length
+        let off = doc.append_text(buf.data.@cast(*[u8]), len)
+        if buf.size > DOC_KEEP_CAP : buf.shrink_capacity(4096)
+        return doc.add(plain ? DOC_PLAIN_STRING : DOC_STRING, off, len.to(u32))
     }
 
     fn doc_number(doc: Doc) u32 !ParseError {

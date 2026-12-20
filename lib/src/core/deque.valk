@@ -1,14 +1,18 @@
 use mem
 use gc
 
-// Items live in a ring over the storage of `items`, whose length is the capacity: `head` is
-// the slot of the first item and the capacity a power of two, so item `i` sits in slot
-// `(head + i) & (capacity - 1)`. Unused slots are zero
+struct DequeRing[T] {
+    owner: ?gc.GcPtr (null)
+    data: *[T] (0.@cast(*[T]))
+}
+
+// Items live in a ring over `ring.data`: `head` is the slot of the first item and `capacity`
+// is a power of two, so item `i` sits in slot `(head + i) & (capacity - 1)`. Unused slots are zero
 /// A double-ended queue: pushes and pops at both ends in constant time.
 ///
 /// Items are indexed from the front, and `each` visits them from front to back.
 + class Deque[T] $global {
-    - items: Array[T] (.{})
+    - ring: DequeRing[T] (.{})
     - capacity: uint (0)
     - head: uint (0)
     - count: uint (0)
@@ -36,17 +40,17 @@ use gc
     ///
     /// Backs the `Deque[T]{ a, b }` list literal (`$append`), which pushes each item at the back.
     + fn push_back(item: T) $append $inline {
-        if this.count == this.capacity : this.grow(this.count + 1)
+        if $unlikely(this.count == this.capacity) : this.grow(this.count + 1)
         let at = (this.head + this.count) & (this.capacity - 1)
-        @property_init(this.items.data, @ptrv(this.items.items_ptr(), T, at), item)
+        @property_init(this.ring.owner, @ptrv(this.ring.data, T, at), item)
         this.count++
     }
 
     /// Adds `item` at the front.
     + fn push_front(item: T) $inline {
-        if this.count == this.capacity : this.grow(this.count + 1)
+        if $unlikely(this.count == this.capacity) : this.grow(this.count + 1)
         let at = (this.head + this.capacity - 1) & (this.capacity - 1)
-        @property_init(this.items.data, @ptrv(this.items.items_ptr(), T, at), item)
+        @property_init(this.ring.owner, @ptrv(this.ring.data, T, at), item)
         this.head = at
         this.count++
     }
@@ -57,7 +61,7 @@ use gc
     + fn pop_front() T !LookupError $inline {
         if this.count == 0 : throw .missing
         let at = this.head
-        let item = @property_get(@ptrv(this.items.items_ptr(), T, at))
+        let item = @property_get(@ptrv(this.ring.data, T, at))
         this.release(at)
         this.head = (at + 1) & (this.capacity - 1)
         this.count--
@@ -70,7 +74,7 @@ use gc
     + fn pop_back() T !LookupError $inline {
         if this.count == 0 : throw .missing
         let at = (this.head + this.count - 1) & (this.capacity - 1)
-        let item = @property_get(@ptrv(this.items.items_ptr(), T, at))
+        let item = @property_get(@ptrv(this.ring.data, T, at))
         this.release(at)
         this.count--
         return item
@@ -96,7 +100,7 @@ use gc
     /// Throws `missing` when `index` is out of range.
     + fn get(index: uint) T !LookupError $offset {
         if index >= this.count : throw .missing
-        return @property_get(@ptrv(this.items.items_ptr(), T, (this.head + index) & (this.capacity - 1)))
+        return @property_get(@ptrv(this.ring.data, T, (this.head + index) & (this.capacity - 1)))
     }
 
     /// Replaces the item `index` places from the front; backs `deque[index] = value`
@@ -106,8 +110,8 @@ use gc
     + fn set(index: uint, value: T) !LookupError $offset_assign {
         @unsafe {
             if index >= this.count : throw .missing
-            let slot = this.items.items_ptr().@offset(((this.head + index) & (this.capacity - 1)) * size_of(T))
-            @property_update(this.items.data, @ptrv(slot, T), value)
+            let slot = this.ring.data.@offset(((this.head + index) & (this.capacity - 1)) * size_of(T))
+            @property_update(this.ring.owner, @ptrv(slot, T), value)
         }
     }
 
@@ -168,8 +172,7 @@ use gc
         return copy
     }
 
-    // Storage for at least `minimum` items, the current ones in order. The array's length
-    // equals the capacity, so it is copied whole when it grows or when the deque is published
+    // Storage for at least `minimum` items, linearized into `[0 .. count)`
     - fn grow(minimum: uint) {
         let capacity = this.capacity
         let size: uint = capacity == 0 ? 8 : capacity
@@ -179,23 +182,33 @@ use gc
             size = next
         }
         if size == capacity : return
-        this.items.increase_size(size)
-        this.items.fill_to_capacity()
-        let end = this.head + this.count
+        size.checked_multiply(size_of(T)) ! panic("Deque capacity is too large")
         @unsafe {
-            if end > capacity {
-                // The items that wrapped past the old end move to the slots after it, so the
-                // ring reads in order again
-                let wrapped = end - capacity
-                let data = this.items.items_ptr().@cast(ptr)
-                mem.copy_bytes(data, data + capacity * size_of(T), wrapped * size_of(T))
+            #if !T.$has_gc_refs
+            let block = [T]{ @undefined x size }
+            #else
+            let block = [T]{ null x size }
+            #end
+            let old_owner = this.ring.owner
+            let old_data = this.ring.data
+            let new_owner = block.owner.@cast(ptr).@cast(?gc.GcPtr)
+            let new_data = block.data
+            if this.count > 0 && isset(old_owner) {
+                let first_len = capacity - this.head
+                if first_len > this.count : first_len = this.count
+                mem.copy_bytes(old_data.@cast(ptr) + this.head * size_of(T), new_data.@cast(ptr), first_len * size_of(T))
+                let wrapped = this.count - first_len
+                if wrapped > 0 {
+                    mem.copy_bytes(old_data.@cast(ptr), new_data.@cast(ptr) + first_len * size_of(T), wrapped * size_of(T))
+                }
                 #if T.$has_gc_refs
-                let block = this.items.data
-                if isset(block) : gc.moved_elements(block.@cast(ptr), capacity, wrapped)
+                gc.transfer_refs(old_owner.@cast(ptr), new_owner.@cast(ptr))
                 #end
-                mem.clear_bytes(data, wrapped * size_of(T))
             }
+            this.ring.owner = new_owner
+            this.ring.data = new_data
         }
+        this.head = 0
         this.capacity = size
     }
 
@@ -203,10 +216,14 @@ use gc
     - fn release(at: uint) $inline {
         @unsafe {
             #if T.$has_gc_refs
-            @property_clear(this.items.data, @ptrv(this.items.items_ptr(), T, at))
-            mem.clear_bytes(this.items.items_ptr().@cast(ptr) + at * size_of(T), size_of(T))
+            @property_clear(this.ring.owner, @ptrv(this.ring.data, T, at))
+            mem.clear_bytes(this.ring.data.@cast(ptr) + at * size_of(T), size_of(T))
             #end
         }
+    }
+
+    fn _next_value(index: uint) T !IterError $inline {
+        return this.get(index) ! throw .end
     }
 
     fn _next(index: uint) (T, uint) !IterError {
