@@ -1820,6 +1820,45 @@ if [[ "$out" != *'Index out of bounds'* ]]; then
     exit 1
 fi
 
+echo "> Emit cold attribute and llvm.expect.i1 for \$cold, \$likely, and \$unlikely"
+hint_src="$workdir/branch-hints.valk"
+hint_ir="$workdir/branch-hints.ll"
+cat > "$hint_src" <<'EOF'
+fn slow_add(x: int) int $noinline $cold {
+    return x + 1
+}
+
+fn check_hints(x: int) int $noinline {
+    if $unlikely(x < 0) : return slow_add(x)
+    if $likely(x > 0) : return x * 2
+    return 0
+}
+
+fn main() {
+    let a = check_hints(-2)
+    let b = check_hints(3)
+    if a + b != 5 : panic("bad")
+}
+EOF
+if ! out=$("$VALK" build "$hint_src" --ir --no-warn -o "$hint_ir" 2>&1); then
+    echo "# Failed to emit branch-hints IR"
+    echo "$out"
+    exit 1
+fi
+if ! grep -q '^define .*@.*__slow_add__.*) nounwind cold noinline' "$hint_ir"; then
+    echo "# Expected cold noinline attributes on slow_add"
+    grep 'slow_add' "$hint_ir" || true
+    exit 1
+fi
+if ! grep -q 'call i1 @llvm.expect.i1(i1 .*, i1 false)' "$hint_ir"; then
+    echo "# Expected @llvm.expect.i1(..., false) for \$unlikely"
+    exit 1
+fi
+if ! grep -q 'call i1 @llvm.expect.i1(i1 .*, i1 true)' "$hint_ir"; then
+    echo "# Expected @llvm.expect.i1(..., true) for \$likely"
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 60"
+echo "# Test count: 61"
 echo ""

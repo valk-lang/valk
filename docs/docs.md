@@ -908,14 +908,18 @@ fn main(args: Array[String]) {
 }
 ```
 
-Append `$inline` to request inlining, or `$noinline` to prevent it:
+Append `$inline` to request inlining, `$noinline` to prevent it, or `$hot` / `$cold` to hint
+call frequency to the optimizer:
 
 ```rust
 fn add_one(value: int) int $inline { return value + 1 }
 fn add_two(value: int) int $noinline { return value + 2 }
+fn slow_path(msg: String) $cold { println(msg) }
 ```
 
-These flags cannot be combined on the same function.
+`$inline` cannot be combined with `$noinline` or `$cold`, and `$hot` cannot be combined with `$cold`.
+For individual branch conditions, `$likely(cond)` and `$unlikely(cond)` return the same `bool`
+while hinting which branch is expected to be taken.
 
 Objects that provably stay in one scope are not given to the garbage collector: they are freed
 together when the scope ends. That includes what a loop adds to a list, when every object a round
