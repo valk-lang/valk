@@ -1280,18 +1280,39 @@ class Worker {
 
     // Serves a single complete keep-alive HTTP/1.1 request directly on the watcher coroutine,
     // avoiding unlink/link, ready queue, serve_loop wakeup, and pool churn. Returns false when
-    // the request needs full `Connection.serve()` (incomplete, pipelined, body, close, HTTP/1.0).
+    // the request needs full `Connection.serve()` (incomplete, pipelined, close, HTTP/1.0).
     fn try_serve_parked_inline(connection: Connection, input: ByteBuffer, context: Context, res: ResponseWriter, now: uint, use_uring: bool, allow_close: bool (false)) bool {
         let server = this.server
         parse_http(input, context, false, server.max_request_header_size, server.max_request_body_size, server.body_limits, false) ! {
-            context.reset()
+            context.reset(true)
             context.parsed_index = 0
             context.drop_views(input)
             return false
         }
-        if context.parsed_index < input.length || (!allow_close && !context.keep_alive) || context.http10
-            || context.body_expected > 0 || context.chunked || context.expect_continue {
-            context.reset()
+        if context.chunked {
+            if connection.netcon.direct || context.expect_continue || (!allow_close && !context.keep_alive) || context.http10 {
+                context.reset(true)
+                context.parsed_index = 0
+                context.drop_views(input)
+                return false
+            }
+            let body_limit = context.has_max_body_size ? context.max_body_size : server.max_request_body_size
+            if !try_decode_chunked_inline(input, context, server.max_request_header_size, body_limit) {
+                context.reset(true)
+                context.parsed_index = 0
+                context.drop_views(input)
+                return false
+            }
+        }
+        if !context.done || context.parsed_index < input.length || (!allow_close && !context.keep_alive) || context.http10
+            || context.expect_continue || (connection.netcon.direct && context.body_expected > 0) {
+            context.reset(true)
+            context.parsed_index = 0
+            context.drop_views(input)
+            return false
+        }
+        if context.body_expected > 0 && !connection.reserve_body(context) {
+            context.reset(true)
             context.parsed_index = 0
             context.drop_views(input)
             return false
@@ -1304,7 +1325,8 @@ class Worker {
                 let cached = found.cached
                 let cold = !found.redirect && (!isset(cached) || !isset(cached.data))
                 if (!use_uring && isset(server.static_watch)) || cold {
-                    context.reset()
+                    connection.release_body()
+                    context.reset(true)
                     context.parsed_index = 0
                     context.drop_views(input)
                     return false
@@ -1356,7 +1378,7 @@ class Worker {
                     method: context.method
                     path: context.path
                     query_string: context.query_string
-                    body: context.body_data
+                    body: context.chunked ? context.chunks.view() : context.body_data
                     header_data: context.header_data
                     peer_address: connection.peer_address
                     client_subject: connection.client_subject
@@ -1392,7 +1414,8 @@ class Worker {
             }
             let pending = res.pending_slot
             if isset(pending) : pending.writer = null
-            context.reset()
+            connection.release_body()
+            context.reset(!yielded)
             context.parsed_index = 0
             context.drop_views(input)
             input.clear()
@@ -1420,11 +1443,13 @@ class Worker {
                 this.watch_parked_yielded()
                 #end
             }
+            connection.release_body()
             connection.finish_ws_upgrade(input, context, res)
             return true
         }
 
-        context.reset()
+        connection.release_body()
+        context.reset(!yielded)
         context.parsed_index = 0
         context.drop_views(input)
         input.clear()
@@ -1618,7 +1643,7 @@ class Worker {
     // Wakes parked connections as their descriptors become readable, on its own coroutine;
     // the parked connections hold none
     fn watch_parked(my_gen: uint (0)) {
-        let buffer: [u8 x (io.EPOLL_EVENT_SIZE * WATCH_BATCH)] = @undefined
+        let buffer: [u8 x(io.EPOLL_EVENT_SIZE * WATCH_BATCH)] = @undefined
         let base = @ref(buffer[0]).@cast(ptr)
         let wait_ms: uint = this.watch_efd >= 0 ? 0 : WATCH_POLL_MS
         @unsafe {

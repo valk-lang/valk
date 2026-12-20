@@ -76,7 +76,14 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             // Request "GET / HTTP/1.1": every byte before `index` is in the buffer
             let p = input.data
             let space1 = pos
-            while space1 < index && is_tchar(@ptrv(p, u8, space1)) : space1++
+            let line_len = index - pos
+            if line_len >= 14 && @ptrv(p.@offset(pos), u32) == 0x2054_4547 {
+                space1 = pos + 3
+            } else if line_len >= 15 && @ptrv(p.@offset(pos), u32) == 0x5453_4f50 && @ptrv(p, u8, pos + 4) == ' ' {
+                space1 = pos + 4
+            } else {
+                while space1 < index && is_tchar(@ptrv(p, u8, space1)) : space1++
+            }
             let method_len = space1 - pos
             if method_len == 0 || method_len > 64 || index < space1 + 11 || @ptrv(p, u8, space1) != ' ' : throw .invalid
 
@@ -85,7 +92,7 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             if @ptrv(p, u8, space2) != ' ' : throw .invalid
             let version_offset = space2 + 1
             if @ptrv(p.@offset(version_offset), u64) != 0x312e_312f_5054_5448 {
-                if !{ @unsafe : <- is_http1_prefix(p.@offset(version_offset)) } : throw .invalid
+                if ! { @unsafe : <- is_http1_prefix(p.@offset(version_offset)) } : throw .invalid
                 let minor = @ptrv(p, u8, version_offset + 7)
                 if minor == '0' : context.http10 = true
                 else if !minor.is_number() : throw .invalid
@@ -166,15 +173,23 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
     let body_limit = context.has_max_body_size ? context.max_body_size : max_body_size
 
     // Headers
+    let p = input.data
     while stage == 1 {
-        let lf = input.index_of('\n', pos) ! {
-            let cr = input.index_of('\r', pos) ! length
-            if cr + 1 < length : throw .invalid
-            if max_header_size > 0 && input.length - context.request_start > max_header_size : throw .http431
-            throw .incomplete
+        let lf: uint = 0
+        let index: uint = 0
+        if pos + 1 < length && @ptrv(p.@offset(pos), u16) == 0x0a0d {
+            lf = pos + 1
+            index = pos
+        } else {
+            lf = input.index_of('\n', pos) ! {
+                let cr = input.index_of('\r', pos) ! length
+                if cr + 1 < length : throw .invalid
+                if max_header_size > 0 && input.length - context.request_start > max_header_size : throw .http431
+                throw .incomplete
+            }
+            if lf == pos || @ptrv(p, u8, lf - 1) != '\r' : throw .invalid
+            index = lf - 1
         }
-        if lf == pos || input[lf - 1] != '\r' : throw .invalid
-        let index = lf - 1
 
         if index == pos {
             // End of headers
@@ -219,11 +234,79 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
             break
         }
 
+        // Fast paths for the three most common canonical HTTP/1.1 request headers;
+        // anything non-canonical falls through to the full RFC 9112 scan below.
+        let hline_len = index - pos
+        if !is_response {
+            if hline_len >= 5 && context.absolute_host_len == 0
+                && @ptrv(p.@offset(pos), u32) == 0x7473_6f48 && @ptrv(p, u8, pos + 4) == ':'
+            {
+                let host_start = pos + 5
+                let host_end = index
+                while host_start < host_end && (@ptrv(p, u8, host_start) == ' ' || @ptrv(p, u8, host_start) == '\t') : host_start++
+                while host_end > host_start && (@ptrv(p, u8, host_end - 1) == ' ' || @ptrv(p, u8, host_end - 1) == '\t') : host_end--
+                if context.has_host || !is_host_value(input.view(host_start, host_end - host_start)) : throw .invalid
+                if max_header_size > 0 && lf + 1 - context.request_start > max_header_size : throw .http431
+                context.has_host = true
+                pos = lf + 1
+                context.parsed_index = pos
+                continue
+            }
+            if hline_len >= 15
+                && @ptrv(p.@offset(pos), u64) == 0x2d74_6e65_746e_6f43 && @ptrv(p.@offset(pos + 7), u64) == 0x3a68_7467_6e65_4c2d
+            {
+                let vs = pos + 15
+                let ve = index
+                while vs < ve && (@ptrv(p, u8, vs) == ' ' || @ptrv(p, u8, vs) == '\t') : vs++
+                while ve > vs && (@ptrv(p, u8, ve - 1) == ' ' || @ptrv(p, u8, ve - 1) == '\t') : ve--
+                if vs == ve : throw .invalid
+                let content_len: uint = 0
+                let di = vs
+                while di < ve {
+                    let b = @ptrv(p, u8, di)
+                    if b < '0' || b > '9' : throw .invalid
+                    let digit = (b - '0').to(uint)
+                    if content_len > (uint.$max - digit) / 10 : throw .invalid
+                    content_len = content_len * 10 + digit
+                    di++
+                }
+                if max_header_size > 0 && lf + 1 - context.request_start > max_header_size : throw .http431
+                if context.has_content_length && content_len != context.content_length : throw .invalid
+                if context.has_transfer_encoding : throw .invalid
+                if body_limit > 0 && content_len > body_limit : throw .http413
+                context.has_content_length = true
+                context.content_length = content_len
+                context.body_expected = content_len
+                pos = lf + 1
+                context.parsed_index = pos
+                continue
+            }
+            if hline_len >= 18
+                && @ptrv(p.@offset(pos), u64) == 0x7265_6673_6e61_7254 && @ptrv(p.@offset(pos + 8), u64) == 0x6e69_646f_636e_452d && @ptrv(p.@offset(pos + 16), u16) == 0x3a67
+            {
+                let vs = pos + 18
+                let ve = index
+                while vs < ve && (@ptrv(p, u8, vs) == ' ' || @ptrv(p, u8, vs) == '\t') : vs++
+                while ve > vs && (@ptrv(p, u8, ve - 1) == ' ' || @ptrv(p, u8, ve - 1) == '\t') : ve--
+                if ve - vs == 7 && @ptrv(p.@offset(vs), u32) == 0x6e75_6863 && @ptrv(p.@offset(vs + 3), u32) == 0x6465_6b6e {
+                    if max_header_size > 0 && lf + 1 - context.request_start > max_header_size : throw .http431
+                    if context.has_transfer_encoding || context.has_content_length || context.http10 : throw .invalid
+                    context.has_transfer_encoding = true
+                    context.chunked = true
+                    context.body_data = input.view(context.body_start, 0)
+                    context.content_length = 0
+                    context.body_expected = 0
+                    pos = lf + 1
+                    context.parsed_index = pos
+                    continue
+                }
+            }
+        }
+
         // Header lines are stored raw and only split into key/value pairs once a
         // handler asks for them, by which point a bad line can no longer become a
         // status code. Reject what that parser cannot handle here instead; the
         // whitespace check also rejects obsolete line folding.
-        let p = input.data
         // The name: tchars up to the colon
         let colon = pos
         while colon < index && is_tchar(@ptrv(p, u8, colon)) : colon++
@@ -520,6 +603,84 @@ fn parse_http(input: ByteBuffer, context: Context, is_response: bool, max_header
 
         context.stage = 3
         context.done = true
+    }
+}
+
+// Decodes a complete chunked request body from `input` into `context.chunks` without
+// mutating `input`. Returns false on incomplete, invalid, over-limit, or pipelined input
+// so the caller can hand the untouched bytes to full `Connection.serve()`.
+fn try_decode_chunked_inline(input: ByteBuffer, context: Context, max_header_size: uint, body_limit: uint) bool {
+    let pos = context.parsed_index
+    let length = input.length
+    let chunks = context.chunks
+    chunks.clear()
+    let expected: uint = 0
+    let count: uint = 0
+
+    while true {
+        let lf = input.index_of('\n', pos) ! return false
+        if lf == pos || input[lf - 1] != '\r' : return false
+        let index = lf - 1
+        if index - pos > CHUNK_LINE_LIMIT : return false
+        let line = input.view(pos, index - pos)
+        if !is_header_value(line) : return false
+        let ext = line.index_of_byte(';') ! line.length
+        if ext < line.length {
+            if !is_chunk_ext(line.view(ext, line.length - ext)) : return false
+            let trimmed_end = ext
+            while trimmed_end > 0 && line[trimmed_end - 1].is_space_or_tab() : trimmed_end--
+            line = line.view(0, trimmed_end)
+        }
+        let part_len = parse_chunk_size(line) ! return false
+        let next_expected = expected + part_len
+        let frame_len = part_len + 2
+        if next_expected < expected || frame_len < part_len : return false
+        if body_limit > 0 && next_expected > body_limit : return false
+        if body_limit > 0 && part_len > 0 {
+            let max_chunks = body_limit / 64
+            if max_chunks < 32768 : max_chunks = 32768
+            count++
+            if count > max_chunks || (count > 512 && next_expected < count * 64) : return false
+        }
+        expected = next_expected
+        pos = lf + 1
+
+        if part_len == 0 {
+            // Trailer section (typically just an immediate empty "\r\n")
+            let trailer_start = pos
+            while true {
+                let tlf = input.index_of('\n', pos) ! return false
+                if tlf == pos || input[tlf - 1] != '\r' : return false
+                let t = tlf - 1
+                let is_last = t == pos
+                if !is_last {
+                    let colon = pos
+                    while colon < t && is_tchar(input[colon]) : colon++
+                    if colon == pos || colon >= t || input[colon] != ':' : return false
+                    if !is_header_value(input.view(colon + 1, t - colon - 1)) : return false
+                }
+                pos = tlf + 1
+                let trailer_size = pos - trailer_start
+                if max_header_size > 0 && !(is_last && trailer_size == 2)
+                    && (context.header_size >= max_header_size || trailer_size > max_header_size - context.header_size)
+                {
+                    return false
+                }
+                if is_last : break
+            }
+            if pos != length : return false
+            context.body_expected = expected
+            context.body_received = expected
+            context.parsed_index = pos
+            context.stage = 3
+            context.done = true
+            return true
+        }
+
+        if length - pos < frame_len : return false
+        if input[pos + part_len] != '\r' || input[pos + part_len + 1] != '\n' : return false
+        chunks.write(input.view(pos, part_len))
+        pos += frame_len
     }
 }
 
