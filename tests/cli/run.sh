@@ -2606,5 +2606,85 @@ if [ "$bare_unsafe_quiet" != "> Lint passed" ]; then
     exit 1
 fi
 
+echo "> Profile flag validation and end-to-end --prof-gen / --prof-opt"
+prof_dir="$workdir/prof"
+mkdir -p "$prof_dir"
+prof_src="$prof_dir/main.valk"
+cat > "$prof_src" <<'EOF'
+fn work(n: int) int {
+    let sum = 0
+    let i = 0
+    while i < n {
+        if i % 100 == 0 {
+            sum += 3
+        } else {
+            sum += 1
+        }
+        i++
+    }
+    return sum
+}
+fn main() {
+    println(work(10000))
+}
+EOF
+
+prof_err=$("$VALK" build "$prof_src" --prof-gen --prof-opt "$prof_dir/missing.profdata" -o "$prof_dir/out$EXE_SUFFIX" 2>&1) && {
+    echo "# --prof-gen and --prof-opt together must fail"
+    exit 1
+}
+if [[ "$prof_err" != *"'--prof-gen' and '--prof-opt' cannot be combined"* ]]; then
+    echo "# Unexpected error for combined --prof-gen/--prof-opt:"
+    echo "$prof_err"
+    exit 1
+fi
+
+prof_missing=$("$VALK" build "$prof_src" --prof-opt "$prof_dir/missing.profdata" -o "$prof_dir/out$EXE_SUFFIX" 2>&1) && {
+    echo "# --prof-opt with missing file must fail"
+    exit 1
+}
+if [[ "$prof_missing" != *"'--prof-opt' file not found"* ]]; then
+    echo "# Unexpected error for missing --prof-opt file:"
+    echo "$prof_missing"
+    exit 1
+fi
+
+prof_wasm=$("$VALK" build "$prof_src" --target wasm-wasm64 --prof-gen -o "$prof_dir/out.wasm" 2>&1) && {
+    echo "# --prof-gen on wasm-wasm64 must fail"
+    exit 1
+}
+if [[ "$prof_wasm" != *"not supported for WebAssembly targets"* ]]; then
+    echo "# Unexpected error for wasm --prof-gen:"
+    echo "$prof_wasm"
+    exit 1
+fi
+
+if command -v llvm-profdata >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+    prof_gen_exe="$prof_dir/prof-gen$EXE_SUFFIX"
+    prof_opt_exe="$prof_dir/prof-opt$EXE_SUFFIX"
+    "$VALK" build "$prof_src" --release --prof-gen -o "$prof_gen_exe" >/dev/null 2>&1 || {
+        echo "# --prof-gen build failed"
+        exit 1
+    }
+    prof_gen_out=$(LLVM_PROFILE_FILE="$prof_dir/app.profraw" "$prof_gen_exe" 2>&1)
+    if [ "$prof_gen_out" != "10200" ] || [ ! -s "$prof_dir/app.profraw" ]; then
+        echo "# --prof-gen binary did not run or did not emit .profraw (got: $prof_gen_out)"
+        exit 1
+    fi
+    llvm-profdata merge -output="$prof_dir/app.profdata" "$prof_dir/app.profraw" >/dev/null 2>&1 || {
+        echo "# llvm-profdata merge failed"
+        exit 1
+    }
+    "$VALK" build "$prof_src" --release --prof-opt "$prof_dir/app.profdata" -o "$prof_opt_exe" >/dev/null 2>&1 || {
+        echo "# --prof-opt build failed"
+        exit 1
+    }
+    prof_opt_out=$("$prof_opt_exe" 2>&1)
+    if [ "$prof_opt_out" != "10200" ]; then
+        echo "# --prof-opt binary returned wrong output: $prof_opt_out"
+        exit 1
+    fi
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 107"
+echo "# Test count: 108"

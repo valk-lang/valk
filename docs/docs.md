@@ -155,6 +155,8 @@ valk build ./src -o ./app --run --watch     # Rebuild and restart when a file ch
 valk build ./src -o ./app --target win-x64  # Cross compile: linux-x64, linux-arm64, macos-x64, macos-arm64, win-x64, wasm-wasm64
 valk build ./src -o ./app --release --cpu native  # Use this machine's CPU features (AVX2, ...); or a name like x86-64-v3
 valk build ./src -o ./app --release-fast    # Faster parallel release build without LTO
+valk build ./src -o ./app --release --prof-gen         # Instrument binary to record LLVM profile data (.profraw)
+valk build ./src -o ./app --release --prof-opt p.profdata # Optimize with a merged LLVM profile (llvm-profdata merge)
 valk build ./src -o ./app --release --stack-traces # Optimized build with line tables and panic stack traces
 valk build ./src -o ./app --io epoll        # Linux: use epoll instead of io_uring, for systems that block io_uring
 valk build ./src -o ./app --sandbox         # Disable #embed, #embed_dir, and link in user code

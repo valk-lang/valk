@@ -20,6 +20,8 @@ class ObjectTask {
     optimize: bool
     // --debug: locals stay in their stack slots, where a debugger finds them
     debug: bool
+    prof_gen: bool (false)
+    prof_opt: bool (false)
     // Objects to emit in parallel after the one optimization pass (1 = whole unit at once)
     parts_wanted: uint (1)
     // Objects actually written: `path_o`, then `object_part_path(path_o, 1..)`
@@ -169,6 +171,8 @@ fn make_object_task(build: Build, unit: Unit, ir_key: String, shared_o: String, 
         clang_args: clang_args
         optimize: build.options.optimize
         debug: build.options.debug
+        prof_gen: build.options.prof_gen
+        prof_opt: build.options.prof_opt.length > 0
         parts_wanted: parts_wanted
     }
 }
@@ -245,9 +249,10 @@ fn emit_modules_and_objects(build: Build) !Error {
     mark_reachable(build) !>
 
     if !build.options.use_clang {
-        llvm_init_object_target(build.options.target, build.options.optimize)
+        llvm_init_object_target(build.options.target, build.options.optimize, build.options.prof_opt)
         llvm_check_cpu(build) !>
     }
+    if build.options.prof_opt.length > 0 : build.watch_file(build.options.prof_opt)
 
     let dir = object_output_dir(build) !>
     let cache = build.options.is_clean_build ? Map[CachedUnitEntry]{} : load_units_cache(dir)
@@ -375,7 +380,7 @@ fn object_worker_limit() uint {
 // A release unit is one module, optimized once as a whole; its machine code is then generated
 // in parallel, one object per part. Debug builds keep one object per unit
 fn object_parts_wanted(build: Build) uint {
-    if !build.options.optimize || build.options.debug || build.options.use_clang || build.options.target.os == "wasm" || build.lists.units.length > 1 : return 1
+    if !build.options.optimize || build.options.debug || build.options.use_clang || build.options.prof_gen || build.options.target.os == "wasm" || build.lists.units.length > 1 : return 1
     let threads = core.cpu_thread_count()
     if threads < 2 : return 1
     return threads > 16 ? 16 : threads
@@ -398,6 +403,8 @@ fn clang_object_args(build: Build, unit: Unit) Array[String] {
         args.append("-mllvm")
         args.append(X86_LOOP_ALIGN_OPTION)
     }
+    if build.options.prof_gen : args.append("-fprofile-generate")
+    else if build.options.prof_opt.length > 0 : args.append("-fprofile-use=" + build.options.prof_opt)
     return args
 }
 
@@ -408,6 +415,8 @@ fn prepare_unit_object(build: Build, unit: Unit, dir: String, cache: Map[CachedU
 
     let ir_hash = helper.ctxhash(unit.ir_code)
     let ir_key = unit.ir_code.bytes.to_string() + ":" + ir_hash
+    if build.options.prof_gen : ir_key += ":prof-gen"
+    else if build.options.prof_opt.length > 0 : ir_key += ":prof-opt:" + build.options.prof_opt_hash
 
     if !build.options.is_clean_build {
         let entry = cache.get(unit.name) !? null
@@ -548,6 +557,8 @@ fn object_output_dir(build: Build) String !Error {
     identity += build.options.is_test ? "|test" : "|no-test"
     if build.options.is_bench : identity += "|bench"
     if build.options.coverage : identity += "|cov"
+    if build.options.prof_gen : identity += "|prof-gen"
+    else if build.options.prof_opt.length > 0 : identity += "|prof-opt:" + build.options.prof_opt
     if build.options.use_clang : identity += "|clang"
     else : identity += "|llvm"
     identity += "|"
@@ -563,6 +574,8 @@ fn object_output_dir(build: Build) String !Error {
     if build.options.debug : shared_id += "|debug"
     else if build.options.stack_traces : shared_id += "|stack-traces"
     if build.options.coverage : shared_id += "|cov"
+    if build.options.prof_gen : shared_id += "|prof-gen"
+    else if build.options.prof_opt.length > 0 : shared_id += "|prof-opt:" + build.options.prof_opt_hash
     shared_id += build.options.use_clang ? "|clang" : "|llvm"
     shared_id += "|" + VERSION
     build.cache.shared_object_identity = shared_id
@@ -766,7 +779,18 @@ fn llvm_emit_object(task: atomic ObjectTask, shared_machine: ?llvm.LLVMTargetMac
     let triple_cstr = task.llvm_triple.data_cstring
     let layout_cstr = data_layout.data_cstring
     let path_o_cstr = task.path_o.data_cstring
-    let passes = task.optimize ? "default<O3>" : (task.debug ? "always-inline" : "always-inline,function(mem2reg,dce)")
+    let passes = ""
+    if task.prof_gen {
+        passes = task.optimize
+            ? "always-inline,function(sroa,early-cse,simplifycfg),pgo-instr-gen,instrprof,default<O3>"
+            : "always-inline,function(sroa,early-cse,simplifycfg),pgo-instr-gen,instrprof"
+    } else if task.prof_opt {
+        passes = task.optimize
+            ? "always-inline,function(sroa,early-cse,simplifycfg),pgo-instr-use,pgo-icall-prom,function(pgo-memop-opt),default<O3>"
+            : "always-inline,function(sroa,early-cse,simplifycfg),pgo-instr-use"
+    } else {
+        passes = task.optimize ? "default<O3>" : (task.debug ? "always-inline" : "always-inline,function(mem2reg,dce)")
+    }
     let passes_cstr = passes.data_cstring
     let do_passes = true
     let do_optimize = task.optimize
@@ -1157,7 +1181,8 @@ value X86_LOOP_ALIGN_OPTION ("-x86-experimental-pref-innermost-loop-alignment=5"
 value ALIGN_FUNCTIONS_OPTION ("-align-all-functions=6")
 value ALIGN_LOOPS_OPTION ("-align-loops=32")
 
-fn llvm_init_object_target(target: Target, optimize: bool (false)) {
+fn llvm_init_object_target(target: Target, optimize: bool (false), prof_opt: String ("")) {
+    let opts = Array[String]{ "valk" }
     if target.arch == "x64" {
         llvm.LLVMInitializeX86TargetInfo()
         llvm.LLVMInitializeX86Target()
@@ -1165,17 +1190,10 @@ fn llvm_init_object_target(target: Target, optimize: bool (false)) {
         llvm.LLVMInitializeX86AsmPrinter()
         // Inline asm ($cpuid, $xgetbv) needs the parser
         llvm.LLVMInitializeX86AsmParser()
-        if !llvm_options_set {
-            llvm_options_set = true
-            @unsafe
-            let a0 = "valk"
-            if optimize {
-                let argv = [cstring x 4]{ a0.data_cstring, X86_LOOP_ALIGN_OPTION.data_cstring, ALIGN_FUNCTIONS_OPTION.data_cstring, ALIGN_LOOPS_OPTION.data_cstring }
-                llvm.LLVMParseCommandLineOptions(4, @ref(argv), null)
-            } else {
-                let argv = [cstring x 2]{ a0.data_cstring, X86_LOOP_ALIGN_OPTION.data_cstring }
-                llvm.LLVMParseCommandLineOptions(2, @ref(argv), null)
-            }
+        opts.append(X86_LOOP_ALIGN_OPTION)
+        if optimize {
+            opts.append(ALIGN_FUNCTIONS_OPTION)
+            opts.append(ALIGN_LOOPS_OPTION)
         }
     } else if target.arch == "wasm64" {
         llvm.LLVMInitializeWebAssemblyTargetInfo()
@@ -1189,12 +1207,17 @@ fn llvm_init_object_target(target: Target, optimize: bool (false)) {
         llvm.LLVMInitializeAArch64TargetMC()
         llvm.LLVMInitializeAArch64AsmPrinter()
         llvm.LLVMInitializeAArch64AsmParser()
-        if optimize && !llvm_options_set {
-            llvm_options_set = true
-            @unsafe
-            let a0 = "valk"
-            let argv = [cstring x 3]{ a0.data_cstring, ALIGN_FUNCTIONS_OPTION.data_cstring, ALIGN_LOOPS_OPTION.data_cstring }
-            llvm.LLVMParseCommandLineOptions(3, @ref(argv), null)
+        if optimize {
+            opts.append(ALIGN_FUNCTIONS_OPTION)
+            opts.append(ALIGN_LOOPS_OPTION)
         }
+    }
+    if prof_opt.length > 0 : opts.append("--pgo-test-profile-file=" + prof_opt)
+    if opts.length > 1 && !llvm_options_set {
+        llvm_options_set = true
+        @unsafe
+        let cstrs = Array[cstring].new(opts.length)
+        each opts as opt : cstrs.append(opt.data_cstring)
+        llvm.LLVMParseCommandLineOptions(opts.length.to(i32), cstrs.items().@cast(ptr), null)
     }
 }
