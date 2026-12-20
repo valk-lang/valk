@@ -1892,6 +1892,51 @@ if grep -q 'alloc_typed\|gc_alloc\|__alloc' <<< "$lfn_body"; then
     exit 1
 fi
 
+echo "> Prefer _next_value over _next for single-variable each"
+nv_src="$workdir/each-next-value.valk"
+nv_ir="$workdir/each-next-value.ll"
+cat > "$nv_src" <<'EOF'
+class Seq {
+    len: uint
+
+    fn _next(i: uint) (uint, String) !IterError $noinline {
+        if i >= this.len : throw .end
+        return (i, "k")
+    }
+
+    fn _next_value(i: uint) uint !IterError $noinline {
+        if i >= this.len : throw .end
+        return i
+    }
+}
+
+fn sum_values(s: Seq) uint $noinline {
+    let total: uint = 0
+    each s as v : total += v
+    return total
+}
+
+fn main() {
+    if sum_values(Seq { len: 4 }) != 6 : panic("bad")
+}
+EOF
+if ! out=$("$VALK" build "$nv_src" --ir --no-warn -o "$nv_ir" 2>&1); then
+    echo "# Failed to emit each-next-value IR"
+    echo "$out"
+    exit 1
+fi
+nv_body=$(awk '/^define .*@.*__sum_values__/,/^}/' "$nv_ir")
+if ! grep -q '_next_value__' <<< "$nv_body"; then
+    echo "# Expected sum_values to call _next_value"
+    echo "$nv_body"
+    exit 1
+fi
+if grep -q '_next__' <<< "$nv_body"; then
+    echo "# Expected sum_values not to call _next"
+    echo "$nv_body"
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 62"
+echo "# Test count: 63"
 echo ""
