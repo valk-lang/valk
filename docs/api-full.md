@@ -16242,9 +16242,8 @@ Returns `value` as a JSON string.
 
 Parses JSON text into a `View` of its top-level value.
 
-Takes the same limits and throws the same errors as `decode`. Cheaper than `decode` for all
-but tiny documents when the data does not have to change. The view keeps `json` alive and
-its strings are views of it.
+Takes the same limits and throws the same errors as `decode`. Cheaper than `decode` for
+medium and large documents; strings are copied into the document's own arena buffer.
 
 ```valk
 let data = json.read("{\"names\":[\"a\",\"b\"]}") ! panic("invalid JSON")
@@ -16277,51 +16276,107 @@ Thrown by typed decoding when the input does not fit the target type.
 - `parse(ParseError)`: wraps a `ParseError` from invalid JSON input.
 
 ```js
-// A reusable parsed JSON document.
+// A reusable mutable JSON document backed by flat arena storage.
 + class Document {
-    // Returns the last parsed document encoded as JSON text.
+    // Resets the document to `null` while keeping internal buffer capacity for reuse.
+    + fn clear() void
+    // Returns the document encoded as JSON text.
     + fn encode(pretty: bool (false)) String
-    // Writes the last parsed document encoded as JSON text to `out` and returns the bytes written.
+    // Writes the document encoded as JSON text to `out` and returns the bytes written.
     + fn encode_into(out: $W, pretty: bool (false)) uint !io:IoError
-    // Creates an empty reusable JSON document.
+    // Creates an empty reusable JSON document whose root is `null`.
     + static fn new() Document
+    // Creates a new empty array node owned by this document.
+    + fn new_array() View
+    // Creates a new bool node owned by this document.
+    + fn new_bool(value: bool) View
+    // Creates a new float node owned by this document.
+    + fn new_float(value: float) View
+    // Creates a new integer node owned by this document.
+    + fn new_int(value: int) View
+    // Returns a `null` node owned by this document.
+    + fn new_null() View
+    // Creates a new empty object node owned by this document.
+    + fn new_object() View
+    // Creates a new string node owned by this document.
+    + fn new_string(value: String) View
     // Parses JSON text into this document and returns its root `View`.
     + fn parse(json: local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) View !ParseError
-    // Returns the root value of the last parsed document, or `null` before the first parse.
+    // Returns the root value of the document, or `null` when empty.
     + get root: View
+    // Sets the document's root value and returns the new root `View`.
+    + fn set_root(value: $V) View
 }
 ```
 
 ### Document
 
-A reusable parsed JSON document.
+A reusable mutable JSON document backed by flat arena storage.
 
-Calling `parse` replaces the previous document while reusing internal storage, avoiding
-per-document allocations on repeated parses. Views returned from `parse` or `root` remain
-valid until the next `parse` call.
+Calling `parse` or `clear` replaces the previous document while reusing internal buffers,
+avoiding per-document allocations on repeated parses. All parsed strings are copied and
+unescaped into the document's own storage. Views returned from `parse`, `root`, or `new_*`
+remain valid until the next `parse` or `clear` call.
+
+#### clear
+
+Resets the document to `null` while keeping internal buffer capacity for reuse.
 
 #### encode
 
-Returns the last parsed document encoded as JSON text.
+Returns the document encoded as JSON text.
 
 #### encode_into
 
-Writes the last parsed document encoded as JSON text to `out` and returns the bytes written.
+Writes the document encoded as JSON text to `out` and returns the bytes written.
 
 #### new
 
-Creates an empty reusable JSON document.
+Creates an empty reusable JSON document whose root is `null`.
+
+#### new_array
+
+Creates a new empty array node owned by this document.
+
+#### new_bool
+
+Creates a new bool node owned by this document.
+
+#### new_float
+
+Creates a new float node owned by this document.
+
+#### new_int
+
+Creates a new integer node owned by this document.
+
+#### new_null
+
+Returns a `null` node owned by this document.
+
+#### new_object
+
+Creates a new empty object node owned by this document.
+
+#### new_string
+
+Creates a new string node owned by this document.
 
 #### parse
 
 Parses JSON text into this document and returns its root `View`.
 
-Accepts a `String` or borrowed byte slice (`local &[u8]`). Takes the same limits and
-throws the same errors as `decode`.
+Accepts a `String` or borrowed byte slice (`local &[u8]`). All strings are copied and
+unescaped into the document's own buffer. Takes the same limits and throws the same
+errors as `decode`.
 
 #### root
 
-Returns the root value of the last parsed document, or `null` before the first parse.
+Returns the root value of the document, or `null` when empty.
+
+#### set_root
+
+Sets the document's root value and returns the new root `View`.
 
 ```js
 // Thrown when JSON input cannot be parsed.
@@ -16794,8 +16849,20 @@ matches a renamed key, `$tag(json: "-")` skips a field (using its default value)
 and `$tag(omitempty)` allows missing/`null` values when the field has a default.
 
 ```js
-// A read-only value of a JSON document, made by `json.read`. Small and free to copy; it keeps the document and its input alive.
+// A value inside a `json.Document`, made by `Document.parse`, `Document.new_*`, or `json.read`. Small and free to copy; it keeps its document alive.
 + struct View {
+    // Appends `value` to the array and returns this view; does nothing when this view is not an array.
+    + fn append(value: $V) View
+    // Appends a bool to the array and returns this view.
+    + fn append_bool(value: bool) View
+    // Appends a float to the array and returns this view.
+    + fn append_float(value: float) View
+    // Appends an integer to the array and returns this view.
+    + fn append_int(value: int) View
+    // Appends `null` to the array and returns this view.
+    + fn append_null() View
+    // Appends a string to the array and returns this view.
+    + fn append_string(value: String) View
     // Returns this view when it holds an array, or a `null` view, which reads as empty.
     + get array: View
     // Returns this view.
@@ -16870,8 +16937,24 @@ and `$tag(omitempty)` allows missing/`null` values when the field has a default.
     + get object: View
     // Returns this view.
     + fn object_value() View !LookupError
+    // Inserts `value` at the start of the array and returns this view; does nothing when this view is not an array.
+    + fn prepend(value: $V) View
+    // Removes the object member named `key` or the array item at index `key`, and returns this view. Remaining members keep their order; does nothing when absent or not a matching container.
+    + fn remove(key: String | uint) View
     // Reverses the array items in `[from, to)` in place (`to` is exclusive and clamped to `length`); does nothing when this view is not an array or fewer than two items are in range.
     + fn reverse_range(from: uint, to: uint) void
+    // Sets the object member named `key` or the array item at index `key`, and returns this view.
+    + fn set(key: String | uint, value: $V) View
+    // Sets `key` to a bool and returns this view.
+    + fn set_bool(key: String | uint, value: bool) View
+    // Sets `key` to a float and returns this view.
+    + fn set_float(key: String | uint, value: float) View
+    // Sets `key` to an integer and returns this view.
+    + fn set_int(key: String | uint, value: int) View
+    // Sets `key` to `null` and returns this view.
+    + fn set_null(key: String | uint) View
+    // Sets `key` to a string and returns this view.
+    + fn set_string(key: String | uint, value: String) View
     // Returns the value as text; any kind converts, as `Value.string` does.
     + get string: String
     // Returns the string held.
@@ -16887,11 +16970,38 @@ and `$tag(omitempty)` allows missing/`null` values when the field has a default.
 
 ### View
 
-A read-only value of a JSON document, made by `json.read`. Small and free to copy; it keeps
-the document and its input alive.
+A value inside a `json.Document`, made by `Document.parse`, `Document.new_*`, or `json.read`.
+Small and free to copy; it keeps its document alive.
 
-Reads like `Value`: a missing member or item reads as `null`, and `each` walks array items
-or object members. All duplicate member names appear in `each`, while lookups see the last.
+Reads and edits like `Value`: a missing member or item reads as `null`, `each` walks array
+items or object members, and `set`, `append`, `prepend`, `remove`, `swap`, and
+`reverse_range` modify objects and arrays in place. All duplicate member names appear in
+`each`, while lookups see the last.
+
+#### append
+
+Appends `value` to the array and returns this view; does nothing when this view is not an
+array.
+
+#### append_bool
+
+Appends a bool to the array and returns this view.
+
+#### append_float
+
+Appends a float to the array and returns this view.
+
+#### append_int
+
+Appends an integer to the array and returns this view.
+
+#### append_null
+
+Appends `null` to the array and returns this view.
+
+#### append_string
+
+Appends a string to the array and returns this view.
 
 #### array
 
@@ -17072,10 +17182,49 @@ Returns this view.
 
 Throws `.missing` when the value is not an object.
 
+#### prepend
+
+Inserts `value` at the start of the array and returns this view; does nothing when this
+view is not an array.
+
+#### remove
+
+Removes the object member named `key` or the array item at index `key`, and returns this
+view. Remaining members keep their order; does nothing when absent or not a matching
+container.
+
 #### reverse_range
 
 Reverses the array items in `[from, to)` in place (`to` is exclusive and clamped to
 `length`); does nothing when this view is not an array or fewer than two items are in range.
+
+#### set
+
+Sets the object member named `key` or the array item at index `key`, and returns this view.
+
+Accepts any `Value` or another `View` (views from another document are copied into this
+document). Setting an index past the end of an array fills the gap with `null`. Does
+nothing when this view is not a matching container.
+
+#### set_bool
+
+Sets `key` to a bool and returns this view.
+
+#### set_float
+
+Sets `key` to a float and returns this view.
+
+#### set_int
+
+Sets `key` to an integer and returns this view.
+
+#### set_null
+
+Sets `key` to `null` and returns this view.
+
+#### set_string
+
+Sets `key` to a string and returns this view.
 
 #### string
 

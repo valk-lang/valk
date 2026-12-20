@@ -2070,22 +2070,28 @@ let name = list.get_required(0) ! panic("Missing item")
 let name_str = name.string_value() ! panic("Json value must be a string")
 ```
 
-`json.read` parses into a read-only `json.View`. It takes the same limits and throws the same
-errors as `json.decode`, and reads the same way:
+`json.read` and `json.Document` parse into an arena-backed `json.View` with the same limits,
+errors, lookups, and editing methods (`set`, `append`, `prepend`, `remove`, `swap`,
+`reverse_range`) as `json.Value`. A `json.Document` can be reused across parses to avoid
+per-document allocations:
 
 ```rust
 let data = json.read(text) ! panic("Invalid JSON")
 let first_name = data["names"][0].string
 each data["names"] as name { println(name.string) }
 each data["settings"] as setting, key { println(key.string + ": " + setting.string) }
-let editable = data["settings"].to_value() // A json.Value copy that can be changed
+
+let doc = json.Document.new()
+let root = doc.parse(body) ! panic("Invalid JSON")
+root.set_string("status", "ok")
+let out = doc.encode()
 ```
 
 Which one to use:
 
 * `json.decode_to[T]` when you know the shape of the data.
-* `json.read` when you only read it, and the shape varies or the document is large.
-* `json.decode` when you need to change it, or the document is tiny.
+* `json.Document` / `json.read` for fast parsing, editing, and re-encoding of dynamic or large documents.
+* `json.decode` when you want standalone `json.Value` trees (`Map`, `Array`, `String`) that outlive a document or are built across functions.
 
 All duplicate member names appear in `each` over a view, while lookups see the last one.
 

@@ -4943,18 +4943,36 @@ alias Fd for i32
 ```
 
 ```js
-// A reusable parsed JSON document.
+// A reusable mutable JSON document backed by flat arena storage.
 + class Document {
-    // Returns the last parsed document encoded as JSON text.
+    // Resets the document to `null` while keeping internal buffer capacity for reuse.
+    + fn clear() void
+    // Returns the document encoded as JSON text.
     + fn encode(pretty: bool (false)) String
-    // Writes the last parsed document encoded as JSON text to `out` and returns the bytes written.
+    // Writes the document encoded as JSON text to `out` and returns the bytes written.
     + fn encode_into(out: $W, pretty: bool (false)) uint !io:IoError
-    // Creates an empty reusable JSON document.
+    // Creates an empty reusable JSON document whose root is `null`.
     + static fn new() Document
+    // Creates a new empty array node owned by this document.
+    + fn new_array() View
+    // Creates a new bool node owned by this document.
+    + fn new_bool(value: bool) View
+    // Creates a new float node owned by this document.
+    + fn new_float(value: float) View
+    // Creates a new integer node owned by this document.
+    + fn new_int(value: int) View
+    // Returns a `null` node owned by this document.
+    + fn new_null() View
+    // Creates a new empty object node owned by this document.
+    + fn new_object() View
+    // Creates a new string node owned by this document.
+    + fn new_string(value: String) View
     // Parses JSON text into this document and returns its root `View`.
     + fn parse(json: local &[u8], max_depth: uint (JSON_MAX_DEPTH), max_bytes: uint (JSON_MAX_BYTES), max_entries: uint (JSON_MAX_ENTRIES)) View !ParseError
-    // Returns the root value of the last parsed document, or `null` before the first parse.
+    // Returns the root value of the document, or `null` when empty.
     + get root: View
+    // Sets the document's root value and returns the new root `View`.
+    + fn set_root(value: $V) View
 }
 ```
 
@@ -5091,8 +5109,20 @@ alias Fd for i32
 ```
 
 ```js
-// A read-only value of a JSON document, made by `json.read`. Small and free to copy; it keeps the document and its input alive.
+// A value inside a `json.Document`, made by `Document.parse`, `Document.new_*`, or `json.read`. Small and free to copy; it keeps its document alive.
 + struct View {
+    // Appends `value` to the array and returns this view; does nothing when this view is not an array.
+    + fn append(value: $V) View
+    // Appends a bool to the array and returns this view.
+    + fn append_bool(value: bool) View
+    // Appends a float to the array and returns this view.
+    + fn append_float(value: float) View
+    // Appends an integer to the array and returns this view.
+    + fn append_int(value: int) View
+    // Appends `null` to the array and returns this view.
+    + fn append_null() View
+    // Appends a string to the array and returns this view.
+    + fn append_string(value: String) View
     // Returns this view when it holds an array, or a `null` view, which reads as empty.
     + get array: View
     // Returns this view.
@@ -5167,8 +5197,24 @@ alias Fd for i32
     + get object: View
     // Returns this view.
     + fn object_value() View !LookupError
+    // Inserts `value` at the start of the array and returns this view; does nothing when this view is not an array.
+    + fn prepend(value: $V) View
+    // Removes the object member named `key` or the array item at index `key`, and returns this view. Remaining members keep their order; does nothing when absent or not a matching container.
+    + fn remove(key: String | uint) View
     // Reverses the array items in `[from, to)` in place (`to` is exclusive and clamped to `length`); does nothing when this view is not an array or fewer than two items are in range.
     + fn reverse_range(from: uint, to: uint) void
+    // Sets the object member named `key` or the array item at index `key`, and returns this view.
+    + fn set(key: String | uint, value: $V) View
+    // Sets `key` to a bool and returns this view.
+    + fn set_bool(key: String | uint, value: bool) View
+    // Sets `key` to a float and returns this view.
+    + fn set_float(key: String | uint, value: float) View
+    // Sets `key` to an integer and returns this view.
+    + fn set_int(key: String | uint, value: int) View
+    // Sets `key` to `null` and returns this view.
+    + fn set_null(key: String | uint) View
+    // Sets `key` to a string and returns this view.
+    + fn set_string(key: String | uint, value: String) View
     // Returns the value as text; any kind converts, as `Value.string` does.
     + get string: String
     // Returns the string held.
