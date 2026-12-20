@@ -6,7 +6,7 @@
 ```
 - Release 0.12.0
 + Language & syntax (with deprecations & `valk fix`):
-  + Postfix dereference `p.*` (replacing prefix `*p`, with LSP hover), `{ ... }` value scopes with `<-` / `<--`, unified `.{ ... }` initializers, and unified `??` / `!` / `is` operators (deprecating `?!`, `!?`, and `is_a` with `valk fix` and LSP quick-fixes)
+  + Postfix dereference `ref.*` on single-item borrows (`&T` / `mut &T`, with LSP hover), `{ ... }` value scopes with `<-` / `<--` (replacing `<{ ... return }`), unified `.{ ... }` initializers, and unified `??` / `!` / `is` operators (deprecating `?!`, `!?`, and `is_a` with `valk fix` and LSP quick-fixes)
   + Scoped `@unsafe { ... }` / `@unsafe : ...` blocks (deprecating bare `@unsafe`)
   + Non-escaping stack closures (`local fn`), adopted across stdlib collection callbacks (`Array`, `HashMap`, `FlatMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `Deque`)
   + `$cold` function flag and `$likely` / `$unlikely` branch hints
