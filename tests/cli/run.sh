@@ -2742,5 +2742,87 @@ if [ "$depr_next_fixed" != "> Lint passed" ]; then
     exit 1
 fi
 
+echo "> Deprecated gc_free and \$offset warn on --lint, silence with --no-warn-deprecated, and valk fix rewrites them"
+depr_hook_src="$workdir/deprecated-hooks.valk"
+cat > "$depr_hook_src" <<'EOF'
+class Res {
+    p: ptr
+
+    fn gc_free() {
+        let _ = this.p.$offset(8)
+    }
+}
+fn main() {
+    let _ = Res { p: 0.@cast(ptr) }
+}
+EOF
+depr_hook_out=$("$VALK" build "$depr_hook_src" --lint 2>&1) || {
+    echo "# deprecated gc_free/\$offset lint failed:"
+    echo "$depr_hook_out"
+    exit 1
+}
+for expected_warn in "'gc_free' is deprecated: use '_on_free' instead" "'\$offset' is deprecated: use '@offset' instead"; do
+    if ! printf '%s\n' "$depr_hook_out" | grep -qF "$expected_warn"; then
+        echo "# Missing deprecation warning: $expected_warn"
+        echo "$depr_hook_out"
+        exit 1
+    fi
+done
+depr_hook_quiet=$("$VALK" build "$depr_hook_src" --lint --no-warn-deprecated 2>&1) || {
+    echo "# deprecated gc_free/\$offset --no-warn-deprecated failed:"
+    echo "$depr_hook_quiet"
+    exit 1
+}
+depr_hook_quiet=$(printf '%s' "$depr_hook_quiet" | tr -d '\r')
+if [ "$depr_hook_quiet" != "> Lint passed" ]; then
+    echo "# --no-warn-deprecated did not silence gc_free/\$offset deprecations:"
+    echo "$depr_hook_quiet"
+    exit 1
+fi
+"$VALK" fix "$depr_hook_src" >/dev/null 2>&1 || {
+    echo "# valk fix failed on deprecated gc_free/\$offset"
+    exit 1
+}
+depr_hook_fixed=$("$VALK" build "$depr_hook_src" --lint 2>&1) || {
+    echo "# lint after valk fix on gc_free/\$offset failed:"
+    echo "$depr_hook_fixed"
+    exit 1
+}
+depr_hook_fixed=$(printf '%s' "$depr_hook_fixed" | tr -d '\r')
+if [ "$depr_hook_fixed" != "> Lint passed" ]; then
+    echo "# valk fix did not eliminate gc_free/\$offset deprecation warnings:"
+    echo "$depr_hook_fixed"
+    exit 1
+fi
+
+echo "> Removed legacy spellings (.\$to, @shared_unsafe, \$noNewProperties) are rejected and \$no_new_properties works"
+bad_to_src="$workdir/bad-dollar-to.valk"
+cat > "$bad_to_src" <<'EOF'
+fn main() { let _ = 5.$to(String) }
+EOF
+if "$VALK" build "$bad_to_src" --lint >/dev/null 2>&1; then
+    echo "# Expected .\$to to be rejected"
+    exit 1
+fi
+bad_su_src="$workdir/bad-shared-unsafe.valk"
+cat > "$bad_su_src" <<'EOF'
+class C { fn m() @shared_unsafe {} }
+fn main() { C{}.m() }
+EOF
+if "$VALK" build "$bad_su_src" --lint >/dev/null 2>&1; then
+    echo "# Expected @shared_unsafe to be rejected"
+    exit 1
+fi
+nnp_src="$workdir/no-new-props.valk"
+cat > "$nnp_src" <<'EOF'
+class Sealed $no_new_properties { x: int (1) }
+extend Sealed { y: int (2) }
+fn main() { let _ = Sealed {} }
+EOF
+if "$VALK" build "$nnp_src" --lint >/dev/null 2>&1; then
+    echo "# Expected \$no_new_properties to reject extended property"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 110"
+echo "# Test count: 112"

@@ -467,7 +467,7 @@ How `Process.start` connects one standard stream of a child.
 
 Writes `Warning: msg @ file:line` to stderr without allocating.
 
-Meant for failures in `gc_free` and other cleanup code that cannot throw.
+Meant for failures in `_on_free` and other cleanup code that cannot throw.
 
 ### clone_value
 
@@ -12790,19 +12790,15 @@ stored between requests: a client that wants to send these back adds them to the
     // Returns the uploaded files of a `multipart/form-data` body, by field name.
     + fn files() Map[InMemoryFile]
     // Returns the form fields of the request body.
-    + fn form() Map[String]
+    + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
     // Returns the value of the first header called `name`, compared without case, like `headers().get(name)` but without parsing the other headers.
     + fn header(name: local &[u8]) String !LookupError
     // Returns the request headers, with names lowercased.
     + fn headers() Headers
     // Returns the request body as JSON.
-    + fn json() Value
+    + fn json() Value !json:ParseError
     // Whether the client expects the connection to stay open after the response.
     + get keep_alive: bool
-    // Returns the form fields of the request body like `form()`, but throws `FormParseError` instead of silently truncating when the body exceeds `max_fields` fields/parts or is malformed for its `Content-Type`.
-    + fn parse_form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
-    // Returns the request body as JSON, like `json()`, but throws when it is not valid JSON.
-    + fn parse_json() Value !json:ParseError
     // Returns the query string parameters.
     + fn query() Map[String]
     // Returns every value of each query string parameter, in order.
@@ -12870,13 +12866,15 @@ A file part without its own `Content-Type` header defaults to `text/plain`.
 
 Returns the form fields of the request body.
 
-Reads `application/x-www-form-urlencoded` bodies (keys and values decoded),
-`multipart/form-data` (file parts go to `files()`) and `application/json` objects.
-For JSON, string values are kept, `null` becomes an empty string and every other
-value is re-encoded as JSON text. The media type is compared case-insensitively
-and without its parameters, so `application/json; charset=utf-8` is read as JSON;
-the multipart `boundary` parameter may be quoted. Any other body gives an empty
-map.
+Supports `application/x-www-form-urlencoded`, `multipart/form-data` (file parts go to
+`files()`) and `application/json` objects. For JSON, string values are kept, `null`
+becomes an empty string and every other value is re-encoded as JSON text. The media
+type is compared case-insensitively and without its parameters; the multipart
+`boundary` parameter may be quoted. Any other body gives an empty map.
+
+Throws `FormParseError` when the body exceeds `max_fields` fields/parts or is
+malformed for its `Content-Type`. Oversized urlencoded and multipart bodies are
+rejected before decoding individual fields.
 
 #### header
 
@@ -12895,9 +12893,12 @@ Leading spaces of values are removed; trailing whitespace is kept.
 
 Returns the request body as JSON.
 
-Form bodies are turned into an object of string values, see `form()`. Any other
-body is decoded as JSON regardless of its content type; a body that is not valid
-JSON gives an empty object. `parse_json` throws for such a body instead.
+Form bodies are turned into an object of string values; see `form()`. Any other body
+must be valid JSON, throwing `json.ParseError` otherwise.
+
+```valk
+let body = req.json() ! return http.Response.text("Invalid JSON", 400)
+```
 
 #### keep_alive
 
@@ -12905,27 +12906,6 @@ Whether the client expects the connection to stay open after the response.
 
 HTTP/1.1 keeps it unless `Connection: close` was sent; HTTP/1.0 only when
 `Connection: keep-alive` was sent.
-
-#### parse_form
-
-Returns the form fields of the request body like `form()`, but throws `FormParseError`
-instead of silently truncating when the body exceeds `max_fields` fields/parts or is
-malformed for its `Content-Type`.
-
-Oversized `application/x-www-form-urlencoded` and `multipart/form-data` bodies are
-rejected by a pre-scan before decoding individual fields.
-
-#### parse_json
-
-Returns the request body as JSON, like `json()`, but throws when it is not valid JSON.
-
-Form bodies are turned into an object of string values as `json()` does and never
-fail. Any other body must be valid JSON, so an empty body throws too. Throws the
-`json.ParseError` of `json.decode`.
-
-```valk
-let body = req.parse_json() ! return http.Response.text("Invalid JSON", 400)
-```
 
 #### query
 
@@ -13138,7 +13118,7 @@ only. Its `secure` flag applies too, and `Cookie.new` sets it.
 Stores the cookies of `response`, which answered a request to `url`.
 
 ```js
-// Thrown by `Request.parse_form` and `RequestView.parse_form` when a form body is invalid or exceeds the field limit.
+// Thrown by `Request.form` and `RequestView.form` when a form body is invalid or exceeds the field limit.
 + union FormParseError {
     too_many_fields
     invalid
@@ -13149,7 +13129,7 @@ Stores the cookies of `response`, which answered a request to `url`.
 
 ### FormParseError
 
-Thrown by `Request.parse_form` and `RequestView.parse_form` when a form body is invalid
+Thrown by `Request.form` and `RequestView.form` when a form body is invalid
 or exceeds the field limit.
 
 - `too_many_fields`: the body contains more fields or multipart parts than allowed.
@@ -13875,17 +13855,13 @@ Encodes `data` as JSON and sends the deferred response with `Content-Type: appli
     // Returns the uploaded files of a `multipart/form-data` body, by field name.
     + fn files() Map[InMemoryFile]
     // Returns the form fields of the request body.
-    + fn form() Map[String]
+    + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
     // Returns the value of the first header called `name`, compared without case, like `headers().get(name)` but without parsing the other headers.
     + fn header(name: local &[u8]) String !LookupError
     // Returns the request headers, with names lowercased.
     + fn headers() Headers
     // Returns the request body as JSON.
-    + fn json() Value
-    // Returns the form fields of the request body like `form()`, but throws `FormParseError` instead of silently truncating when the body exceeds `max_fields` fields/parts or is malformed for its `Content-Type`.
-    + fn parse_form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
-    // Returns the request body as JSON, like `json()`, but throws when it is not valid JSON.
-    + fn parse_json() Value !json:ParseError
+    + fn json() Value !json:ParseError
     // Returns the query string parameters.
     + fn query() Map[String]
     // Returns every value of each query string parameter, in order.
@@ -13957,13 +13933,15 @@ A file part without its own `Content-Type` header defaults to `text/plain`.
 
 Returns the form fields of the request body.
 
-Reads `application/x-www-form-urlencoded` bodies (keys and values decoded),
-`multipart/form-data` (file parts go to `files()`) and `application/json` objects.
-For JSON, string values are kept, `null` becomes an empty string and every other
-value is re-encoded as JSON text. The media type is compared case-insensitively
-and without its parameters, so `application/json; charset=utf-8` is read as JSON;
-the multipart `boundary` parameter may be quoted. Any other body gives an empty
-map.
+Supports `application/x-www-form-urlencoded`, `multipart/form-data` (file parts go to
+`files()`) and `application/json` objects. For JSON, string values are kept, `null`
+becomes an empty string and every other value is re-encoded as JSON text. The media
+type is compared case-insensitively and without its parameters; the multipart
+`boundary` parameter may be quoted. Any other body gives an empty map.
+
+Throws `FormParseError` when the body exceeds `max_fields` fields/parts or is
+malformed for its `Content-Type`. Oversized urlencoded and multipart bodies are
+rejected before decoding individual fields.
 
 #### header
 
@@ -13982,29 +13960,11 @@ Leading spaces of values are removed; trailing whitespace is kept.
 
 Returns the request body as JSON.
 
-Form bodies are turned into an object of string values, see `form()`. Any other
-body is decoded as JSON regardless of its content type; a body that is not valid
-JSON gives an empty object. `parse_json` throws for such a body instead.
-
-#### parse_form
-
-Returns the form fields of the request body like `form()`, but throws `FormParseError`
-instead of silently truncating when the body exceeds `max_fields` fields/parts or is
-malformed for its `Content-Type`.
-
-Oversized `application/x-www-form-urlencoded` and `multipart/form-data` bodies are
-rejected by a pre-scan before decoding individual fields.
-
-#### parse_json
-
-Returns the request body as JSON, like `json()`, but throws when it is not valid JSON.
-
-Form bodies are turned into an object of string values as `json()` does and never
-fail. Any other body must be valid JSON, so an empty body throws too. Throws the
-`json.ParseError` of `json.decode`.
+Form bodies are turned into an object of string values; see `form()`. Any other body
+must be valid JSON, throwing `json.ParseError` otherwise.
 
 ```valk
-let body = req.parse_json() ! return http.Response.text("Invalid JSON", 400)
+let body = req.json() ! return http.Response.text("Invalid JSON", 400)
 ```
 
 #### query
@@ -14056,8 +14016,8 @@ wins. Throws `LookupError` when the query string has no such parameter.
     + fn cookies() Map[String]
     // Returns the uploaded files of a `multipart/form-data` body, like `Request.files`.
     + fn files() Map[InMemoryFile]
-    // Returns the form fields of the request body, read like `Request.form`.
-    + fn form() Map[String]
+    // Returns the form fields of the request body, like `Request.form`: throws `FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
+    + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
     // Returns the value of the first header called `name` (case-insensitive).
     + fn header(name: local &[u8]) String !LookupError
     // Returns a zero-copy iterator over all headers of this request.
@@ -14066,12 +14026,8 @@ wins. Throws `LookupError` when the query string has no such parameter.
     + fn header_view(name: local &[u8]) local &[u8] !LookupError
     // Parses all request headers into a new `Headers` map.
     + fn headers() Headers
-    // Returns the request body as JSON, like `Request.json`: a body that is not valid JSON gives an empty object.
-    + fn json() Value
-    // Returns the form fields of the request body like `Request.parse_form`: throws `FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
-    + fn parse_form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
-    // Returns the request body as JSON, like `Request.parse_json`: throws when it is not valid JSON.
-    + fn parse_json() Value !json:ParseError
+    // Returns the request body as JSON, like `Request.json`: throws `json.ParseError` when it is not valid JSON.
+    + fn json() Value !json:ParseError
     // Parses all query string parameters into a new `Map[String]`.
     + fn query() Map[String]
     // Returns every value of each query string parameter, in order, in a new map.
@@ -14145,7 +14101,8 @@ Returns the uploaded files of a `multipart/form-data` body, like `Request.files`
 
 #### form
 
-Returns the form fields of the request body, read like `Request.form`.
+Returns the form fields of the request body, like `Request.form`: throws
+`FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
 
 #### header
 
@@ -14169,18 +14126,8 @@ Parses all request headers into a new `Headers` map.
 
 #### json
 
-Returns the request body as JSON, like `Request.json`: a body that is not valid
-JSON gives an empty object.
-
-#### parse_form
-
-Returns the form fields of the request body like `Request.parse_form`: throws
-`FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
-
-#### parse_json
-
-Returns the request body as JSON, like `Request.parse_json`: throws when it is not
-valid JSON.
+Returns the request body as JSON, like `Request.json`: throws `json.ParseError`
+when it is not valid JSON.
 
 #### query
 

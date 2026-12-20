@@ -762,7 +762,7 @@ Integer-to-pointer conversions are never implicit and require
 `value.@cast(ptr)`. A raw `ptr` converts implicitly to pointer-sized `uint`,
 which preserves every address bit; conversions to other integer types remain
 explicit. Dereferences that cannot be proven safe use explicit unsafe
-operations. `pointer.$offset(bytes)` computes an address offset without
+operations. `pointer.@offset(bytes)` computes an address offset without
 converting the integer offset itself to `ptr`.
 
 Raw pointers may erase to `ptr`, and a bare `ptr` may acquire either a raw `*T`
@@ -833,7 +833,7 @@ objects reached twice keep their shape. Parts already `atomic` are kept by
 reference. A literal written in place is not copied, only the values it was
 given; a collection literal is copied as a whole. A value made from a raw pointer
 with `.@cast` is unsafe code's own claim and is not copied. Types that hold raw
-memory, have a `gc_free` finalizer or have properties marked `-` or `~`, and no
+memory, have an `_on_free` finalizer or have properties marked `-` or `~`, and no
 `clone` method, cannot be copied, so publishing one is an error; such objects
 are created atomic, like the values of
 `Channel.new` and `CancelToken.new`. Inline aggregates follow the same rule, and
@@ -957,23 +957,23 @@ Rounds alternate between two mark bits, so a sweep only reads the headers of
 live objects that other threads may be updating. Unmarked objects that sit in
 another thread's blocks wait for the next round, when that thread is stopped.
 
-The one lifetime the compiler still guarantees is for objects with a
-`gc_free` hook, and for interface values that may hold one: such receivers,
+The one lifetime the compiler still guarantees is for objects with an
+`_on_free` hook, and for interface values that may hold one: such receivers,
 arguments and locals stay alive until the function returns, so a raw handle
 taken from them remains valid while the function waits on it.
 
-The local collector invokes `gc_free` for unreachable local objects on the
+The local collector invokes `_on_free` for unreachable local objects on the
 thread that owns that local collector. Once an object has been published as
-shared, only the shared collector may invoke its `gc_free`. The call runs on
+shared, only the shared collector may invoke its `_on_free`. The call runs on
 whichever thread sweeps the object, usually the one that published it, with the
 object treated as a shared value; code must not depend on a particular
 finalizer thread. A
-particular object receives at most one `gc_free` call, finalization order is
+particular object receives at most one `_on_free` call, finalization order is
 unspecified, and program shutdown does not guarantee that every remaining
 object is finalized. Deterministic resource release therefore uses an explicit
 operation such as `close`.
 
-`gc_free` is a restricted instance method:
+`_on_free` is a restricted instance method:
 
 - Its implicit `this` is a borrow. It cannot escape into persistent storage,
   be captured, or otherwise resurrect the object.
@@ -1175,7 +1175,7 @@ errors.
 
 Extensions attach methods, getters, and hooks to classes and structs. An
 extension in the type's defining package may also add stored properties unless
-the type uses `$noNewProperties`:
+the type uses `$no_new_properties`:
 
 ```valk
 extend User {

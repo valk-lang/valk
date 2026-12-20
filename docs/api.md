@@ -3904,19 +3904,15 @@ type RequestHandler (atomic fn(Request)(Response))
     // Returns the uploaded files of a `multipart/form-data` body, by field name.
     + fn files() Map[InMemoryFile]
     // Returns the form fields of the request body.
-    + fn form() Map[String]
+    + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
     // Returns the value of the first header called `name`, compared without case, like `headers().get(name)` but without parsing the other headers.
     + fn header(name: local &[u8]) String !LookupError
     // Returns the request headers, with names lowercased.
     + fn headers() Headers
     // Returns the request body as JSON.
-    + fn json() Value
+    + fn json() Value !json:ParseError
     // Whether the client expects the connection to stay open after the response.
     + get keep_alive: bool
-    // Returns the form fields of the request body like `form()`, but throws `FormParseError` instead of silently truncating when the body exceeds `max_fields` fields/parts or is malformed for its `Content-Type`.
-    + fn parse_form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
-    // Returns the request body as JSON, like `json()`, but throws when it is not valid JSON.
-    + fn parse_json() Value !json:ParseError
     // Returns the query string parameters.
     + fn query() Map[String]
     // Returns every value of each query string parameter, in order.
@@ -3984,7 +3980,7 @@ type RequestHandler (atomic fn(Request)(Response))
 ```
 
 ```js
-// Thrown by `Request.parse_form` and `RequestView.parse_form` when a form body is invalid or exceeds the field limit.
+// Thrown by `Request.form` and `RequestView.form` when a form body is invalid or exceeds the field limit.
 + union FormParseError {
     too_many_fields
     invalid
@@ -4256,17 +4252,13 @@ type RequestHandler (atomic fn(Request)(Response))
     // Returns the uploaded files of a `multipart/form-data` body, by field name.
     + fn files() Map[InMemoryFile]
     // Returns the form fields of the request body.
-    + fn form() Map[String]
+    + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
     // Returns the value of the first header called `name`, compared without case, like `headers().get(name)` but without parsing the other headers.
     + fn header(name: local &[u8]) String !LookupError
     // Returns the request headers, with names lowercased.
     + fn headers() Headers
     // Returns the request body as JSON.
-    + fn json() Value
-    // Returns the form fields of the request body like `form()`, but throws `FormParseError` instead of silently truncating when the body exceeds `max_fields` fields/parts or is malformed for its `Content-Type`.
-    + fn parse_form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
-    // Returns the request body as JSON, like `json()`, but throws when it is not valid JSON.
-    + fn parse_json() Value !json:ParseError
+    + fn json() Value !json:ParseError
     // Returns the query string parameters.
     + fn query() Map[String]
     // Returns every value of each query string parameter, in order.
@@ -4304,8 +4296,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + fn cookies() Map[String]
     // Returns the uploaded files of a `multipart/form-data` body, like `Request.files`.
     + fn files() Map[InMemoryFile]
-    // Returns the form fields of the request body, read like `Request.form`.
-    + fn form() Map[String]
+    // Returns the form fields of the request body, like `Request.form`: throws `FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
+    + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
     // Returns the value of the first header called `name` (case-insensitive).
     + fn header(name: local &[u8]) String !LookupError
     // Returns a zero-copy iterator over all headers of this request.
@@ -4314,12 +4306,8 @@ type RequestHandler (atomic fn(Request)(Response))
     + fn header_view(name: local &[u8]) local &[u8] !LookupError
     // Parses all request headers into a new `Headers` map.
     + fn headers() Headers
-    // Returns the request body as JSON, like `Request.json`: a body that is not valid JSON gives an empty object.
-    + fn json() Value
-    // Returns the form fields of the request body like `Request.parse_form`: throws `FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
-    + fn parse_form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
-    // Returns the request body as JSON, like `Request.parse_json`: throws when it is not valid JSON.
-    + fn parse_json() Value !json:ParseError
+    // Returns the request body as JSON, like `Request.json`: throws `json.ParseError` when it is not valid JSON.
+    + fn json() Value !json:ParseError
     // Parses all query string parameters into a new `Map[String]`.
     + fn query() Map[String]
     // Returns every value of each query string parameter, in order, in a new map.
