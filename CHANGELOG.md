@@ -20,6 +20,8 @@
   + Added `--prof-gen` and `--prof-opt {file}` CLI flags for LLVM IR profile-guided optimization (PGO)
   + Added LLVM IR optimization hints (`fastcc` on internal functions, shared release out-of-bounds panic helpers)
   + Embedded inline struct buffers in `json.Document`, `http.Headers`, and `core.Deque` (and fixed `locked Deque.grow` GC-ref offset transfer), marked `Mutex`/`RwLock` slow paths `$noinline $cold`, and added HTTP/1.1 parser fast paths (direction-specialized `parse_http_impl`, inline POST/chunked serving, and outlined cold parser paths)
++ Tooling:
+  + Added an AI coding agent skill / 0.12 language cheatsheet (`skills/valk/SKILL.md`), shipped in the repository and release archives
 + Fixes (compiler, runtime & stdlib audit):
   + Fixed compiler, codegen, loop-scratch bounds/aliasing, GC, TLS 1.3, QUIC, HTTP/1.1–3, WebSocket, `fs` static path boundary, `template` JS attribute escaping, `signal` pipe, `compress` zstd compaction, `io`, `sync`, and `core` audit issues
 

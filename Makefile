@@ -7,8 +7,9 @@ VERSION := 0.11.7
 SRC := $(wildcard src/*.valk src/*/*.valk)
 LIB_SRC := $(wildcard lib/src/*.valk lib/src/*/*.valk lib/src/*/*/*.valk lib/src/*/*/*/*.valk)
 DEBUG_TOOLS := $(wildcard tools/debug/*)
+SKILL_FILES := $(wildcard skills/*/*)
 COMPILER_DEPS := $(SRC) valk.json
-DIST_DEPS := $(COMPILER_DEPS) $(LIB_SRC) $(DEBUG_TOOLS)
+DIST_DEPS := $(COMPILER_DEPS) $(LIB_SRC) $(DEBUG_TOOLS) $(SKILL_FILES)
 
 VC ?= valk
 DIST_COMP ?= valk
@@ -89,6 +90,7 @@ install: valk
 	mkdir -p ~/.vman/versions/${VERSION}/
 	cp ./valk ~/.vman/versions/${VERSION}/valk
 	cp -r ./lib ~/.vman/versions/${VERSION}/
+	cp -r ./skills ~/.vman/versions/${VERSION}/
 	rm -f ~/.vman/bin/valk
 	ln -s ~/.vman/versions/${VERSION}/valk ~/.vman/bin/valk
 
@@ -311,9 +313,10 @@ linux-x64: $(DIST_DEPS)
 	--sysroot toolchains/toolchains/linux-amd64 -l pthread -l dl
 	cp -r ./lib ./dist/linux-x64/
 	mkdir -p ./dist/linux-x64/tools && cp -r ./tools/debug ./dist/linux-x64/tools/
+	cp -r ./skills ./dist/linux-x64/
 	$(call keep_own_openssl,linux-x64)
 	cd ./dist/linux-x64/ && rm -f ../valk-$(VERSION)-linux-x64.tar.gz
-	cd ./dist/linux-x64/ && tar -czf  ../valk-$(VERSION)-linux-x64.tar.gz valk lib tools
+	cd ./dist/linux-x64/ && tar -czf  ../valk-$(VERSION)-linux-x64.tar.gz valk lib tools skills
 linux-arm64: $(DIST_DEPS)
 	vman use
 	rm -rf dist/linux-arm64/*
@@ -322,9 +325,10 @@ linux-arm64: $(DIST_DEPS)
 	$(call lld_flags,toolchains/libraries/linux-llvm-22-arm64)
 	cp -r ./lib ./dist/linux-arm64/
 	mkdir -p ./dist/linux-arm64/tools && cp -r ./tools/debug ./dist/linux-arm64/tools/
+	cp -r ./skills ./dist/linux-arm64/
 	$(call keep_own_openssl,linux-arm64)
 	cd ./dist/linux-arm64/ && rm -f ../valk-$(VERSION)-linux-arm64.tar.gz
-	cd ./dist/linux-arm64/ && tar -czf  ../valk-$(VERSION)-linux-arm64.tar.gz valk lib tools
+	cd ./dist/linux-arm64/ && tar -czf  ../valk-$(VERSION)-linux-arm64.tar.gz valk lib tools skills
 macos-x64: $(DIST_DEPS)
 	vman use
 	rm -rf dist/macos-x64/*
@@ -334,9 +338,10 @@ macos-x64: $(DIST_DEPS)
 	-L toolchains/libraries/macos-llvm-22-x64/lib $(call lld_flags,toolchains/libraries/macos-llvm-22-x64)
 	cp -r ./lib ./dist/macos-x64/
 	mkdir -p ./dist/macos-x64/tools && cp -r ./tools/debug ./dist/macos-x64/tools/
+	cp -r ./skills ./dist/macos-x64/
 	$(call keep_own_openssl,macos-x64)
 	cd ./dist/macos-x64/ && rm -f ../valk-$(VERSION)-macos-x64.tar.gz
-	cd ./dist/macos-x64/ && tar -czf  ../valk-$(VERSION)-macos-x64.tar.gz valk lib tools
+	cd ./dist/macos-x64/ && tar -czf  ../valk-$(VERSION)-macos-x64.tar.gz valk lib tools skills
 macos-arm64: $(DIST_DEPS)
 	vman use
 	rm -rf dist/macos-arm64/*
@@ -346,9 +351,10 @@ macos-arm64: $(DIST_DEPS)
 	-L toolchains/libraries/macos-llvm-22-arm64/lib $(call lld_flags,toolchains/libraries/macos-llvm-22-arm64)
 	cp -r ./lib ./dist/macos-arm64/
 	mkdir -p ./dist/macos-arm64/tools && cp -r ./tools/debug ./dist/macos-arm64/tools/
+	cp -r ./skills ./dist/macos-arm64/
 	$(call keep_own_openssl,macos-arm64)
 	cd ./dist/macos-arm64/ && rm -f ../valk-$(VERSION)-macos-arm64.tar.gz
-	cd ./dist/macos-arm64/ && tar -czf  ../valk-$(VERSION)-macos-arm64.tar.gz valk lib tools
+	cd ./dist/macos-arm64/ && tar -czf  ../valk-$(VERSION)-macos-arm64.tar.gz valk lib tools skills
 win-x64: $(DIST_DEPS)
 	vman use
 	rm -rf dist/win-x64/*
@@ -360,11 +366,12 @@ win-x64: $(DIST_DEPS)
 	-L toolchains/libraries/win-llvm-22-x64/lib
 	cp -r ./lib ./dist/win-x64/
 	mkdir -p ./dist/win-x64/tools && cp -r ./tools/debug ./dist/win-x64/tools/
+	cp -r ./skills ./dist/win-x64/
 	$(call keep_own_openssl,win-x64)
 # Windows uses LLVM's linker, which also writes archives when called with `/lib`.
 	$(if $(WIN_LLD_FLAGS),,cp ./toolchains/libraries/win-llvm-22-x64/lld.exe ./dist/win-x64/lld-link.exe)
 	cd ./dist/win-x64/ && rm -f  ../valk-$(VERSION)-win-x64.zip
-	cd ./dist/win-x64/ && zip -r ../valk-$(VERSION)-win-x64.zip valk.exe lib tools $(if $(WIN_LLD_FLAGS),,lld-link.exe)
+	cd ./dist/win-x64/ && zip -r ../valk-$(VERSION)-win-x64.zip valk.exe lib tools skills $(if $(WIN_LLD_FLAGS),,lld-link.exe)
 
 ir: $(DIST_DEPS)
 	vman use
