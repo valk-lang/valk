@@ -2871,8 +2871,9 @@ test "local generic fix and vendor silence" {
     assert(mylib.call_vendor() == 5)
 }
 EOF
-"$VALK" build "$ext_dir/lib/tests" --test --lint --fix >/dev/null 2>&1 || {
+ext_fix_out=$("$VALK" build "$ext_dir/lib/tests" --test --lint --fix 2>&1) || {
     echo "# valk --fix on tests failed"
+    echo "$ext_fix_out"
     exit 1
 }
 ext_lint=$("$VALK" build "$ext_dir/lib/tests" --test --lint --deny-warnings 2>&1) || {
