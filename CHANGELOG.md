@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.12.1
+
 + Release 0.12.0
 + Language & syntax (with deprecations & `valk fix`):
   + Postfix dereference `ref.*` on single-item borrows (`&T` / `mut &T`, with LSP hover), `{ ... }` value scopes with `<-` / `<--` (replacing `<{ ... return }`), unified `.{ ... }` initializers, and unified `??` / `!` / `is` operators (deprecating `?!`, `!?`, and `is_a` with `valk fix` and LSP quick-fixes)
