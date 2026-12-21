@@ -7,7 +7,7 @@
 - Release 0.12.0
 + Language & syntax (with deprecations & `valk fix`):
   + Postfix dereference `ref.*` on single-item borrows (`&T` / `mut &T`, with LSP hover), `{ ... }` value scopes with `<-` / `<--` (replacing `<{ ... return }`), unified `.{ ... }` initializers, and unified `??` / `!` / `is` operators (deprecating `?!`, `!?`, and `is_a` with `valk fix` and LSP quick-fixes)
-  + Scoped `@unsafe { ... }` / `@unsafe : ...` blocks (deprecating bare `@unsafe`)
+  + Scoped `@unsafe(expr)`, `@unsafe { ... }` (statement or value scope with `<-`), and `@unsafe : ...` (deprecating bare `@unsafe`)
   + Non-escaping stack closures (`local fn`), adopted across stdlib collection callbacks (`Array`, `HashMap`, `FlatMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `Deque`)
   + `$cold` function flag and `$likely` / `$unlikely` branch hints
   + Unified `each` iteration hooks under `_each_*` (`_each_next`, `_each_value` preferred for single-variable `each`, `_each_iter`, `_each_begin`, `_each_end`, `_each_skip`), deprecating `_next` with `valk fix`

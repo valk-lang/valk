@@ -3701,11 +3701,11 @@ let n : u32 = 7
 let bytes = @ref(n).@cast(*[u8 x 4])
 ```
 
-Use `@unsafe { ... }` or `@unsafe : ...` to allow these features in a scope:
+Use `@unsafe(expr)`, `@unsafe { ... }`, or `@unsafe : ...` to allow these features in a scope:
 
 ```rust
 fn first(data: *[u8]) u8 {
-    @unsafe : return data[0]
+    return @unsafe(data[0])
 }
 ```
 

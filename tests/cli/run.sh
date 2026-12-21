@@ -2824,5 +2824,68 @@ if "$VALK" build "$nnp_src" --lint >/dev/null 2>&1; then
     exit 1
 fi
 
+echo "> valk fix fixes local path dependencies (e.g. tests -> ../src generics) and vendor deprecations are silenced"
+ext_dir="$workdir/ext-fix-and-vendor"
+mkdir -p "$ext_dir/lib/src" "$ext_dir/lib/tests" "$ext_dir/lib/vendor/github-example-olddep/0.1.0/src"
+cat > "$ext_dir/lib/valk.json" <<'EOF'
+{
+    "dependencies": {
+        "olddep": { "src": "github.com/example/olddep", "version": "0.1.0" }
+    }
+}
+EOF
+cat > "$ext_dir/lib/vendor/github-example-olddep/0.1.0/valk.json" <<'EOF'
+{}
+EOF
+cat > "$ext_dir/lib/vendor/github-example-olddep/0.1.0/src/olddep.valk" <<'EOF'
++ fn legacy(opt: ?int) int {
+    let v = opt ?! return 0
+    return v
+}
+EOF
+cat > "$ext_dir/lib/src/mylib.valk" <<'EOF'
+use olddep
++ fn unwrap_or[T](opt: ?T, fallback: T) T {
+    let v = opt ?! return fallback
+    return v
+}
++ fn call_vendor() int {
+    return olddep.legacy(5)
+}
+EOF
+cat > "$ext_dir/lib/tests/valk.json" <<'EOF'
+{
+    "src": ".",
+    "dependencies": {
+        "mylib": { "src": ".." }
+    }
+}
+EOF
+cat > "$ext_dir/lib/tests/main.valk" <<'EOF'
+use mylib
+test "local generic fix and vendor silence" {
+    assert(mylib.unwrap_or[int](null, 7) == 7)
+    assert(mylib.call_vendor() == 5)
+}
+EOF
+"$VALK" build "$ext_dir/lib/tests" --test --lint --fix >/dev/null 2>&1 || {
+    echo "# valk --fix on tests failed"
+    exit 1
+}
+ext_lint=$("$VALK" build "$ext_dir/lib/tests" --test --lint --deny-warnings 2>&1) || {
+    echo "# Expected tests --lint --deny-warnings to pass after fixing local generic and silencing vendor:"
+    echo "$ext_lint"
+    exit 1
+}
+if ! grep -qF "?? return fallback" "$ext_dir/lib/src/mylib.valk"; then
+    echo "# Expected valk --fix on tests to rewrite local dependency src/mylib.valk"
+    cat "$ext_dir/lib/src/mylib.valk"
+    exit 1
+fi
+if ! grep -qF "?! return 0" "$ext_dir/lib/vendor/github-example-olddep/0.1.0/src/olddep.valk"; then
+    echo "# Expected vendor/ dependency to remain unmodified by valk --fix"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 112"
+echo "# Test count: 113"
