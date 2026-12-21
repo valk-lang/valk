@@ -2662,8 +2662,9 @@ fi
 if command -v llvm-profdata >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
     prof_gen_exe="$prof_dir/prof-gen$EXE_SUFFIX"
     prof_opt_exe="$prof_dir/prof-opt$EXE_SUFFIX"
-    "$VALK" build "$prof_src" --release --prof-gen -o "$prof_gen_exe" >/dev/null 2>&1 || {
+    prof_gen_out=$("$VALK" build "$prof_src" --release --prof-gen -o "$prof_gen_exe" 2>&1) || {
         echo "# --prof-gen build failed"
+        echo "$prof_gen_out"
         exit 1
     }
     prof_gen_out=$(LLVM_PROFILE_FILE="$prof_dir/app.profraw" "$prof_gen_exe" 2>&1)
@@ -2671,12 +2672,14 @@ if command -v llvm-profdata >/dev/null 2>&1 && command -v clang >/dev/null 2>&1;
         echo "# --prof-gen binary did not run or did not emit .profraw (got: $prof_gen_out)"
         exit 1
     fi
-    llvm-profdata merge -output="$prof_dir/app.profdata" "$prof_dir/app.profraw" >/dev/null 2>&1 || {
+    prof_merge_out=$(llvm-profdata merge -output="$prof_dir/app.profdata" "$prof_dir/app.profraw" 2>&1) || {
         echo "# llvm-profdata merge failed"
+        echo "$prof_merge_out"
         exit 1
     }
-    "$VALK" build "$prof_src" --release --prof-opt "$prof_dir/app.profdata" -o "$prof_opt_exe" >/dev/null 2>&1 || {
+    prof_opt_build_out=$("$VALK" build "$prof_src" --release --prof-opt "$prof_dir/app.profdata" -o "$prof_opt_exe" 2>&1) || {
         echo "# --prof-opt build failed"
+        echo "$prof_opt_build_out"
         exit 1
     }
     prof_opt_out=$("$prof_opt_exe" 2>&1)
