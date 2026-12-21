@@ -70,7 +70,7 @@ def value_for(t, args, view=""):
         return value_for(t[1:], args, view)
     if t in SCALARS:
         return SCALARS[t]
-    m = re.fullmatch(r"fn\((.*?)\)\((.*)\)", t)
+    m = re.fullmatch(r"(?:local\s+)?fn\((.*?)\)\((.*)\)", t)
     if m:
         params = split_top(m.group(1))
         ret = m.group(2).strip()
