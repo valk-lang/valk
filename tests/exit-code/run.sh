@@ -60,6 +60,7 @@ cases="$cases await-cycle:1"
 # The collector of a debug build refuses an object of its own that refers into a region or a frame
 cases="$cases gc-debug-region-escape:1:region"
 cases="$cases gc-debug-frame-escape:1:frame"
+cases="$cases gc-double-unlock:1:released"
 # Windows delivers the overflow exception only when it can still push a frame
 if [ -z "$EXE_SUFFIX" ]; then
     cases="$cases stack-overflow:1 stack-overflow-coroutine:1 stack-overflow-thread:1"
