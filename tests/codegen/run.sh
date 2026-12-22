@@ -1655,6 +1655,28 @@ fn goes_back(v: local &[u8]) uint $noinline {
     return t
 }
 
+fn atomic_store_step(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    while v.length - i >= 4 {
+        atomic_store(i, 999999)
+        t += v[i].to(uint)
+        i += 4
+    }
+    return t
+}
+
+fn atomic_op_step(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    while v.length - i >= 4 {
+        let _ = atomic(i + 999999)
+        t += v[i].to(uint)
+        i += 4
+    }
+    return t
+}
+
 fn main(args: Array[String]) i32 {
     let text = "xbcdxfghijxlmnopqrstuvwxyzabcdexghijklmnxp"
     let short: local &[u8] = "abc"
@@ -1687,6 +1709,8 @@ fn main(args: Array[String]) i32 {
     if mode == "oob-swapped" : swapped(v, short)
     if mode == "oob-unpacked" : unpacked(v)
     if mode == "oob-back" : goes_back(v)
+    if mode == "oob-atomic-store" : atomic_store_step(v)
+    if mode == "oob-atomic-op" : atomic_op_step(v)
     return 9
 }
 EOF
@@ -1704,7 +1728,7 @@ for name in sum_sub sum_add find copy branch_step; do
         exit 1
     fi
 done
-for name in past_block grows_first big_step swapped unpacked goes_back; do
+for name in past_block grows_first big_step swapped unpacked goes_back atomic_store_step atomic_op_step; do
     if sed -n "/^define .*__${name}__/,/^}/p" "$block_ir" | grep -q '^while.fast'; then
         echo "# $name can leave its slice, so its checks must stay"
         exit 1
@@ -1714,7 +1738,7 @@ if ! "$block_bin" ok; then
     echo "# Loop blocks fixture failed valid case"
     exit 1
 fi
-for mode in oob-start oob-wrap oob-past oob-grown oob-step oob-other oob-swapped oob-unpacked oob-back; do
+for mode in oob-start oob-wrap oob-past oob-grown oob-step oob-other oob-swapped oob-unpacked oob-back oob-atomic-store oob-atomic-op; do
     if out=$("$block_bin" "$mode" 2>&1) || [[ "$out" != *'Index out of bounds'* ]]; then
         echo "# Loop blocks fixture did not panic on $mode: $out"
         exit 1
@@ -2277,6 +2301,38 @@ if grep -q '_each_next__' <<< "$nv_body"; then
     exit 1
 fi
 
+echo "> Byte slice integer readers do not assume integer alignment"
+slice_read_src="$workdir/slice-read-align.valk"
+slice_read_ir="$workdir/slice-read-align.ll"
+cat > "$slice_read_src" << 'EOF'
+fn read_all(data: local &[u8], off: uint) u64 $noinline {
+    return data.read_u16_le(off).to(u64) + data.read_u32_le(off).to(u64) + data.read_u64_le(off)
+}
+fn main() {
+    let s: local &[u8] = "0123456789abcdef"
+    println(read_all(s, 1))
+}
+EOF
+if ! out=$("$VALK" build "$slice_read_src" --opt --ir --no-warn -o "$slice_read_ir" 2>&1); then
+    echo "# Failed to emit IR for byte slice integer readers"
+    echo "$out"
+    exit 1
+fi
+for fn_name in read_u16_le read_u32_le read_u64_le; do
+    fn_body=$(sed -n "/^define .*__${fn_name}__/,/^}/p" "$slice_read_ir")
+    if [[ -z "$fn_body" ]] || ! grep -q "load_unaligned" <<< "$fn_body" || grep -q "getelementptr i\(16\|32\|64\)" <<< "$fn_body"; then
+        echo "# $fn_name did not use an unaligned copy in IR"
+        echo "$fn_body"
+        exit 1
+    fi
+done
+unaligned_bodies=$(sed -n '/^define .*__load_unaligned__/,/^}/p' "$slice_read_ir")
+if [[ -z "$unaligned_bodies" ]] || ! grep -q "@llvm.memcpy" <<< "$unaligned_bodies"; then
+    echo "# load_unaligned did not emit @llvm.memcpy in IR"
+    echo "$unaligned_bodies"
+    exit 1
+fi
+
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 64"
+echo "# Test count: 65"
 echo ""
