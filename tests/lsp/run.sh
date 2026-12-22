@@ -1406,6 +1406,40 @@ case "$out" in
         ;;
 esac
 
+# Every outgoing JSON-RPC message (responses and notifications) must include "jsonrpc":"2.0"
+count=$((count + 1))
+echo "> outgoing LSP responses and notifications include jsonrpc 2.0"
+out=$(printf '%s%s%s' \
+    "$(frame "$init")" \
+    "$(frame "$(notify_save diag.valk)")" \
+    "$(frame '{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}')" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":1'*'"jsonrpc":"2.0"'*'"id":99'*'"jsonrpc":"2.0"'*'"method":"textDocument/publishDiagnostics"'*'"jsonrpc":"2.0"'*) ;;
+    *)
+        echo "# Outgoing LSP messages missing jsonrpc 2.0"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+# Missing dependency package directory is reported as a diagnostic on the `use` line
+mkdir -p "$workdir/missing-dep/src"
+printf '{\n  "src": "src",\n  "dependencies": {\n    "ghost": { "src": "github.com/example/ghost", "version": "1.0.x", "current": "1.0.0" }\n  }\n}\n' > "$workdir/missing-dep/valk.json"
+printf 'use ghost\n\nfn main() {}\n' > "$workdir/missing-dep/src/main.valk"
+
+count=$((count + 1))
+echo "> missing dependency package reports diagnostic on use statement"
+open_missing=$(notify_open_path "$workdir/missing-dep/src/main.valk")
+out=$(printf '%s%s' "$(frame "$init")" "$(frame "$open_missing")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"method":"textDocument/publishDiagnostics"'*'Have you installed all your dependencies? Package directory not found:'*'"line":0'*) ;;
+    *)
+        echo "# Missing dependency package was not reported on the use line"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
 echo ""
 if [ "$failed" -ne 0 ]; then
     echo "# LSP tests failed"
