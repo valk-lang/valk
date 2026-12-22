@@ -2370,6 +2370,17 @@ if [[ "$bench_help" != *"Usage: valk bench"* ]]; then
     echo "# valk bench -h missing usage: $bench_help"
     exit 1
 fi
+if [ "$(uname -s)" = "Linux" ]; then
+    # A release build has no symbol table
+    for mode in "" --opt; do
+        $TIMEOUT "$VALK" bench "$DIR/bench-and-coverage.valk" $mode --no-warn -o "$workdir/bench-mode" -- --bench-iters 1 > /dev/null 2>&1 || { echo "# valk bench $mode failed"; exit 1; }
+        symbols=$(readelf -S "$workdir/bench-mode" | grep -c '\.symtab')
+        if { [ -z "$mode" ] && [ "$symbols" != 0 ]; } || { [ -n "$mode" ] && [ "$symbols" = 0 ]; }; then
+            echo "# valk bench must build with --release unless told otherwise (mode '$mode')"
+            exit 1
+        fi
+    done
+fi
 doc_out=$("$VALK" doc valk.json.decode 2>&1) || { echo "# valk doc valk.json.decode failed:"; echo "$doc_out"; exit 1; }
 if [[ "$doc_out" != *"fn decode"* ]]; then
     echo "# valk doc valk.json.decode unexpected output: $doc_out"

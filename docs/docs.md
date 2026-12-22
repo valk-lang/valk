@@ -149,7 +149,7 @@ valk build ./src -o ./app                   # Compile a directory or .valk files
 valk build ./src -o ./app --run             # Compile, then run
 valk run ./src -- alice bob                 # Compile and run; program arguments go after --
 valk test                                   # Auto-discover and run tests (-f to filter, --watch to re-run)
-valk bench ./src                            # Build with --opt and run bench blocks
+valk bench ./src                            # Build with --release and run bench blocks
 valk build ./src --test --coverage --run    # Run tests and print line/function coverage
 valk build ./src -o ./app --run --watch     # Rebuild and restart when a file changes
 valk build ./src -o ./app --target win-x64  # Cross compile: linux-x64, linux-arm64, macos-x64, macos-arm64, win-x64, wasm-wasm64
@@ -2739,7 +2739,7 @@ bench "hash payload" {
 }
 ```
 
-Use `valk bench ./src` (which builds with `--bench --opt --run`) or `valk build ./src --bench --opt --run`. Pass `--filter "name"` to select benchmarks, and runtime flags after `--` such as `--bench-time 500` (ms per benchmark) or `--bench-iters 10000` (fixed iteration count).
+Use `valk bench ./src` (which builds with `--bench --release --run`) or `valk build ./src --bench --release --run`. Pass `--filter "name"` to select benchmarks, and runtime flags after `--` such as `--bench-time 500` (ms per benchmark) or `--bench-iters 10000` (fixed iteration count).
 
 ## Code coverage
 
