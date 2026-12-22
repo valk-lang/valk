@@ -16,6 +16,15 @@ struct IRLoopGuard {
     bound_const: uint
     inclusive: bool
     signed: bool
+    // The index is this plus the loop variable
+    start_decl: ?Decl (null)
+}
+
+// `each start .. count as index`: every round begins with `index = start + counter`
+struct IRLoopRange {
+    index: Decl
+    start: Decl
+    counter: Decl
 }
 
 struct IRLoopCounterGuard {
@@ -62,6 +71,8 @@ class IRLoopScan {
     accesses_seq: Array[Decl] (Array[Decl]{})
     accesses_idx: Array[Decl] (Array[Decl]{})
     accesses_check: Array[?Value] (Array[?Value]{})
+    // The index was written earlier in the same round
+    accesses_moved: Array[bool] (Array[bool]{})
     scratch_dst: Array[Decl] (Array[Decl]{})
     scratch_src: Array[Decl] (Array[Decl]{})
 }
@@ -105,8 +116,10 @@ fn ir_loop_resolve_scratch(scan: IRLoopScan, decl: Decl) Decl {
 }
 
 fn ir_loop_can_guard_seq(type: Type) bool {
-    if type.is_nullable_type() || type.is_shared : return false
+    if type.is_nullable_type() : return false
+    // The length of a view is in the local itself, so no other thread can change it
     if type.kind == TYPE.ref_slice : return true
+    if type.is_shared : return false
     if type.kind == TYPE.array {
         let cls = type.get_class_or_null() ?! return false
         return isset(cls.get_prop_by_name("length") !? null)
@@ -356,13 +369,13 @@ fn ir_loop_scan(scan: IRLoopScan, value: Value) {
                             if !resolved.is_bind {
                                 let check_if: ?Value = null
                                 if ir_loop_unaliased(seq) && ir_loop_unaliased(resolved)
-                                    && ir_loop_is_index_int(resolved.type, scan.ptr_size)
-                                    && !ir_loop_has_decl(scan.modified, resolved) {
+                                    && ir_loop_is_index_int(resolved.type, scan.ptr_size) {
                                     check_if = ir_loop_ref_slice_check_if(index, raw_seq)
                                 }
                                 scan.accesses_seq.append(seq)
                                 scan.accesses_idx.append(resolved)
                                 scan.accesses_check.append(check_if)
+                                scan.accesses_moved.append(ir_loop_has_decl(scan.modified, resolved))
                             }
                         }
                     }
@@ -402,6 +415,7 @@ fn ir_loop_scan(scan: IRLoopScan, value: Value) {
                         scan.accesses_seq.append(seq)
                         scan.accesses_idx.append(resolved)
                         scan.accesses_check.append(null)
+                        scan.accesses_moved.append(false)
                     }
                 }
             }
@@ -656,6 +670,47 @@ fn ir_loop_step_stmt(stmt: Value, bounds: Array[IRLoopBound], counter: Decl) (bo
     return (true, 0, 0)
 }
 
+fn ir_loop_find_range(loop: Value, scan: IRLoopScan) ?IRLoopRange {
+    let body = loop.values ?? return null
+    if body.length == 0 : return null
+    let first = body[0]
+    // The names of an `each` are set in a block
+    let names = first.values
+    if first.type == VAL.block && !isset(first.get_pre_value()) && isset(names) && names.length > 0 : first = names[0]
+    if first.type != VAL.assign || first.assign_op != ASSIGN_OP.set || isset(first.get_pre_value()) : return null
+    let to = first.value1 ?? return null
+    let sum = first.value2 ?? return null
+    if to.type != VAL.decl || sum.type != VAL.op || sum.value_op != VALUE_OP.add || isset(sum.get_pre_value()) : return null
+    let left = sum.value1 ?? return null
+    let right = sum.value2 ?? return null
+    if left.type != VAL.decl || right.type != VAL.decl : return null
+    let index = to.decl ?? return null
+    let start = left.decl ?? return null
+    let counter = right.decl ?? return null
+    let decls = Array[Decl]{ index, start, counter }
+    each decls as decl {
+        if !ir_loop_unaliased(decl) || !ir_loop_is_index_int(decl.type, scan.ptr_size) || decl.type.is_signed_type() : return null
+    }
+    if index == start || index == counter || ir_loop_has_decl(scan.written, start) || ir_loop_count_writes(loop, index) != 1 : return null
+    return IRLoopRange { index: index, start: start, counter: counter }
+}
+
+// Adds the guard `start + count <= seq.length`. The counter is below the count when a round
+// begins, so the index then stays below the length.
+fn ir_loop_guard_range(range: IRLoopRange, seq: Decl, bounds: Array[IRLoopBound], guards: Array[IRLoopGuard]) bool {
+    each guards as g {
+        if g.start_decl == range.start && g.seq_decl == seq && g.var_decl == range.counter : return true
+    }
+    if guards.length >= 4 : return false
+    each bounds as b {
+        let count = b.bound_decl
+        if b.var_decl != range.counter || b.signed || b.inclusive || (isset(count) && !ir_loop_unaliased(count)) : continue
+        guards.append(IRLoopGuard { seq_decl: seq, var_decl: b.var_decl, bound_decl: count, bound_const: b.bound_const, inclusive: false, signed: false, start_decl: range.start })
+        return true
+    }
+    return false
+}
+
 fn ir_collect_while_plan(ir: IRFunc, value: Value, condv: Value) ?IRLoopPlan {
     let ptr_size = ir.func.ns.build.options.target.ptr_size.to(uint)
     let scan = IRLoopScan { ptr_size: ptr_size }
@@ -674,11 +729,17 @@ fn ir_collect_while_plan(ir: IRFunc, value: Value, condv: Value) ?IRLoopPlan {
     let guards = Array[IRLoopGuard]{}
     let counter_guards = Array[IRLoopCounterGuard]{}
     let skip_checks = Array[Value]{}
+    let range = cond_writes == 0 ? ir_loop_find_range(value, scan) : null
     each scan.accesses_seq as seq, i {
         if ir_loop_has_decl(scan.written, seq) : continue
         let idx = scan.accesses_idx.get(i) !? null
         if !isset(idx) : continue
         let check_if = scan.accesses_check.get(i) !? null
+        if isset(range) && isset(check_if) && range.index == idx {
+            if ir_loop_guard_range(range, seq, bounds, guards) : skip_checks.append(check_if)
+            continue
+        }
+        if scan.accesses_moved[i] : check_if = null
         let matched_direct = false
         each bounds as b {
             if b.var_decl != idx : continue
@@ -690,7 +751,7 @@ fn ir_collect_while_plan(ir: IRFunc, value: Value, condv: Value) ?IRLoopPlan {
             matched_direct = true
             let guard_idx: int = -1
             each guards as g, gi {
-                if g.seq_decl == seq && g.var_decl == b.var_decl && g.bound_decl == b.bound_decl && g.bound_const == b.bound_const && g.inclusive == b.inclusive && g.signed == b.signed {
+                if !isset(g.start_decl) && g.seq_decl == seq && g.var_decl == b.var_decl && g.bound_decl == b.bound_decl && g.bound_const == b.bound_const && g.inclusive == b.inclusive && g.signed == b.signed {
                     guard_idx = gi.to(int)
                     break
                 }
@@ -1147,6 +1208,15 @@ fn ir_emit_while(ir: IRFunc, value: Value) !Error {
                         ir.cond_jump(b_no_wrap, nb_w, slow_entry)
                         ir.label(nb_w)
                     }
+                }
+                let start_decl = g.start_decl
+                if isset(start_decl) {
+                    let start = ir_emit_load(ir, ptr_int_t, start_decl.ir_name)
+                    bound_val = ir_emit_binary_instruction(ir, "add", ptr_int_t, start, bound_val)
+                    let no_wrap = ir_emit_binary_instruction(ir, "icmp ule", ptr_int_t, start, bound_val)
+                    let nb_s = ir.block("while.guard")
+                    ir.cond_jump(no_wrap, nb_s, slow_entry)
+                    ir.label(nb_s)
                 }
                 let pred = g.inclusive ? "icmp ult" : "icmp ule"
                 let ok = ir_emit_binary_instruction(ir, pred, ptr_int_t, bound_val, seq_len)

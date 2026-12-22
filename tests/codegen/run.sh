@@ -1721,6 +1721,138 @@ for mode in oob-start oob-wrap oob-past oob-grown oob-step oob-other oob-swapped
     fi
 done
 
+echo "> Loops over atomic views and number ranges test their bounds once and still panic out of bounds"
+view_src="$workdir/loop-views.valk"
+view_ir="$workdir/loop-views.ll"
+view_bin="$workdir/loop-views"
+cat > "$view_src" << 'EOF'
+fn dot_while(a: atomic Array[int], b: atomic Array[int], n: uint) int $noinline {
+    let x = a.view()
+    let y = b.view()
+    let t: int = 0
+    let k: uint = 0
+    while k < n {
+        t += x[k] * y[k]
+        k++
+    }
+    return t
+}
+
+fn dot_each(a: atomic Array[int], b: atomic Array[int], n: uint) int $noinline {
+    let x = a.view()
+    let y = b.view()
+    let t: int = 0
+    each 0 .. n as k : t += x[k] * y[k]
+    return t
+}
+
+fn sum_from(v: local &[int], start: uint, count: uint) int $noinline {
+    let t: int = 0
+    each start .. count as k, position : t += v[k] * (position.to(int) + 1)
+    return t
+}
+
+// Another thread can shorten the array itself, so its length is read every round
+fn sum_array(a: atomic Array[int], n: uint) int $noinline {
+    let t: int = 0
+    each 0 .. n as k : t += a[k]
+    return t
+}
+
+fn moved(v: local &[int], n: uint) int $noinline {
+    let t: int = 0
+    each 0 .. n as k {
+        k = k * 2
+        t += v[k]
+    }
+    return t
+}
+
+fn stale(v: local &[int], n: uint) int $noinline {
+    let t: int = 0
+    let k: uint = 100
+    let at: uint = 0
+    let start: uint = 0
+    while at < n {
+        t += v[k]
+        k = start + at
+        at++
+    }
+    return t
+}
+
+fn grows(v: local &[int], n: uint) int $noinline {
+    let t: int = 0
+    let at: uint = 0
+    let start: uint = 0
+    while at < n {
+        let k = start + at
+        t += v[k]
+        start += 2
+        at++
+    }
+    return t
+}
+
+fn main(args: Array[String]) i32 {
+    let numbers = Array[int]{ 1, 2, 3, 4, 5, 6, 7, 8 }
+    let a: atomic Array[int] = Array[int]{ 1, 2, 3, 4, 5, 6, 7, 8 }
+    let b: atomic Array[int] = Array[int]{ 2, 2, 2, 2, 2, 2, 2 }
+    let mode = args.length > 1 ? args[1] : "ok"
+    if mode == "ok" {
+        each 0 .. 8 as n {
+            let size = n.to(uint)
+            let want: int = n * (n + 1)
+            if dot_while(a, b, size) != want || dot_each(a, b, size) != want : return 1
+            if sum_array(a, size) * 2 != want : return 2
+        }
+        if sum_from(numbers, 5, 3) != 6 + 14 + 24 || sum_from(numbers, 8, 0) != 0 : return 3
+        // Nothing is read, so a start past the end is fine
+        if sum_from(numbers, uint.$max, 0) != 0 : return 4
+        if moved(numbers, 4) != 1 + 3 + 5 + 7 || grows(numbers, 3) != 1 + 4 + 7 : return 5
+        return 0
+    }
+    // The second view is one shorter
+    if mode == "oob-while" : dot_while(a, b, 8)
+    if mode == "oob-each" : dot_each(a, b, 8)
+    if mode == "oob-array" : sum_array(a, 9)
+    if mode == "oob-start" : sum_from(numbers, 6, 3)
+    if mode == "oob-wrap" : sum_from(numbers, uint.$max, 2)
+    if mode == "oob-moved" : moved(numbers, 5)
+    if mode == "oob-stale" : stale(numbers, 2)
+    if mode == "oob-grows" : grows(numbers, 4)
+    return 9
+}
+EOF
+if ! out=$("$VALK" build "$view_src" --opt --ir --no-warn -o "$view_ir" 2>&1) || ! out=$("$VALK" build "$view_src" --opt --no-warn -o "$view_bin" 2>&1); then
+    echo "# Failed to compile loop views fixture"
+    echo "$out"
+    exit 1
+fi
+for name in dot_while dot_each sum_from; do
+    fast=$(sed -n "/^define .*__${name}__/,/^}/p" "$view_ir" | sed -n '/^while.fast/,/^while.slow/p')
+    if [[ -z "$fast" || "$fast" == *panic* ]]; then
+        echo "# The fast loop of $name is missing or checks its bounds"
+        exit 1
+    fi
+done
+for name in sum_array moved stale grows; do
+    if sed -n "/^define .*__${name}__/,/^}/p" "$view_ir" | grep -q '^while.fast'; then
+        echo "# $name can leave its sequence, so its checks must stay"
+        exit 1
+    fi
+done
+if ! "$view_bin" ok; then
+    echo "# Loop views fixture failed valid case"
+    exit 1
+fi
+for mode in oob-while oob-each oob-array oob-start oob-wrap oob-moved oob-stale oob-grows; do
+    if out=$("$view_bin" "$mode" 2>&1) || [[ "$out" != *'Index out of bounds'* ]]; then
+        echo "# Loop views fixture did not panic on $mode: $out"
+        exit 1
+    fi
+done
+
 echo "> Exit loop regions on early return from a value scope in a suspending function"
 vscope_src="$workdir/vscope-region-exit.valk"
 vscope_ir="$workdir/vscope-region-exit.ll"
@@ -2146,5 +2278,5 @@ if grep -q '_each_next__' <<< "$nv_body"; then
 fi
 
 echo "# All generated-code optimization tests passed"
-echo "# Test count: 63"
+echo "# Test count: 64"
 echo ""
