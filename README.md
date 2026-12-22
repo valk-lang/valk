@@ -89,7 +89,7 @@ Valk 0.12.0, Go 1.27.5, Rust 1.97.1 on an AMD Ryzen 5 7600X (6 cores, 12 threads
 |---|---:|---:|---:|---:|
 | binary-tree | 19 | 0.310s (50.5 MB) | 1.300s (57.1 MB) | 2.470s (66.2 MB) |
 | binary-tree-multi | 19 | 0.100s (78.5 MB) | 0.510s (86.2 MB) | 0.680s (66.3 MB) |
-| json | 2000000 | 0.190s (8.5 MB) | 2.110s (10.7 MB) | 0.420s (2.6 MB) |
+| json-dynamic | 2000000 | 0.190s (8.5 MB) | 2.110s (10.7 MB) | 0.420s (2.6 MB) |
 | json-decode | sample, 50000 | 0.220s (199.9 MB) | 0.390s (197.2 MB) | 0.240s (119.1 MB) |
 | lru | 1000, 11000000 | 0.300s (4.3 MB) | 0.760s (3.5 MB) | 0.500s (2.6 MB) |
 | merkletrees | 18 | 0.290s (60.5 MB) | 1.180s (70.5 MB) | 1.580s (66.3 MB) |

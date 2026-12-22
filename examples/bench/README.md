@@ -26,7 +26,7 @@ Both single-threaded and multithreaded variants of `binary-tree` and
 depth on a separate worker. The four-worker `spectral-norm-multi` variant uses
 input `8000`, matching the programming-language-benchmarks workload.
 
-The `json` benchmark measures dynamic JSON values, while `json-decode` uses the
+The `json-dynamic` benchmark measures dynamic JSON values, while `json-decode` uses the
 larger file-oriented serialization workload. Both Go implementations use
 `encoding/json/v2` with its default options.
 

@@ -10,7 +10,7 @@ runs=3
 all_benchmarks=(
     binary-tree
     binary-tree-multi
-    json
+    json-dynamic
     json-decode
     lru
     merkletrees
@@ -110,7 +110,7 @@ trap 'rm -rf "$measure_dir"' EXIT
 benchmark_args() {
     case "$1" in
         binary-tree|binary-tree-multi) args=(19) ;;
-        json)          args=(2000000) ;;
+        json-dynamic)  args=(2000000) ;;
         json-decode)   args=(sample 50000) ;;
         lru)          args=(1000 11000000) ;;
         merkletrees)  args=(18) ;;
@@ -129,7 +129,7 @@ benchmark_input() {
     case "$1" in
         binary-tree)       printf '19' ;;
         binary-tree-multi) printf '19' ;;
-        json)           printf '2000000' ;;
+        json-dynamic)   printf '2000000' ;;
         json-decode)    printf 'sample, 50000' ;;
         lru)           printf '1000, 11000000' ;;
         merkletrees)   printf '18' ;;
