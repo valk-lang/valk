@@ -11,7 +11,7 @@ all_benchmarks=(
     binary-tree
     binary-tree-multi
     json
-    json-serde
+    json-decode
     lru
     merkletrees
     nsieve
@@ -97,8 +97,9 @@ for command in go rustc cargo /usr/bin/time; do
     fi
 done
 
-if [[ ! -x "$repo_dir/valk" ]]; then
-    printf 'Valk compiler not found: %s/valk\n' "$repo_dir" >&2
+valk_bin="${VALK:-$repo_dir/valk}"
+if [[ ! -x "$valk_bin" ]]; then
+    printf 'Valk compiler not found: %s\n' "$valk_bin" >&2
     exit 1
 fi
 
@@ -110,7 +111,7 @@ benchmark_args() {
     case "$1" in
         binary-tree|binary-tree-multi) args=(19) ;;
         json)          args=(2000000) ;;
-        json-serde)   args=(sample 50000) ;;
+        json-decode)   args=(sample 50000) ;;
         lru)          args=(1000 11000000) ;;
         merkletrees)  args=(18) ;;
         nsieve)       args=(13) ;;
@@ -129,7 +130,7 @@ benchmark_input() {
         binary-tree)       printf '19' ;;
         binary-tree-multi) printf '19' ;;
         json)           printf '2000000' ;;
-        json-serde)    printf 'sample, 50000' ;;
+        json-decode)    printf 'sample, 50000' ;;
         lru)           printf '1000, 11000000' ;;
         merkletrees)   printf '18' ;;
         nsieve)        printf '13' ;;
@@ -152,7 +153,7 @@ build_benchmark() {
     printf 'Building %-14s %s\n' "$benchmark" "$language" >&2
     case "$language" in
         valk)
-            if ! build_log="$("$repo_dir/valk" build "$source_dir/main.valk" --release -o "$output")"; then
+            if ! build_log="$("$valk_bin" build "$source_dir/main.valk" --release -o "$output")"; then
                 printf '%s\n' "$build_log" >&2
                 exit 1
             fi

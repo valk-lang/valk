@@ -83,19 +83,19 @@ make
 
 ## Benchmarks
 
-Valk 0.8.7, Go 1.27.1, Rust 1.97.1 on an AMD Ryzen 5 7600X (6 cores, 12 threads). Median of 3 runs after one warm-up, memory is peak RSS.
+Valk 0.12.0, Go 1.27.5, Rust 1.97.1 on an AMD Ryzen 5 7600X (6 cores, 12 threads). Median of 3 runs after one warm-up, memory is peak RSS.
 
 | Benchmark | Input | Valk time / memory | Go time / memory | Rust time / memory |
 |---|---:|---:|---:|---:|
-| binary-tree | 19 | 0.300s (52.4 MB) | 1.280s (56.5 MB) | 2.440s (66.3 MB) |
-| binary-tree-multi | 19 | 0.110s (77.0 MB) | 0.470s (87.5 MB) | 0.640s (66.4 MB) |
-| json | 2000000 | 0.280s (7.9 MB) | 2.110s (11.5 MB) | 0.430s (2.5 MB) |
-| json-serde | sample, 50000 | 0.210s (167.7 MB) | 0.380s (218.2 MB) | 0.220s (119.4 MB) |
-| lru | 1000, 11000000 | 0.310s (4.2 MB) | 0.750s (5.5 MB) | 0.450s (2.6 MB) |
-| merkletrees | 18 | 0.280s (60.5 MB) | 1.120s (72.5 MB) | 1.560s (66.3 MB) |
-| nsieve | 13 | 0.690s (82.3 MB) | 0.820s (142.3 MB) | 0.740s (80.5 MB) |
-| spectral-norm | 5500 | 1.090s (2.5 MB) | 1.100s (5.6 MB) | 1.070s (2.6 MB) |
-| spectral-norm-multi | 8000, 4 workers | 0.620s (9.2 MB) | 0.620s (9.7 MB) | 0.630s (2.8 MB) |
+| binary-tree | 19 | 0.310s (50.5 MB) | 1.300s (57.1 MB) | 2.470s (66.2 MB) |
+| binary-tree-multi | 19 | 0.100s (78.5 MB) | 0.510s (86.2 MB) | 0.680s (66.3 MB) |
+| json | 2000000 | 0.190s (8.5 MB) | 2.110s (10.7 MB) | 0.420s (2.6 MB) |
+| json-decode | sample, 50000 | 0.220s (199.9 MB) | 0.390s (197.2 MB) | 0.240s (119.1 MB) |
+| lru | 1000, 11000000 | 0.300s (4.3 MB) | 0.760s (3.5 MB) | 0.500s (2.6 MB) |
+| merkletrees | 18 | 0.290s (60.5 MB) | 1.180s (70.5 MB) | 1.580s (66.3 MB) |
+| nsieve | 13 | 0.780s (82.3 MB) | 0.800s (140.6 MB) | 0.800s (80.5 MB) |
+| spectral-norm | 5500 | 1.070s (4.6 MB) | 1.110s (5.6 MB) | 1.090s (2.6 MB) |
+| spectral-norm-multi | 8000, 4 workers | 0.630s (11.0 MB) | 0.610s (7.8 MB) | 0.630s (2.8 MB) |
 
 Code: [Link](examples/bench)
 
@@ -103,17 +103,17 @@ Code: [Link](examples/bench)
 
 ### GC benchmarks
 
-Valk 0.8.7, Go 1.27.1, LDC 1.43.0, .NET 10.0.112. Median of 3 runs.
+Valk 0.12.0, Go 1.27.5, LDC 1.43.0, .NET 10.0.114. Median of 3 runs.
 
 | Scenario | Valk | Go | D | C# |
 |---|---:|---:|---:|---:|
-| short-lived alloc | 8 ms | 74 ms | 131 ms | 72 ms |
-| stable-heap forced collects | 0 ms | 4144 ms | 1546 ms | 2843 ms |
-| build long-lived chain | 46 ms | 72 ms | 129 ms | 205 ms |
-| free long-lived chain | 25 ms | 52 ms | 6 ms | 13 ms |
-| mutate live links | 9 ms | 7 ms | 12 ms | 13 ms |
-| short-lived churn with large live set | 3 ms | 73 ms | 88 ms | 46 ms |
-| tree churn | 29 ms | 123 ms | 249 ms | 119 ms |
+| short-lived alloc | 7 ms | 74 ms | 129 ms | 81 ms |
+| stable-heap forced collects | 0 ms | 4193 ms | 1574 ms | 2832 ms |
+| build long-lived chain | 37 ms | 73 ms | 146 ms | 203 ms |
+| free long-lived chain | 17 ms | 41 ms | 9 ms | 13 ms |
+| mutate live links | 9 ms | 8 ms | 10 ms | 12 ms |
+| short-lived churn with large live set | 3 ms | 76 ms | 102 ms | 49 ms |
+| tree churn | 33 ms | 121 ms | 248 ms | 124 ms |
 
 Code: [Link](examples/bench/gc)
 
@@ -134,9 +134,9 @@ pipelined requests. Median of 3 runs of 5 seconds.
 
 | Language | Library | Requests per second |
 |---|---|---:|
-| Valk 0.7.11 | http | 10,215,940 |
-| Rust 1.97.1 | hyper 1.11 on tokio 1.53 | 8,474,162 |
-| Go 1.27.1 | fasthttp 1.73 | 6,034,080 |
+| Valk 0.12.0 | http | 9,427,353 |
+| Rust 1.97.1 | hyper 1.13 on tokio 1.55 | 8,088,658 |
+| Go 1.27.5 | fasthttp 1.84 | 6,689,633 |
 
 Code: [Link](examples/bench/http)
 

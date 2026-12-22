@@ -86,11 +86,12 @@ build_language() {
     printf 'Building %s GC benchmark\n' "$language" >&2
     case "$language" in
         valk)
-            if [[ ! -x "$repo_dir/valk" ]]; then
-                printf 'Valk compiler not found: %s/valk\n' "$repo_dir" >&2
+            local valk_bin="${VALK:-$repo_dir/valk}"
+            if [[ ! -x "$valk_bin" ]]; then
+                printf 'Valk compiler not found: %s\n' "$valk_bin" >&2
                 exit 1
             fi
-            "$repo_dir/valk" build "$source_dir/main.valk" --release -o "$build_dir/gc-valk" >/dev/null
+            "$valk_bin" build "$source_dir/main.valk" --release -o "$build_dir/gc-valk" >/dev/null
             ;;
         go)
             command -v go >/dev/null 2>&1 || {

@@ -14,7 +14,7 @@ written to stdout.
 Run selected benchmarks or change the sample count:
 
 ```sh
-./examples/bench/run.sh --runs 5 binary-tree json-serde
+./examples/bench/run.sh --runs 5 binary-tree json-decode
 ```
 
 Use `--list` to print the available benchmarks. The default inputs are chosen
@@ -26,7 +26,7 @@ Both single-threaded and multithreaded variants of `binary-tree` and
 depth on a separate worker. The four-worker `spectral-norm-multi` variant uses
 input `8000`, matching the programming-language-benchmarks workload.
 
-The `json` benchmark measures dynamic JSON values, while `json-serde` uses the
+The `json` benchmark measures dynamic JSON values, while `json-decode` uses the
 larger file-oriented serialization workload. Both Go implementations use
 `encoding/json/v2` with its default options.
 
