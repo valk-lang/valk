@@ -128,15 +128,16 @@ memory our GC has no problem with this.
 
 ### HTTP server benchmark
 
-HTTP hello world. Higher requests per second is better. Every server uses all 12 hardware
-threads (its default); wrk runs on the same machine with 8 threads, 900 connections and 16
-pipelined requests. Median of 3 runs of 5 seconds.
+HTTP hello world (`text/plain`). Higher requests per second is better. Every server runs with
+4 worker threads pinned to 2 physical cores (`taskset -c 0,1,6,7`); wrk runs on the remaining
+4 physical cores (`taskset -c 2-5,8-11`) with 8 threads, 900 connections and 16 pipelined
+requests. Median of 3 runs of 5 seconds.
 
 | Language | Library | Requests per second |
 |---|---|---:|
-| Valk 0.12.0 | http | 9,427,353 |
-| Rust 1.97.1 | hyper 1.13 on tokio 1.55 | 8,088,658 |
-| Go 1.27.5 | fasthttp 1.84 | 6,689,633 |
+| Valk 0.12.0 | http | 8,353,596 |
+| Rust 1.97.1 | hyper 1.13 on tokio 1.55 | 4,885,652 |
+| Go 1.27.5 | fasthttp 1.84 | 4,197,394 |
 
 Code: [Link](examples/bench/http)
 

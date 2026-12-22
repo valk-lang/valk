@@ -28,22 +28,34 @@ use tokio::net::TcpListener;
 static BODY: &[u8] = b"Hello, World!";
 
 async fn handle(_: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
-    Ok(Response::new(Full::new(Bytes::from_static(BODY))))
+    Ok(Response::builder()
+        .header("content-type", "text/plain")
+        .body(Full::new(Bytes::from_static(BODY)))
+        .unwrap())
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind("127.0.0.1:9001").await?;
-
-    loop {
-        let (stream, _) = listener.accept().await?;
-        stream.set_nodelay(true)?;
-
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let mut http = http1::Builder::new();
-            http.keep_alive(true).pipeline_flush(true).writev(true);
-            let _ = http.serve_connection(io, service_fn(handle)).await;
-        });
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if let Some(workers) = std::env::args().nth(1).and_then(|s| s.parse::<usize>().ok()) {
+        if workers > 0 {
+            rt_builder.worker_threads(workers);
+        }
     }
+    let rt = rt_builder.build()?;
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:9001").await?;
+
+        loop {
+            let (stream, _) = listener.accept().await?;
+            stream.set_nodelay(true)?;
+
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let mut http = http1::Builder::new();
+                http.keep_alive(true).pipeline_flush(true).writev(true);
+                let _ = http.serve_connection(io, service_fn(handle)).await;
+            });
+        }
+    })
 }
