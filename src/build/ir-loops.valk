@@ -1,3 +1,6 @@
+// The largest block step or offset looked at, so sums of them stay far from wrapping
+value IR_LOOP_MAX_BLOCK (65536)
+
 struct IRLoopBound {
     var_decl: Decl
     bound_decl: ?Decl
@@ -26,6 +29,27 @@ class IRLoopPlan {
     bounds: Array[IRLoopBound]
     counter_guards: Array[IRLoopCounterGuard]
     skip_checks: Array[Value]
+    blocks: Array[IRLoopBlock] (.{})
+}
+
+// A condition that leaves room for `size` elements at `var_decl`: `length - i >= size` or
+// `i + size <= length`. The length is a local, or the one of a slice.
+class IRLoopBlock {
+    var_decl: Decl
+    length_decl: ?Decl
+    length_seq: ?Decl
+    size: uint
+    ptr_size: uint
+    // `i + size` is computed, so it must not wrap
+    adds: bool
+    loop: Value
+    // The slices whose checks are left out, each at least as long as the length above
+    seqs: Array[Decl] (.{})
+    checks: Array[Value] (.{})
+    // Temporaries that hold a copy of a slice, and that slice
+    copies: Array[(Decl, Decl)] (.{})
+    ok: bool (true)
+    nodes: uint (0)
 }
 
 class IRLoopScan {
@@ -714,6 +738,328 @@ fn ir_collect_while_plan(ir: IRFunc, value: Value, condv: Value) ?IRLoopPlan {
     return IRLoopPlan { guards: guards, bounds: bounds, counter_guards: counter_guards, skip_checks: skip_checks }
 }
 
+// `i + c` as (i, c), or null for any other index
+fn ir_loop_offset(value: Value, ptr_size: uint) (?Decl, uint) {
+    if !ir_loop_is_index_int(value.rett, ptr_size) || value.rett.is_signed_type() || isset(value.get_pre_value()) : return (null, 0)
+    if value.type == VAL.cast || value.type == VAL.wrap {
+        let inner = value.value1 ?? return (null, 0)
+        return ir_loop_offset(inner, ptr_size)
+    }
+    if value.type == VAL.decl : return (value.decl, 0)
+    if value.type != VAL.op || value.value_op != VALUE_OP.add : return (null, 0)
+    let left = value.value1 ?? return (null, 0)
+    let right = value.value2 ?? return (null, 0)
+    if left.type == VAL.int {
+        let swap = left
+        left = right
+        right = swap
+    }
+    if right.type != VAL.int || right.int_val < 0 || right.int_val > IR_LOOP_MAX_BLOCK : return (null, 0)
+    let decl, offset = ir_loop_offset(left, ptr_size)
+    return (decl, offset + right.int_val.to(uint))
+}
+
+// Adds the block that `small <= large` (`<` when `strict`) leaves room for
+fn ir_loop_add_block(small: Value, large: Value, strict: bool, loop: Value, ptr_size: uint, blocks: Array[IRLoopBlock]) {
+    let extra: uint = strict ? 1 : 0
+    let length = large
+    let var_decl: ?Decl = null
+    let size: uint = 0
+    let adds = false
+    if small.type == VAL.int {
+        if large.type != VAL.op || large.value_op != VALUE_OP.sub || small.int_val < 0 || small.int_val > IR_LOOP_MAX_BLOCK : return
+        length = large.value1 ?? return
+        let from = large.value2 ?? return
+        if from.type != VAL.decl : return
+        var_decl = from.decl
+        size = small.int_val.to(uint) + extra
+    } else {
+        let decl, offset = ir_loop_offset(small, ptr_size)
+        // LLVM handles a plain `i < length`
+        if offset == 0 : return
+        var_decl = decl
+        size = offset + extra
+        adds = true
+    }
+    if !isset(var_decl) || size == 0 || !ir_loop_unaliased(var_decl) : return
+    if !ir_loop_is_index_int(var_decl.type, ptr_size) || var_decl.type.is_signed_type() : return
+    if !ir_loop_is_index_int(length.rett, ptr_size) || length.rett.is_signed_type() || isset(length.get_pre_value()) : return
+
+    let length_decl: ?Decl = null
+    let length_seq: ?Decl = null
+    if length.type == VAL.decl {
+        length_decl = length.decl
+        if !isset(length_decl) || length_decl == var_decl || !ir_loop_unaliased(length_decl) : return
+    } else if length.type == VAL.multi && length.int_val == 2 {
+        let on = length.value1 ?? return
+        length_seq = ir_loop_block_seq(on)
+        if !isset(length_seq) : return
+    } else {
+        return
+    }
+    blocks.append(IRLoopBlock { var_decl: var_decl, length_decl: length_decl, length_seq: length_seq, size: size, ptr_size: ptr_size, adds: adds, loop: loop })
+}
+
+fn ir_loop_find_blocks(cond: Value, loop: Value, ptr_size: uint, blocks: Array[IRLoopBlock]) {
+    if cond.type != VAL.op || isset(cond.get_pre_value()) : return
+    let left = cond.value1 ?? return
+    let right = cond.value2 ?? return
+    let op = cond.value_op
+    if op == VALUE_OP.and {
+        ir_loop_find_blocks(left, loop, ptr_size, blocks)
+        ir_loop_find_blocks(right, loop, ptr_size, blocks)
+    }
+    if op == VALUE_OP.lte || op == VALUE_OP.lt : ir_loop_add_block(left, right, op == VALUE_OP.lt, loop, ptr_size, blocks)
+    if op == VALUE_OP.gte || op == VALUE_OP.gt : ir_loop_add_block(right, left, op == VALUE_OP.gt, loop, ptr_size, blocks)
+}
+
+// The slice a value reads from, when it is a plain local
+fn ir_loop_block_seq(value: Value) ?Decl {
+    let on = ir_loop_unwrap(value)
+    let decl = on.type == VAL.decl ? on.decl : null
+    if !isset(decl) || !ir_loop_unaliased(decl) || decl.type.kind != TYPE.ref_slice || decl.type.is_nullable_type() : return null
+    return decl
+}
+
+// How much one node adds to `decl`, or null when it writes it in another way
+fn ir_loop_step(node: Value, decl: Decl, ptr_size: uint) ?uint {
+    let on = node.value1 ?? return 0
+    if on.type != VAL.decl || on.decl != decl : return 0
+    if node.type == VAL.ptr_of : return null
+    let right = node.value2
+    if node.type == VAL.op && !isset(right) : return node.value_op == VALUE_OP.add ? 1 : null
+    if node.type != VAL.assign : return 0
+    if !isset(right) : return null
+    if node.assign_op == ASSIGN_OP.set {
+        let from, amount = ir_loop_offset(right, ptr_size)
+        return isset(from) && from == decl ? amount : null
+    }
+    if node.assign_op != ASSIGN_OP.add || right.type != VAL.int : return null
+    if right.int_val < 0 || right.int_val > IR_LOOP_MAX_BLOCK : return null
+    return right.int_val.to(uint)
+}
+
+// The most a whole expression adds to the variable. Clears `ok` for what cannot be emitted
+// twice or changes the variable in another way.
+fn ir_loop_block_steps(block: IRLoopBlock, value: Value) uint {
+    block.nodes++
+    let t = value.type
+    if block.nodes > 200 || value.region_id != 0
+        || t == VAL.while || t == VAL.lock_block || t == VAL.co || t == VAL.await || t == VAL.vscope || t == VAL.vscope_return
+        || t == VAL.throw || t == VAL.run_defers || t == VAL.allocas || t == VAL.init_allocators || t == VAL.class_init
+        || t == VAL.array_init || t == VAL.shared_view || t == VAL.error_handler || t == VAL.match || t == VAL.phi || t == VAL.func {
+        block.ok = false
+    }
+    if !block.ok : return 0
+    let total = ir_loop_step(value, block.var_decl, block.ptr_size) ?? {
+        block.ok = false
+        return 0
+    }
+    if t == VAL.call {
+        let callee = value.value1
+        // The callee is a constant; a receiver and the arguments are values
+        if !isset(callee) || callee.type != VAL.func {
+            block.ok = false
+            return 0
+        }
+        let on = callee.value1
+        if isset(on) : total += ir_loop_block_steps(block, on)
+        let pre = value.get_pre_value()
+        if isset(pre) : total += ir_loop_block_steps(block, pre)
+        let args = value.values
+        if isset(args) {
+            each args as arg : total += ir_loop_block_steps(block, arg)
+        }
+        return total
+    }
+    return value.fold_children[uint](total, fn(sum: uint, child: Value) uint { return sum + ir_loop_block_steps(block, child) })
+}
+
+// Collects the checks in `value` that hold when the variable grew by at most `grown`
+fn ir_loop_block_checks(block: IRLoopBlock, value: Value, grown: uint) {
+    let known = block.copies.length
+    let pre = value.get_pre_value()
+    if isset(pre) {
+        // What it assigns also counts for the value that comes right after it
+        if pre.type == VAL.block && !isset(pre.get_pre_value()) && !isset(pre.value1) : ir_loop_block_check_list(block, pre.values, value, grown)
+        else : ir_loop_block_checks(block, pre, grown)
+    }
+    ir_loop_block_check(block, value, pre, grown)
+    if value.type == VAL.block {
+        ir_loop_block_check_list(block, value.values, value, grown)
+        let result = value.value1
+        if isset(result) : ir_loop_block_checks(block, result, grown)
+    } else {
+        value.any_child(fn(child: Value) bool {
+            ir_loop_block_checks(block, child, grown)
+            return false
+        }, false)
+    }
+    while block.copies.length > known : block.copies.pop_last() _
+}
+
+fn ir_loop_block_check_list(block: IRLoopBlock, stmts: ?Array[Value], scope: Value, grown: uint) {
+    if !isset(stmts) : return
+    each stmts as stmt {
+        ir_loop_block_checks(block, stmt, grown)
+        ir_loop_block_copy(block, stmt, scope)
+    }
+}
+
+// Accessing an element first copies the slice to a temporary. When that is the only write in
+// `scope`, the temporary holds the slice in all that follows there.
+fn ir_loop_block_copy(block: IRLoopBlock, stmt: Value, scope: Value) {
+    if stmt.type != VAL.assign || stmt.assign_op != ASSIGN_OP.set : return
+    let to = stmt.value1 ?? return
+    let from = stmt.value2 ?? return
+    if to.type != VAL.decl : return
+    let copy = ir_loop_block_seq(to) ?? return
+    let seq = ir_loop_block_seq(from) ?? return
+    if copy != seq && ir_loop_count_writes(scope, copy) == 1 : block.copies.append((copy, seq))
+}
+
+fn ir_loop_block_source(block: IRLoopBlock, seq: Decl) Decl {
+    each block.copies as copy, source {
+        if copy == seq : return source
+    }
+    return seq
+}
+
+fn ir_loop_block_check(block: IRLoopBlock, value: Value, pre: ?Value, grown: uint) {
+    let check: ?Value = null
+    let seq: ?Decl = null
+    let index: ?Value = null
+    let lanes: uint = 1
+    if value.type == VAL.intrinsic && (value.get_string() == "load" || value.get_string() == "store") {
+        let args = value.values
+        if isset(args) && args.length >= 2 {
+            check = value
+            seq = ir_loop_block_seq(args[0])
+            index = args[1]
+            lanes = value.get_string() == "load" ? value.rett.length : (args.length > 2 ? args[2].rett.length : 0)
+        }
+    } else if value.type == VAL.decl && isset(pre) && pre.type == VAL.block {
+        // `[index = i + c, if index >= seq.length : panic]`
+        let stmts = pre.values
+        if isset(stmts) && stmts.length == 2 {
+            let cmp = stmts[1].value1
+            let length = isset(cmp) ? cmp.value2 : null
+            let on = isset(length) ? length.value1 : null
+            seq = isset(on) ? ir_loop_block_seq(on) : null
+            if isset(seq) : check = ir_loop_ref_slice_check_if(value, seq)
+            let assign = stmts[0]
+            let target = assign.value1
+            if assign.type == VAL.assign && assign.assign_op == ASSIGN_OP.set && isset(target) && target.type == VAL.decl && target.decl == value.decl {
+                index = assign.value2
+            }
+        }
+    }
+    if !isset(check) || !isset(seq) || !isset(index) || lanes == 0 : return
+    let decl, offset = ir_loop_offset(index, block.ptr_size)
+    if !isset(decl) || decl != block.var_decl || grown + offset + lanes > block.size : return
+    seq = ir_loop_block_source(block, seq)
+    if ir_loop_expr_writes_decl(block.loop, seq) : return
+    block.checks.append(check)
+    if !ir_loop_has_decl(block.seqs, seq) : block.seqs.append(seq)
+}
+
+// Returns the most the variable grew after the statements of `scope`, and whether they always
+// leave the round
+fn ir_loop_block_stmts(block: IRLoopBlock, scope: Value, grown: uint) (uint, bool) {
+    let stmts = scope.values ?? return (grown, false)
+    let known = block.copies.length
+    let exits = false
+    each stmts as stmt {
+        let next, leaves = ir_loop_block_stmt(block, stmt, grown)
+        grown = next
+        exits = leaves
+        if exits || !block.ok : break
+        ir_loop_block_copy(block, stmt, scope)
+    }
+    while block.copies.length > known : block.copies.pop_last() _
+    return (grown, exits)
+}
+
+fn ir_loop_block_stmt(block: IRLoopBlock, stmt: Value, grown: uint) (uint, bool) {
+    let t = stmt.type
+    let plain = !isset(stmt.get_pre_value()) && stmt.region_id == 0
+    if t == VAL.block && plain && !isset(stmt.value1) : return ir_loop_block_stmts(block, stmt, grown)
+    let cond = stmt.value1
+    if t == VAL.if && plain && isset(cond) {
+        let start, _ = ir_loop_block_stmt(block, cond, grown)
+        let yes, yes_exits = ir_loop_block_stmts(block, stmt, start)
+        let no = start
+        let no_exits = false
+        let other = stmt.value2
+        if isset(other) {
+            let next, exits = ir_loop_block_stmt(block, other, start)
+            no = next
+            no_exits = exits
+        }
+        if yes_exits && !no_exits : return (no, false)
+        if no_exits && !yes_exits : return (yes, false)
+        return (yes > no ? yes : no, yes_exits && no_exits)
+    }
+    // Evaluation order inside an expression does not matter: all its steps count for all of it
+    grown += ir_loop_block_steps(block, stmt)
+    // More than a block: the variable could pass the length
+    if grown > block.size : block.ok = false
+    if block.ok : ir_loop_block_checks(block, stmt, grown)
+    return (grown, t == VAL.continue || t == VAL.break || t == VAL.return)
+}
+
+// Loops that read blocks: `while v.length - i >= 4 { v[i] .. v[i + 3]; i += 4 }`.
+//
+// When `i <= length` holds before the loop, it holds in every round: a round starts with room
+// for a block and adds at most a block. So `i + offset` stays inside, which is tested once.
+fn ir_collect_block_plan(ir: IRFunc, value: Value, condv: Value) Array[IRLoopBlock] {
+    let ptr_size = ir.func.ns.build.options.target.ptr_size.to(uint)
+    let found = Array[IRLoopBlock]{}
+    ir_loop_find_blocks(condv, value, ptr_size, found)
+    let result = Array[IRLoopBlock]{}
+    each found as block {
+        if ir_loop_block_steps(block, condv) != 0 || !block.ok : continue
+        let _, _ = ir_loop_block_stmts(block, value, 0)
+        let length_decl = block.length_decl ?? block.length_seq
+        if isset(length_decl) && ir_loop_expr_writes_decl(value, length_decl) : continue
+        if block.ok && block.checks.length > 0 && block.seqs.length <= 4 : result.append(block)
+    }
+    return result
+}
+
+fn ir_loop_count_writes(value: Value, decl: Decl) uint {
+    let on = value.value1
+    let here = isset(on) && on.type == VAL.decl && on.decl == decl
+        && (value.type == VAL.assign || value.type == VAL.ptr_of || (value.type == VAL.op && !isset(value.value2)))
+    return value.fold_children[uint](here ? 1 : 0, fn(sum: uint, child: Value) uint { return sum + ir_loop_count_writes(child, decl) })
+}
+
+fn ir_loop_slice_length(ir: IRFunc, seq: Decl, int_type: String) String !Error {
+    return ir_emit_load(ir, int_type, ir_field_address(ir, ir_type(seq.type) !>, seq.ir_name, 2))
+}
+
+fn ir_emit_block_guard(ir: IRFunc, block: IRLoopBlock, int_type: String, slow: String) !Error {
+    let length_decl = block.length_decl
+    let length_seq = block.length_seq
+    let length = isset(length_seq) ? ir_loop_slice_length(ir, length_seq, int_type) !>
+        : ir_emit_load(ir, int_type, (length_decl ?? block.checks[0].bug("Loop block has no length")).ir_name)
+    let start = ir_emit_load(ir, int_type, block.var_decl.ir_name)
+    let conds = Array[String]{ ir_emit_binary_instruction(ir, "icmp ule", int_type, start, length) }
+    if block.adds {
+        let max: uint = int_type == "i32" ? 4294967295 : uint.$max
+        conds.append(ir_emit_binary_instruction(ir, "icmp ule", int_type, length, (max - block.size).to_string()))
+    }
+    each block.seqs as seq {
+        if isset(length_seq) && length_seq == seq : continue
+        conds.append(ir_emit_binary_instruction(ir, "icmp ule", int_type, length, ir_loop_slice_length(ir, seq, int_type) !>))
+    }
+    each conds as cond {
+        let next = ir.block("while.guard")
+        ir.cond_jump(cond, next, slow)
+        ir.label(next)
+    }
+}
+
 fn ir_emit_while_core(ir: IRFunc, value: Value, region_loop: uint) !Error {
     let cond_block = ir.block("while.cond")
     let body_block = ir.block("while.body")
@@ -751,6 +1097,13 @@ fn ir_emit_while(ir: IRFunc, value: Value) !Error {
     let opts = ir.func.ns.build.options
     if opts.optimize && !opts.debug {
         let plan = ir_collect_while_plan(ir, value, condv)
+        // A loop with a region empties it every round, which the copies below do not
+        let blocks = region_loop == 0 ? ir_collect_block_plan(ir, value, condv) : Array[IRLoopBlock]{}
+        if blocks.length > 0 {
+            if !isset(plan) : plan = IRLoopPlan { guards: .{}, bounds: .{}, counter_guards: .{}, skip_checks: .{} }
+            plan.blocks = blocks
+            each blocks as block : plan.skip_checks.append_many(block.checks)
+        }
         if isset(plan) {
             let guards = plan.guards
             let counter_guards = plan.counter_guards
@@ -866,6 +1219,7 @@ fn ir_emit_while(ir: IRFunc, value: Value) !Error {
                     }
                 }
             }
+            each plan.blocks as block : ir_emit_block_guard(ir, block, ptr_int_t, slow_entry) !>
             ir.jump(fast_entry)
 
             ir.label(fast_entry)

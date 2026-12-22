@@ -10,6 +10,7 @@
   + `url.encode` and `html.escape` of short text allocate only the result; SHA-3 rounds are unrolled
   + Constant lookup tables are `@shared` instead of thread-local, so threads no longer copy them at startup
   + `sync.Once`, `RwLock`, `ConcurrentMap.update` and `Regex.replace_with` take a `local fn`, so their callback is not allocated
++ Performance (compiler): loops that read a slice in blocks (`while v.length - i >= 4` or `while i + 4 <= v.length`) test their bounds once before the loop, for `v[i + c]`, `$load` and `$store`
 + Fix (`valk bench`): `b.keep` keeps the computation of its value; release builds removed it and reported times near 0
 
 + Release 0.12.0

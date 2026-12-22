@@ -1513,6 +1513,214 @@ for mode in oob-direct oob-counter oob-preinc oob-max; do
     fi
 done
 
+echo "> Loops that read blocks test their bounds once and still panic out of bounds"
+block_src="$workdir/loop-blocks.valk"
+block_ir="$workdir/loop-blocks.ll"
+block_bin="$workdir/loop-blocks"
+cat > "$block_src" << 'EOF'
+fn sum_sub(v: local &[u8], start: uint) uint $noinline {
+    let t: uint = 0
+    let i = start
+    while v.length - i >= 4 {
+        t += v[i].to(uint) + v[i + 1].to(uint) * 2 + v[i + 2].to(uint) * 3 + v[i + 3].to(uint) * 4
+        i += 4
+    }
+    return t
+}
+
+fn sum_add(v: local &[u8], start: uint) uint $noinline {
+    let t: uint = 0
+    let i = start
+    while i + 3 < v.length {
+        t += v[i].to(uint) + v[1 + i].to(uint) * 2 + v[i + 2].to(uint) * 3 + v[i + 3].to(uint) * 4
+        i = i + 4
+    }
+    return t
+}
+
+fn sum_slow(v: local &[u8], start: uint) uint {
+    let t: uint = 0
+    let at = start
+    while at + 4 <= v.length {
+        each 0 .. 4 as k : t += v[at + k].to(uint) * (k + 1)
+        at += 4
+    }
+    return t
+}
+
+fn find(v: local &[u8], ch: u8) uint $noinline {
+    let i: uint = 0
+    while v.length - i >= 16 {
+        let hits = $mask_bits($eq($load[u8x16](v, i), $splat[u8x16](ch)))
+        if hits != 0 : return i + hits.trailing_zeros()
+        i += 16
+    }
+    while i < v.length {
+        if v[i] == ch : return i
+        i++
+    }
+    return v.length
+}
+
+fn copy(from: local &[u8], to: local mut &[u8]) $noinline {
+    let i: uint = 0
+    while from.length - i >= 4 {
+        to[i] = from[i]
+        to[i + 3] = from[i + 3]
+        i += 4
+    }
+}
+
+fn past_block(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    while v.length - i >= 4 {
+        t += v[i + 4].to(uint)
+        i += 4
+    }
+    return t
+}
+
+fn grows_first(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    while v.length - i >= 4 {
+        i += 2
+        t += v[i + 2].to(uint)
+        i += 2
+    }
+    return t
+}
+
+fn big_step(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    while v.length - i >= 2 {
+        t += v[i].to(uint) + v[i + 1].to(uint)
+        i += 3
+    }
+    return t
+}
+
+fn branch_step(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    while v.length - i >= 2 {
+        t += v[i + 1].to(uint)
+        if v[i] == 'x' {
+            i += 2
+            continue
+        }
+        i++
+    }
+    return t
+}
+
+fn swapped(v: local &[u8], w: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    let now = w
+    while v.length - i >= 4 {
+        t += now[i + 3].to(uint)
+        now = v
+        i += 4
+    }
+    return t
+}
+
+fn jump(i: uint) (uint, uint) $noinline {
+    return (i + 9, 1)
+}
+
+fn unpacked(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 0
+    while v.length - i >= 4 {
+        t += v[i + 3].to(uint)
+        let next, n = jump(i)
+        i = next
+        t += n
+    }
+    return t
+}
+
+fn goes_back(v: local &[u8]) uint $noinline {
+    let t: uint = 0
+    let i: uint = 2
+    while v.length - i >= 4 {
+        i -= 3
+        t += v[i].to(uint)
+        i += 4
+    }
+    return t
+}
+
+fn main(args: Array[String]) i32 {
+    let text = "xbcdxfghijxlmnopqrstuvwxyzabcdexghijklmnxp"
+    let short: local &[u8] = "abc"
+    let mode = args.length > 1 ? args[1] : "ok"
+    if mode == "ok" {
+        each 0 .. text.length + 1 as length {
+            let v = text.view(0, length)
+            if sum_sub(v, 0) != sum_slow(v, 0) || sum_add(v, 0) != sum_slow(v, 0) : return 1
+            if sum_add(v, length + 5) != 0 : return 2
+            if find(v, '!') != length : return 3
+            each 0 .. length as at {
+                if v[find(v, v[at])] != v[at] : return 4
+            }
+            let out = [u8]{ 0 x length }
+            copy(v, out)
+            if length >= 4 && (out[0] != v[0] || out[3] != v[3]) : return 5
+            if branch_step(v) == 0 && length > 1 : return 6
+        }
+        return 0
+    }
+    let v = text.view(0, 8)
+    // The length minus a start past it wraps, so the loop is entered
+    if mode == "oob-start" : sum_sub(v, 9)
+    // The start plus the block wraps
+    if mode == "oob-wrap" : sum_add(v, uint.$max - 2)
+    if mode == "oob-past" : past_block(v)
+    if mode == "oob-grown" : grows_first(v)
+    if mode == "oob-step" : big_step(v)
+    if mode == "oob-other" : copy(v, [u8]{ 0 x 7 })
+    if mode == "oob-swapped" : swapped(v, short)
+    if mode == "oob-unpacked" : unpacked(v)
+    if mode == "oob-back" : goes_back(v)
+    return 9
+}
+EOF
+if ! out=$("$VALK" build "$block_src" --opt --ir --no-warn -o "$block_ir" 2>&1) || ! out=$("$VALK" build "$block_src" --opt --no-warn -o "$block_bin" 2>&1); then
+    echo "# Failed to compile loop blocks fixture"
+    echo "$out"
+    exit 1
+fi
+for name in sum_sub sum_add find copy branch_step; do
+    body=$(sed -n "/^define .*__${name}__/,/^}/p" "$block_ir")
+    fast=$(sed -n '/^while.fast/,/^while.slow/p' <<< "$body")
+    if [[ -z "$fast" || "$fast" == *panic* ]]; then
+        echo "# The fast loop of $name is missing or checks its bounds"
+        echo "$body"
+        exit 1
+    fi
+done
+for name in past_block grows_first big_step swapped unpacked goes_back; do
+    if sed -n "/^define .*__${name}__/,/^}/p" "$block_ir" | grep -q '^while.fast'; then
+        echo "# $name can leave its slice, so its checks must stay"
+        exit 1
+    fi
+done
+if ! "$block_bin" ok; then
+    echo "# Loop blocks fixture failed valid case"
+    exit 1
+fi
+for mode in oob-start oob-wrap oob-past oob-grown oob-step oob-other oob-swapped oob-unpacked oob-back; do
+    if out=$("$block_bin" "$mode" 2>&1) || [[ "$out" != *'Index out of bounds'* ]]; then
+        echo "# Loop blocks fixture did not panic on $mode: $out"
+        exit 1
+    fi
+done
+
 echo "> Exit loop regions on early return from a value scope in a suspending function"
 vscope_src="$workdir/vscope-region-exit.valk"
 vscope_ir="$workdir/vscope-region-exit.ll"
