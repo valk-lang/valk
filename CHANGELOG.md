@@ -9,6 +9,7 @@
   + Case conversion and comparison, `last_index_of`, `escape`, `utf8.length`, hex, `url.encode`/`decode`, and `index_of`/`equals` on number arrays handle 8 or 16 bytes at a time on every target
   + `url.encode` and `html.escape` of short text allocate only the result; SHA-3 rounds are unrolled
   + Constant lookup tables are `@shared` instead of thread-local, so threads no longer copy them at startup
+  + `json.Document.parse`, `json.read` and `json.decode` read numbers, short strings, escapes and non-ASCII text faster
   + Floats with few digits, such as `12.5` or `199.99`, are converted to text faster
   + `sync.Once`, `RwLock`, `ConcurrentMap.update` and `Regex.replace_with` take a `local fn`, so their callback is not allocated
 + Performance (compiler): loops that read a slice in blocks (`while v.length - i >= 4` or `while i + 4 <= v.length`) test their bounds once before the loop, for `v[i + c]`, `$load` and `$store`

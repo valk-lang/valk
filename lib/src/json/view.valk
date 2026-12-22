@@ -42,7 +42,6 @@ struct DocNode {
 
 // The members of the containers being parsed; parsing never suspends, so a thread needs one
 global doc_stack: Array[u32] (Array[u32]{})
-global doc_escape_buf: ByteBuffer (ByteBuffer.new(0))
 value DOC_STACK_KEEP (65536)
 
 struct DocBuf[T] {
@@ -1799,59 +1798,91 @@ extend Parser[S] {
         return node
     }
 
-    // After the opening quote. Copies plain UTF-8 bytes or unescapes escapes into doc.text_buf.
+    // After the opening quote. The decoded text goes straight into `text_buf`: it is never
+    // longer than the input read so far and the buffer holds the whole input, so there is
+    // always room for as much as was just read
     fn doc_string(doc: Doc) u32 !ParseError {
         let bytes: *[u8] = this.source.data
         let limit = this.data_length
-        let start = this.index
-        let i = start
-        let c32 = $splat[i8x16](32)
-        let quote = $splat[u8x16]('"')
-        let slash = $splat[u8x16]('\\')
+        let i = this.index
+        let tag: u8 = DOC_PLAIN_STRING
         @unsafe {
+            let off = doc.text_buf.length
+            let text = doc.text_buf.data.@offset(off)
+            let len: uint = 0
+            // Most strings are short and plain
+            if i + 16 <= limit {
+                let hits = json_copy_block(bytes.@offset(i), text)
+                len = hits == 0 ? 16 : hits.trailing_zeros()
+                i += len
+                if hits != 0 && bytes[i] == '"' {
+                    this.index = i + 1
+                    doc.text_buf.length = off + len
+                    return doc.add(DOC_PLAIN_STRING, off.to(u32), len.to(u32))
+                }
+            }
             while true {
                 while i + 16 <= limit {
-                    let src_chunk = [u8]{ owner: null, data: bytes.@offset(i), length: 16 }
-                    let block = $load[u8x16](src_chunk, 0)
-                    let special = $lt($bitcast[i8x16](block), c32) | $eq(block, quote) | $eq(block, slash)
-                    let hits = $mask_bits(special)
+                    let hits = json_copy_block(bytes.@offset(i), text.@offset(len))
                     if hits != 0 {
-                        i += hits.trailing_zeros()
+                        let plain = hits.trailing_zeros()
+                        i += plain
+                        len += plain
                         break
                     }
                     i += 16
+                    len += 16
                 }
                 if i >= limit : throw .invalid("Unexpected EOF", limit, 0)
                 let ch = bytes[i]
                 if ch == '"' {
                     this.index = i + 1
-                    let len = i - start
-                    let off = doc.append_text(bytes.@offset(start), len)
-                    return doc.add(DOC_PLAIN_STRING, off, len.to(u32))
+                    doc.text_buf.length = off + len
+                    return doc.add(tag, off.to(u32), len.to(u32))
                 }
-                if ch == '\\' : break
-                if ch < 32 : throw .invalid("Unescaped control character in JSON string", i + 1, ch)
-                if ch >= 0x80 {
-                    let seq = utf8_sequence_bytes_ptr(bytes, limit, i)
-                    if seq == 0 : throw .invalid("Invalid UTF-8 in JSON string", i, ch)
-                    i += seq
+                if ch == '\\' {
+                    this.index = i
+                    let count = this.doc_escape(text.@offset(len)) !>
+                    let first = @ptrv(text, u8, len)
+                    if first < 32 || first == '"' || first == '\\' : tag = DOC_STRING
+                    len += count
+                    i = this.index
                     continue
                 }
+                if ch < 32 : throw .invalid("Unescaped control character in JSON string", i + 1, ch)
+                if ch >= 0x80 {
+                    while i < limit && bytes[i] >= 0x80 {
+                        let seq = utf8_sequence_bytes_ptr(bytes, limit, i)
+                        if seq == 0 : throw .invalid("Invalid UTF-8 in JSON string", i, bytes[i])
+                        doc_copy_bytes(bytes.@offset(i), text.@offset(len), seq)
+                        i += seq
+                        len += seq
+                    }
+                    continue
+                }
+                @ptrv(text, u8, len) = ch
+                len++
                 i++
             }
         }
-        this.index = i
-        return this.doc_escaped_string(doc, start) !>
     }
 
-    fn doc_escaped_string(doc: Doc, start: uint) u32 !ParseError $noinline $cold {
-        let buf = doc_escape_buf
-        buf.clear()
-        let plain = this.decode_string_into(buf, start) !>
-        let len = buf.length
-        let off = doc.append_text(buf.data.@cast(*[u8]), len)
-        if buf.size > DOC_KEEP_CAP : buf.shrink_capacity(4096)
-        return doc.add(plain ? DOC_PLAIN_STRING : DOC_STRING, off, len.to(u32))
+    // Decodes the escape at the position into `to`, returns the bytes written
+    fn doc_escape(to: *[u8]) uint !ParseError $noinline {
+        this.index++
+        let ch = this.get(this.index++)
+        if ch == 'u' {
+            let code = this.read_unicode_escape() !>
+            return write_utf8_at(to, code)
+        }
+        if ch == 'b' : ch = '\b'
+        else if ch == 'f' : ch = '\f'
+        else if ch == 'n' : ch = '\n'
+        else if ch == 'r' : ch = '\r'
+        else if ch == 't' : ch = '\t'
+        else if ch != '"' && ch != '\\' && ch != '/' : throw .invalid("Invalid JSON string escape", this.index, ch)
+        @unsafe : to[0] = ch
+        return 1
     }
 
     fn doc_number(doc: Doc) u32 !ParseError {
@@ -1876,14 +1907,7 @@ extend Parser[S] {
                     if next == '.' && i + 1 < end {
                         let f0 = bytes[i + 1]
                         if f0 >= '0' && f0 <= '9' {
-                            let digits: u64 = 0
-                            let fi = i + 1
-                            while fi < end {
-                                let ch = bytes[fi]
-                                if ch < '0' || ch > '9' : break
-                                digits = digits * 10 + (ch - '0').to(u64)
-                                fi++
-                            }
+                            let digits, fi = json_scan_digits(bytes, i + 2, end, (f0 - '0').to(u64))
                             let dec = fi - (i + 1)
                             if dec <= 18 && (fi >= end || (bytes[fi] != 'e' && bytes[fi] != 'E')) {
                                 let mag = core.parse_float_exact(digits, 0 - dec.to(int))
@@ -1896,16 +1920,9 @@ extend Parser[S] {
                         }
                     }
                 } else if c0 >= '1' && c0 <= '9' {
-                    let digits: u64 = (c0 - '0').to(u64)
-                    let d_start = i
-                    i++
-                    while i < end {
-                        let ch = bytes[i]
-                        if ch < '0' || ch > '9' : break
-                        digits = digits * 10 + (ch - '0').to(u64)
-                        i++
-                    }
-                    let count = i - d_start
+                    let digits, after = json_scan_digits(bytes, i + 1, end, (c0 - '0').to(u64))
+                    let count = after - i
+                    i = after
                     if count <= 18 {
                         let next: u8 = i < end ? bytes[i] : 0
                         if next != '.' && next != 'e' && next != 'E' {
@@ -1915,13 +1932,8 @@ extend Parser[S] {
                         if next == '.' && i + 1 < end {
                             let f0 = bytes[i + 1]
                             if f0 >= '0' && f0 <= '9' {
-                                let fi = i + 1
-                                while fi < end {
-                                    let ch = bytes[fi]
-                                    if ch < '0' || ch > '9' : break
-                                    digits = digits * 10 + (ch - '0').to(u64)
-                                    fi++
-                                }
+                                let scaled, fi = json_scan_digits(bytes, i + 2, end, digits * 10 + (f0 - '0').to(u64))
+                                digits = scaled
                                 let dec = fi - (i + 1)
                                 if count + dec <= 18 && (fi >= end || (bytes[fi] != 'e' && bytes[fi] != 'E')) {
                                     let mag = core.parse_float_exact(digits, 0 - dec.to(int))
