@@ -5,6 +5,12 @@
 
 ```
 - Release 0.12.1
++ Performance (stdlib):
+  + Case conversion and comparison, `last_index_of`, `escape`, `utf8.length`, hex, `url.encode`/`decode`, and `index_of`/`equals` on number arrays handle 8 or 16 bytes at a time on every target
+  + `url.encode` and `html.escape` of short text allocate only the result; SHA-3 rounds are unrolled
+  + Constant lookup tables are `@shared` instead of thread-local, so threads no longer copy them at startup
+  + `sync.Once`, `RwLock`, `ConcurrentMap.update` and `Regex.replace_with` take a `local fn`, so their callback is not allocated
++ Fix (`valk bench`): `b.keep` keeps the computation of its value; release builds removed it and reported times near 0
 
 + Release 0.12.0
 + Language & syntax (with deprecations & `valk fix`):

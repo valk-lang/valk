@@ -1828,6 +1828,31 @@ for needle in "> alloc one box" "> alloc paused setup" "> reset timer inside loo
         exit 1
     fi
 done
+# A kept number is really computed: 1000 dependent rounds take far more than 10 ns
+cat > "$workdir/bench-keep.valk" <<'EOF'
+bench "kept number" {
+    let seed: uint = 1
+    while b.loop() {
+        let x = seed++
+        each 0 .. 1000 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+        }
+        b.keep(x)
+    }
+}
+EOF
+bench_keep_out=$($TIMEOUT "$VALK" bench "$workdir/bench-keep.valk" --release --no-warn -- --bench-iters 500 2>&1) || {
+    echo "# valk bench keep test failed:"
+    echo "$bench_keep_out"
+    exit 1
+}
+if [[ "$bench_keep_out" != *"> kept number"* ]] || [[ "$bench_keep_out" == *" "[0-9].[0-9]" ns/op"* ]]; then
+    echo "# b.keep did not keep the computation of its value:"
+    echo "$bench_keep_out"
+    exit 1
+fi
 bench_filt=$($TIMEOUT "$VALK" bench "$DIR/bench-and-coverage.valk" --filter "payload" --no-warn -- --bench-iters 200 2>&1) || {
     echo "# valk bench --filter failed:"
     echo "$bench_filt"

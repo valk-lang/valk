@@ -58,6 +58,10 @@ Note: `fs.write` has filepath first, content: second. even though filepath could
 - **Cache expensive setup:**
   - Reuse shared/thread-local heavy resources (e.g., default `SSL_CTX`, parsed config files keyed by mtime, reusable C/OpenSSL contexts) instead of rebuilding or reading from disk per operation.
 
+- **Declare constant lookup tables as `@shared`:** a plain `global` is thread-local, so every thread gets and fills its own copy. Fill a table built at run time through a `sync.Once`.
+- **Take callbacks as `local fn`** when the function does not keep them, so callers don't allocate a closure.
+- **Scan and convert bytes in blocks** (`u8x16` or `u64`) with a byte loop for the rest, and test it in `tests/src/block-boundaries.valk` against a plain byte loop.
+
 ## Stateful Objects & Flags
 
 - **No accidental one-way latches:** Whenever a flag or counter disables a fast path, grows a buffer/read size, or switches to a fallback on a long-lived object (connections, workers, caches, compiled regexes), define how and when it turns back off (decay, cooldown, or per-item check). Make sure the recovery/decay path actually runs while the fast path is disabled — don't put decay logic inside the disabled path itself.

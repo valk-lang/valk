@@ -13230,7 +13230,7 @@ repeated ones included. Lookups scan the list, so they are linear in its length.
 ```valk
 let headers = http.Headers{ "Accept" => "application/json" }
 headers.append("X-Tag", "first")
-let accept = headers["accept"] !? ""
+let accept = headers["accept"] ! ""
 ```
 
 #### append
@@ -19917,9 +19917,9 @@ Returns the text of the whole match.
     // Writes `text` with matches replaced by `replacement` to `out` and returns the bytes written.
     + fn replace_into(text: local &[u8], replacement: local &[u8], out: Writer, limit: uint (0)) uint !io:IoError
     // Returns `text` with each match replaced by what `func` returns for it.
-    + fn replace_with(text: String, func: fn(Match)(String), limit: uint (0)) String
+    + fn replace_with(text: String, func: local fn(Match)(String), limit: uint (0)) String
     // Writes `text` with each match replaced by `func(m)` to `out` and returns the bytes written.
-    + fn replace_with_into(text: String, func: fn(Match)(String), out: Writer, limit: uint (0)) uint !io:IoError
+    + fn replace_with_into(text: String, func: local fn(Match)(String), out: Writer, limit: uint (0)) uint !io:IoError
     // Splits `text` at the matches into at most `limit` pieces (0 means all).
     + fn split(text: local &[u8], limit: uint (0)) Array[String]
 }
@@ -20427,7 +20427,7 @@ waiting) and `closed` when it is closed.
     // Returns a copy of the entries, taken shard by shard: changes made while it runs may or may not be in it.
     + fn snapshot() HashMap[K, V]
     // Stores what `change` makes of the current value (`null` when there is none), and returns it. `change` runs while the key's shard is locked: it must not use this map.
-    + fn update(key: K, change: fn(?V)(V)) V
+    + fn update(key: K, change: local fn(?V)(V)) V
 }
 ```
 
@@ -20594,7 +20594,7 @@ Creates a lazy cell that will compute its value on first `get()` by calling `ini
 // Runs an initialization function at most once across threads and coroutines.
 + class Once {
     // Runs `func` if this `Once` has not completed yet; waits if another caller is running it.
-    + fn call(func: fn()()) void
+    + fn call(func: local fn()()) void
     // Whether initialization has completed.
     + get is_done: bool
     // Creates a new `Once` that has not run yet.
@@ -20637,13 +20637,13 @@ Creates a new `Once` that has not run yet.
     // Creates a read-write lock holding `value`.
     + static fn new(value: T) RwLock[T] !SyncError
     // Calls `reader` with the stored value under a shared read lock and returns its result.
-    + fn read[R](reader: fn(T)(R)) R
+    + fn read[R](reader: local fn(T)(R)) R
     // Replaces the stored value under an exclusive write lock.
     + fn set(value: T) void
     // Replaces the stored value with what `change` returns under an exclusive write lock.
-    + fn update(change: fn(T)(T)) T
+    + fn update(change: local fn(T)(T)) T
     // Calls `writer` with the stored value under an exclusive write lock and returns its result.
-    + fn write[R](writer: fn(T)(R)) R
+    + fn write[R](writer: local fn(T)(R)) R
 }
 ```
 
@@ -21394,7 +21394,7 @@ Throws `init` when the thread cannot be started.
     // Wakes one thread blocked in `wait` so it re-checks its condition.
     + fn signal() void
     // Blocks the calling thread while `should_wait` returns true, re-checking after each `signal`.
-    + fn wait(should_wait: fn()(bool), timeout_ms: uint (0)) bool
+    + fn wait(should_wait: local fn()(bool), timeout_ms: uint (0)) bool
 }
 ```
 
