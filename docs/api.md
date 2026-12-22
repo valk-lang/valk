@@ -280,6 +280,18 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn last_index_of_byte(byte: u8) uint !LookupError
     // Returns a sub-view with leading whitespace, or repeated copies of `part`, removed without copying.
     + fn ltrim(part: ?local &[u8] (null), limit: uint (0)) local &[u8]
+    // Returns the big-endian `u16` in the 2 bytes from `offset`.
+    + fn read_u16_be(offset: uint) u16
+    // Returns the little-endian `u16` in the 2 bytes from `offset`.
+    + fn read_u16_le(offset: uint) u16
+    // Returns the big-endian `u32` in the 4 bytes from `offset`.
+    + fn read_u32_be(offset: uint) u32
+    // Returns the little-endian `u32` in the 4 bytes from `offset`.
+    + fn read_u32_le(offset: uint) u32
+    // Returns the big-endian `u64` in the 8 bytes from `offset`.
+    + fn read_u64_be(offset: uint) u64
+    // Returns the little-endian `u64` in the 8 bytes from `offset`.
+    + fn read_u64_le(offset: uint) u64
     // Returns a `ByteReader` that reads these bytes from the start without copying them.
     + fn reader() ByteReader
     // Returns a sub-view with trailing whitespace, or repeated copies of `part`, removed without copying.

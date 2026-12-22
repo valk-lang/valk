@@ -12,6 +12,7 @@
   + `sync.Once`, `RwLock`, `ConcurrentMap.update` and `Regex.replace_with` take a `local fn`, so their callback is not allocated
 + Performance (compiler): loops that read a slice in blocks (`while v.length - i >= 4` or `while i + 4 <= v.length`) test their bounds once before the loop, for `v[i + c]`, `$load` and `$store`
 + Performance (compiler): loops over a view of an `atomic` array, and `each start .. count as i` loops that read `v[i]`, test their bounds once before the loop
++ Standard library: `read_u16_le`, `read_u32_be` and the like on `&[u8]` read an integer at an offset with a single bounds check
 + Fix (`valk bench`): `b.keep` keeps the computation of its value; release builds removed it and reported times near 0
 
 + Release 0.12.0
