@@ -158,10 +158,18 @@ struct ZstdRevBits {
         }
     }
 
-    fn read(n: uint) uint !CompressError {
+    fn read(n: uint) uint !CompressError $inline {
         if n == 0 : return 0
         if n > this.bits_left : throw .invalid_input
         if this.buf_bits < n : this.refill()
+        this.buf_bits -= n
+        this.bits_left -= n
+        return ((this.buf >> this.buf_bits.to(u64)) & (((1).to(u64) << n.to(u64)) - 1)).to(uint)
+    }
+
+    // Fast unchecked read when caller already refilled and verified `bits_left >= n` and `buf_bits >= n`.
+    fn read_fast(n: uint) uint $inline {
+        if n == 0 : return 0
         this.buf_bits -= n
         this.bits_left -= n
         return ((this.buf >> this.buf_bits.to(u64)) & (((1).to(u64) << n.to(u64)) - 1)).to(uint)
@@ -176,10 +184,21 @@ struct ZstdRevBits {
         return ((this.buf & mask) << (max_bits - this.buf_bits).to(u64)).to(uint)
     }
 
-    fn consume_huf(n: uint) !CompressError {
+    fn consume_huf(n: uint) !CompressError $inline {
         if n > this.bits_left : throw .invalid_input
         this.buf_bits -= n
         this.bits_left -= n
+    }
+
+    // Unchecked single Huffman step when caller guarantees `buf_bits >= max_bits` (max_bits <= 11).
+    fn step_huf_fast(entries: *[u16], max_bits: uint, mask: u64) (u8, bool) $inline {
+        let idx = ((this.buf >> (this.buf_bits - max_bits).to(u64)) & mask).to(uint)
+        let e = { @unsafe : <- entries[idx].to(uint) }
+        let nb = e >> 8
+        if $unlikely(nb == 0) : return (0, false)
+        this.buf_bits -= nb
+        this.bits_left -= nb
+        return ((e & 0xff).to(u8), true)
     }
 }
 
@@ -244,10 +263,9 @@ struct ZstdHufTable {
         this.ready = true
     }
 
-    fn decode_stream(src: *[u8], src_len: uint, dst: *[u8], expected: uint) !CompressError {
-        let rb = ZstdRevBits.init(src, src_len) !>
+    fn decode_stream_tail(rb: local mut &ZstdRevBits, dst: *[u8], start_pos: uint, expected: uint) !CompressError {
         let max_bits = this.max_bits
-        let out_pos: uint = 0
+        let out_pos = start_pos
         @unsafe {
             while rb.bits_left > 0 {
                 if out_pos >= expected : throw .invalid_input
@@ -260,6 +278,91 @@ struct ZstdHufTable {
             }
         }
         if out_pos != expected : throw .invalid_input
+    }
+
+    fn decode_stream(src: *[u8], src_len: uint, dst: *[u8], expected: uint) !CompressError {
+        let rb = ZstdRevBits.init(src, src_len) !>
+        let max_bits = this.max_bits
+        let mask = ((1).to(u64) << max_bits.to(u64)) - 1
+        let entries = @ref(this.entries).@cast(*[u16])
+        let out_pos: uint = 0
+        @unsafe {
+            while rb.byte_pos >= 8 && out_pos + 4 <= expected {
+                rb.refill()
+                let b0, ok0 = rb.step_huf_fast(entries, max_bits, mask)
+                let b1, ok1 = rb.step_huf_fast(entries, max_bits, mask)
+                let b2, ok2 = rb.step_huf_fast(entries, max_bits, mask)
+                let b3, ok3 = rb.step_huf_fast(entries, max_bits, mask)
+                if $unlikely(!(ok0 && ok1 && ok2 && ok3)) : throw .invalid_input
+                dst[out_pos] = b0
+                dst[out_pos + 1] = b1
+                dst[out_pos + 2] = b2
+                dst[out_pos + 3] = b3
+                out_pos += 4
+            }
+        }
+        this.decode_stream_tail(&rb, dst, out_pos, expected) !>
+    }
+
+    fn decode_4streams(
+        src1: *[u8], len1: uint, dst1: *[u8], exp1: uint,
+        src2: *[u8], len2: uint, dst2: *[u8], exp2: uint,
+        src3: *[u8], len3: uint, dst3: *[u8], exp3: uint,
+        src4: *[u8], len4: uint, dst4: *[u8], exp4: uint
+    ) !CompressError {
+        let r1 = ZstdRevBits.init(src1, len1) !>
+        let r2 = ZstdRevBits.init(src2, len2) !>
+        let r3 = ZstdRevBits.init(src3, len3) !>
+        let r4 = ZstdRevBits.init(src4, len4) !>
+        let max_bits = this.max_bits
+        let mask = ((1).to(u64) << max_bits.to(u64)) - 1
+        let entries = @ref(this.entries).@cast(*[u16])
+        let p1: uint = 0
+        let p2: uint = 0
+        let p3: uint = 0
+        let p4: uint = 0
+        let min_exp = exp1 < exp4 ? exp1 : exp4
+        @unsafe {
+            while r1.byte_pos >= 8 && r2.byte_pos >= 8 && r3.byte_pos >= 8 && r4.byte_pos >= 8 && p1 + 4 <= min_exp {
+                r1.refill()
+                r2.refill()
+                r3.refill()
+                r4.refill()
+
+                let a0, ok_a0 = r1.step_huf_fast(entries, max_bits, mask)
+                let b0, ok_b0 = r2.step_huf_fast(entries, max_bits, mask)
+                let c0, ok_c0 = r3.step_huf_fast(entries, max_bits, mask)
+                let d0, ok_d0 = r4.step_huf_fast(entries, max_bits, mask)
+
+                let a1, ok_a1 = r1.step_huf_fast(entries, max_bits, mask)
+                let b1, ok_b1 = r2.step_huf_fast(entries, max_bits, mask)
+                let c1, ok_c1 = r3.step_huf_fast(entries, max_bits, mask)
+                let d1, ok_d1 = r4.step_huf_fast(entries, max_bits, mask)
+
+                let a2, ok_a2 = r1.step_huf_fast(entries, max_bits, mask)
+                let b2, ok_b2 = r2.step_huf_fast(entries, max_bits, mask)
+                let c2, ok_c2 = r3.step_huf_fast(entries, max_bits, mask)
+                let d2, ok_d2 = r4.step_huf_fast(entries, max_bits, mask)
+
+                let a3, ok_a3 = r1.step_huf_fast(entries, max_bits, mask)
+                let b3, ok_b3 = r2.step_huf_fast(entries, max_bits, mask)
+                let c3, ok_c3 = r3.step_huf_fast(entries, max_bits, mask)
+                let d3, ok_d3 = r4.step_huf_fast(entries, max_bits, mask)
+
+                if $unlikely(!(ok_a0 && ok_b0 && ok_c0 && ok_d0 && ok_a1 && ok_b1 && ok_c1 && ok_d1 && ok_a2 && ok_b2 && ok_c2 && ok_d2 && ok_a3 && ok_b3 && ok_c3 && ok_d3)) {
+                    throw .invalid_input
+                }
+                dst1[p1] = a0; dst1[p1 + 1] = a1; dst1[p1 + 2] = a2; dst1[p1 + 3] = a3
+                dst2[p2] = b0; dst2[p2 + 1] = b1; dst2[p2 + 2] = b2; dst2[p2 + 3] = b3
+                dst3[p3] = c0; dst3[p3 + 1] = c1; dst3[p3 + 2] = c2; dst3[p3 + 3] = c3
+                dst4[p4] = d0; dst4[p4 + 1] = d1; dst4[p4 + 2] = d2; dst4[p4 + 3] = d3
+                p1 += 4; p2 += 4; p3 += 4; p4 += 4
+            }
+        }
+        this.decode_stream_tail(&r1, dst1, p1, exp1) !>
+        this.decode_stream_tail(&r2, dst2, p2, exp2) !>
+        this.decode_stream_tail(&r3, dst3, p3, exp3) !>
+        this.decode_stream_tail(&r4, dst4, p4, exp4) !>
     }
 }
 
@@ -520,109 +623,158 @@ class ZstdDecoder {
         let out_len = out.length
         let out_cap = out.size
         let out_ptr = out.data.@cast(*[u8])
+        let lit_cap = this.literals.size
         let limit = this.limit
+        let rep0 = this.rep0
+        let rep1 = this.rep1
+        let rep2 = this.rep2
+        let ll_entries = @ref(this.ll_table.entries).@cast(*[u32])
+        let of_entries = @ref(this.of_table.entries).@cast(*[u32])
+        let ml_entries = @ref(this.ml_table.entries).@cast(*[u32])
 
         let seq_i: uint = 0
         while seq_i < num_seq {
-            let ll_e = this.ll_table.entries[ll_st].to(uint)
-            let of_e = this.of_table.entries[of_st].to(uint)
-            let ml_e = this.ml_table.entries[ml_st].to(uint)
+            let ll_e = { @unsafe : <- ll_entries[ll_st].to(uint) }
+            let of_e = { @unsafe : <- of_entries[of_st].to(uint) }
+            let ml_e = { @unsafe : <- ml_entries[ml_st].to(uint) }
 
             let ll_code = ll_e & 0xff
             let of_code = of_e & 0xff
             let ml_code = ml_e & 0xff
-            if ll_code > 35 || of_code > 31 || ml_code > 52 {
+            if $unlikely(ll_code > 35 || of_code > 31 || ml_code > 52) {
                 out.skip(out_len - out.length)
                 throw .invalid_input
             }
 
             // Read extra bits in order: OF, ML, LL
-            let of_extra = rb.read(of_code) ! { out.skip(out_len - out.length); throw E }
-            let of_val = ((1).to(uint) << of_code) + of_extra
-
             let ml_nb = zstd_ml_bits[ml_code].to(uint)
-            let ml_extra = rb.read(ml_nb) ! { out.skip(out_len - out.length); throw E }
-            let ml = zstd_ml_base[ml_code].to(uint) + ml_extra
-
             let ll_nb = zstd_ll_bits[ll_code].to(uint)
-            let ll_extra = rb.read(ll_nb) ! { out.skip(out_len - out.length); throw E }
+            let extra_total = of_code + ml_nb + ll_nb
+            let of_extra: uint = 0
+            let ml_extra: uint = 0
+            let ll_extra: uint = 0
+            if $likely(extra_total <= 56 && rb.bits_left >= extra_total) {
+                if rb.buf_bits < extra_total : rb.refill()
+                of_extra = rb.read_fast(of_code)
+                ml_extra = rb.read_fast(ml_nb)
+                ll_extra = rb.read_fast(ll_nb)
+            } else {
+                of_extra = rb.read(of_code) ! { out.skip(out_len - out.length); throw E }
+                ml_extra = rb.read(ml_nb) ! { out.skip(out_len - out.length); throw E }
+                ll_extra = rb.read(ll_nb) ! { out.skip(out_len - out.length); throw E }
+            }
+            let of_val = ((1).to(uint) << of_code) + of_extra
+            let ml = zstd_ml_base[ml_code].to(uint) + ml_extra
             let ll = zstd_ll_base[ll_code].to(uint) + ll_extra
 
-            // Update FSE states for next sequence in order: LL, ML, OF
-            if seq_i + 1 < num_seq {
+            // Update FSE states for next sequence in order: LL, ML, OF (max 26 bits total)
+            if $likely(seq_i + 1 < num_seq) {
                 let ll_snb = (ll_e >> 8) & 0xff
                 let ml_snb = (ml_e >> 8) & 0xff
                 let of_snb = (of_e >> 8) & 0xff
-                ll_st = (ll_e >> 16) + (rb.read(ll_snb) ! { out.skip(out_len - out.length); throw E })
-                ml_st = (ml_e >> 16) + (rb.read(ml_snb) ! { out.skip(out_len - out.length); throw E })
-                of_st = (of_e >> 16) + (rb.read(of_snb) ! { out.skip(out_len - out.length); throw E })
+                let state_total = ll_snb + ml_snb + of_snb
+                if $likely(rb.bits_left >= state_total) {
+                    if rb.buf_bits < state_total : rb.refill()
+                    ll_st = (ll_e >> 16) + rb.read_fast(ll_snb)
+                    ml_st = (ml_e >> 16) + rb.read_fast(ml_snb)
+                    of_st = (of_e >> 16) + rb.read_fast(of_snb)
+                } else {
+                    out.skip(out_len - out.length)
+                    throw .invalid_input
+                }
             }
 
             // Resolve repeat offsets (RFC 8878 §3.1.1.5)
             let offset: uint = 0
             if of_val > 3 {
                 offset = of_val - 3
-                this.rep2 = this.rep1
-                this.rep1 = this.rep0
-                this.rep0 = offset
+                rep2 = rep1
+                rep1 = rep0
+                rep0 = offset
             } else {
                 let idx = of_val - 1
                 if ll == 0 : idx++
                 if idx == 0 {
-                    offset = this.rep0
+                    offset = rep0
                 } else {
-                    if idx == 1 : offset = this.rep1
-                    else if idx == 2 : offset = this.rep2
-                    else : offset = this.rep0 - 1
-                    if offset == 0 {
+                    if idx == 1 : offset = rep1
+                    else if idx == 2 : offset = rep2
+                    else : offset = rep0 - 1
+                    if $unlikely(offset == 0) {
                         out.skip(out_len - out.length)
                         throw .invalid_input
                     }
-                    if idx != 1 : this.rep2 = this.rep1
-                    this.rep1 = this.rep0
-                    this.rep0 = offset
+                    if idx != 1 : rep2 = rep1
+                    rep1 = rep0
+                    rep0 = offset
                 }
             }
 
             let seq_len = ll + ml
-            if ll > lit_len - lit_pos || seq_len > max_block_size - (out_len - block_start) {
+            if $unlikely(ll > lit_len - lit_pos || seq_len > max_block_size - (out_len - block_start)) {
                 out.skip(out_len - out.length)
                 throw .invalid_input
             }
-            if seq_len > limit - out_len {
+            if $unlikely(seq_len > limit - out_len) {
                 out.skip(out_len - out.length)
                 throw .too_large
             }
             let frame_produced = (out_len + ll) - frame_start
-            if offset == 0 || offset > frame_produced || offset > window_size {
+            if $unlikely(offset == 0 || offset > frame_produced || offset > window_size) {
                 out.skip(out_len - out.length)
                 throw .invalid_input
             }
 
-            if out_len + seq_len > out_cap {
+            if $unlikely(out_len + seq_len + 16 > out_cap) {
                 out.skip(out_len - out.length)
-                out.reserve(seq_len)
+                out.reserve(seq_len + 16)
                 out_cap = out.size
                 out_ptr = out.data.@cast(*[u8])
             }
 
-            // Emit `ll` literals
-            if ll > 0 {
-                @unsafe : mem.copy_bytes(lit_data.@offset(lit_pos), out_ptr.@offset(out_len), ll)
-                lit_pos += ll
-                out_len += ll
-            }
+            // Emit `ll` literals (fast inline 8/16-byte wildcard copy for short literals)
+            @unsafe {
+                if ll > 0 {
+                    let src_p = lit_data.@cast(ptr).@offset(lit_pos)
+                    let dst_p = out_ptr.@cast(ptr).@offset(out_len)
+                    if $likely(ll <= 8 && lit_pos + 8 <= lit_cap) {
+                        mem.store_unaligned[u64](dst_p, mem.load_unaligned[u64](src_p))
+                    } else if $likely(ll <= 16 && lit_pos + 16 <= lit_cap) {
+                        mem.store_unaligned[u64](dst_p, mem.load_unaligned[u64](src_p))
+                        mem.store_unaligned[u64](dst_p.@offset(8), mem.load_unaligned[u64](src_p.@offset(8)))
+                    } else {
+                        mem.copy_bytes(src_p, dst_p, ll)
+                    }
+                    lit_pos += ll
+                    out_len += ll
+                }
 
-            // Emit `ml` match bytes
-            if offset >= ml {
-                @unsafe : mem.copy_bytes(out_ptr.@offset(out_len - offset), out_ptr.@offset(out_len), ml)
-            } else if offset == 1 {
-                @unsafe : out_ptr.@offset(out_len).@cast(ptr).fill_bytes(out_ptr[out_len - 1], ml)
-            } else {
-                let m: uint = 0
-                while m < ml {
-                    @unsafe : out_ptr[out_len + m] = out_ptr[out_len - offset + m]
-                    m++
+                // Emit `ml` match bytes
+                let dst_m = out_ptr.@cast(ptr).@offset(out_len)
+                let src_m = out_ptr.@cast(ptr).@offset(out_len - offset)
+                if $likely(offset >= 8) {
+                    if $likely(ml <= 8) {
+                        mem.store_unaligned[u64](dst_m, mem.load_unaligned[u64](src_m))
+                    } else if $likely(ml <= 16) {
+                        mem.store_unaligned[u64](dst_m, mem.load_unaligned[u64](src_m))
+                        mem.store_unaligned[u64](dst_m.@offset(8), mem.load_unaligned[u64](src_m.@offset(8)))
+                    } else if offset >= ml {
+                        mem.copy_bytes(src_m, dst_m, ml)
+                    } else {
+                        let m: uint = 0
+                        while m < ml {
+                            mem.store_unaligned[u64](dst_m.@offset(m), mem.load_unaligned[u64](src_m.@offset(m)))
+                            m += 8
+                        }
+                    }
+                } else if offset == 1 {
+                    dst_m.fill_bytes(out_ptr[out_len - 1], ml)
+                } else {
+                    let m: uint = 0
+                    while m < ml {
+                        out_ptr[out_len + m] = out_ptr[out_len - offset + m]
+                        m++
+                    }
                 }
             }
             out_len += ml
@@ -630,6 +782,9 @@ class ZstdDecoder {
             seq_i++
         }
 
+        this.rep0 = rep0
+        this.rep1 = rep1
+        this.rep2 = rep2
         out.skip(out_len - out.length)
         if rb.bits_left != 0 : throw .invalid_input
 
@@ -691,6 +846,7 @@ class ZstdDecoder {
             if regen_size > max_block_size : throw .invalid_input
             if lit_type == 0 {
                 if hdr_size + regen_size > blk_len : throw .invalid_input
+                this.literals.reserve(regen_size + 16)
                 @unsafe {
                     let slice = [u8]{ owner: null, data: blk.@offset(hdr_size), length: regen_size }
                     this.literals.write(slice)
@@ -700,6 +856,7 @@ class ZstdDecoder {
             // RLE literals
             if hdr_size + 1 > blk_len : throw .invalid_input
             let b = { @unsafe : <- blk[hdr_size] }
+            this.literals.reserve(regen_size + 16)
             this.literals.fill(b, regen_size)
             return hdr_size + 1
         }
@@ -765,7 +922,7 @@ class ZstdDecoder {
 
         let streams = payload.@offset(pay_pos).@cast(*[u8])
         let streams_len = comp_size - pay_pos
-        this.literals.reserve(regen_size)
+        this.literals.reserve(regen_size + 16)
         let dst = this.literals.data.@cast(*[u8])
 
         if !four_streams {
@@ -781,10 +938,12 @@ class ZstdDecoder {
             let s4 = streams_len - total_known
             let chunk4 = regen_size - 3 * chunk
 
-            @unsafe : this.huf.decode_stream(streams.@offset(6), s1, dst, chunk) !>
-            @unsafe : this.huf.decode_stream(streams.@offset(6 + s1), s2, dst.@offset(chunk), chunk) !>
-            @unsafe : this.huf.decode_stream(streams.@offset(6 + s1 + s2), s3, dst.@offset(chunk * 2), chunk) !>
-            @unsafe : this.huf.decode_stream(streams.@offset(6 + s1 + s2 + s3), s4, dst.@offset(chunk * 3), chunk4) !>
+            @unsafe : this.huf.decode_4streams(
+                streams.@offset(6), s1, dst, chunk,
+                streams.@offset(6 + s1), s2, dst.@offset(chunk), chunk,
+                streams.@offset(6 + s1 + s2), s3, dst.@offset(chunk * 2), chunk,
+                streams.@offset(6 + s1 + s2 + s3), s4, dst.@offset(chunk * 3), chunk4
+            ) !>
         }
 
         this.literals.skip(regen_size)

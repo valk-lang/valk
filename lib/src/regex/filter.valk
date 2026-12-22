@@ -11,6 +11,8 @@ class StartFilter {
     first_few: Array[u8] (.{})
     // The ASCII literal every match begins with
     prefix: ?String (null)
+    // True when `prefix` is the entire pattern (no anchors, groups, or extra syntax)
+    exact_literal: bool (false)
     // Two-byte buckets, when the machine can scan for them
     pairs: ?PairFilter (null)
     inner: ?InnerLiteral (null)
@@ -18,7 +20,9 @@ class StartFilter {
     static fn build(node: Node, program: Array[Inst]) SELF {
         let first = first_bytes(program)
         let filter = SELF { first: first, first_few: first_few_bytes(first) }
-        filter.prefix = literal_prefix(node)
+        let prefix, exact = literal_prefix(node)
+        filter.prefix = prefix
+        filter.exact_literal = exact
         if !isset(filter.prefix) {
             if pair_scan_supported() : filter.pairs = PairFilter.build(program)
             filter.inner = InnerLiteral.find(node)
@@ -34,6 +38,7 @@ class StartFilter {
             first: this.first.clone()
             first_few: this.first_few.clone()
             prefix: this.prefix
+            exact_literal: this.exact_literal
             pairs: isset(pairs) ? PairFilter { low1: pairs.low1, high1: pairs.high1, low2: pairs.low2, high2: pairs.high2 } : null
             inner: isset(inner) ? InnerLiteral { literal: inner.literal, program: inner.program.clone() } : null
         }
@@ -52,27 +57,43 @@ fn first_few_bytes(first: Array[u8]) Array[u8] {
     return few
 }
 
-// The literal every match must start with, or null
-fn literal_prefix(node: Node) ?String {
+// The literal every match must start with, plus whether it is the entire pattern
+fn literal_prefix(node: Node) (?String, bool) {
     let buf = ByteBuffer.new(16)
     let n = node
-    while n.kind == NODE_GROUP : n = n.children[0]
+    let has_group = false
+    while n.kind == NODE_GROUP {
+        if n.group != 0 : has_group = true
+        n = n.children[0]
+    }
+    let exact = !has_group
     // ASCII only: an invalid byte in the text reads as the code point of
     // its value, which a UTF-8 encoded prefix would not find
     if n.kind == NODE_CHAR {
-        if (n.flags & FLAG_CASELESS) != 0 || n.code >= 0x80 : return null
+        if (n.flags & FLAG_CASELESS) != 0 || n.code >= 0x80 : return (null, false)
         buf.write_byte(n.code.to(u8))
     } else if n.kind == NODE_CONCAT {
         each n.children as child {
             let c = child
-            while c.kind == NODE_GROUP : c = c.children[0]
-            if c.kind == NODE_ASSERT && buf.length == 0 : continue
-            if c.kind != NODE_CHAR || (c.flags & FLAG_CASELESS) != 0 || c.code >= 0x80 : break
+            while c.kind == NODE_GROUP {
+                if c.group != 0 : exact = false
+                c = c.children[0]
+            }
+            if c.kind == NODE_ASSERT && buf.length == 0 {
+                exact = false
+                continue
+            }
+            if c.kind != NODE_CHAR || (c.flags & FLAG_CASELESS) != 0 || c.code >= 0x80 {
+                exact = false
+                break
+            }
             buf.write_byte(c.code.to(u8))
         }
+    } else {
+        exact = false
     }
-    if buf.length == 0 : return null
-    return buf.into_string()
+    if buf.length == 0 : return (null, false)
+    return (buf.into_string(), exact)
 }
 
 ////////////////////////////
@@ -84,10 +105,11 @@ fn literal_prefix(node: Node) ?String {
 // so a byte is in it when the entries of its low and high nibble share a bit; the vector
 // scan looks up 16 positions at once
 class PairFilter {
-    low1: [u8 x 16] (.{ 0... })
-    high1: [u8 x 16] (.{ 0... })
-    low2: [u8 x 16] (.{ 0... })
-    high2: [u8 x 16] (.{ 0... })
+    // 16-byte nibble tables duplicated into 32 bytes for AVX2 vpshufb
+    low1: [u8 x 32] (.{ 0... })
+    high1: [u8 x 32] (.{ 0... })
+    low2: [u8 x 32] (.{ 0... })
+    high2: [u8 x 32] (.{ 0... })
 
     // Null when a match can be shorter than two bytes or begin with any character
     static fn build(program: Array[Inst]) ?SELF {
@@ -128,12 +150,20 @@ class PairFilter {
             let second = seconds[bucket]
             each 0..256 as b {
                 if first[b] == 1 {
-                    filter.low1[b & 15] = filter.low1[b & 15] | bit
-                    filter.high1[b >> 4] = filter.high1[b >> 4] | bit
+                    let lo = filter.low1[b & 15] | bit
+                    let hi = filter.high1[b >> 4] | bit
+                    filter.low1[b & 15] = lo
+                    filter.low1[16 + (b & 15)] = lo
+                    filter.high1[b >> 4] = hi
+                    filter.high1[16 + (b >> 4)] = hi
                 }
                 if second[b] == 1 {
-                    filter.low2[b & 15] = filter.low2[b & 15] | bit
-                    filter.high2[b >> 4] = filter.high2[b >> 4] | bit
+                    let lo = filter.low2[b & 15] | bit
+                    let hi = filter.high2[b >> 4] | bit
+                    filter.low2[b & 15] = lo
+                    filter.low2[16 + (b & 15)] = lo
+                    filter.high2[b >> 4] = hi
+                    filter.high2[16 + (b >> 4)] = hi
                 }
             }
         }
@@ -212,7 +242,32 @@ fn same_flags(a: Array[u8], b: Array[u8]) bool {
 // of its second bytes; the byte loop of the caller finishes the tail. The same function
 // twice: byte lookups need SSSE3 on x86-64, which the build does not assume
 #if ARCH == "x64"
-fn skip_to_pair(text: local &[u8], pos: uint, filter: PairFilter) uint $target_ssse3 {
+fn skip_to_pair(text: local &[u8], pos: uint, filter: PairFilter) uint {
+    if text.length - pos >= 33 && core.cpu_has(.avx2) : return skip_to_pair_avx2(text, pos, filter)
+    return skip_to_pair_ssse3(text, pos, filter)
+}
+
+fn skip_to_pair_avx2(text: local &[u8], pos: uint, filter: PairFilter) uint $target_avx2 {
+    let length = text.length
+    let low1 = $load[u8x32](&filter.low1, 0)
+    let high1 = $load[u8x32](&filter.high1, 0)
+    let low2 = $load[u8x32](&filter.low2, 0)
+    let high2 = $load[u8x32](&filter.high2, 0)
+    let nibble = $splat[u8x32](0x0F)
+    let zero = $splat[u8x32](0)
+    let i = pos
+    while i + 33 <= length {
+        let a = $load[u8x32](text, i)
+        let b = $load[u8x32](text, i + 1)
+        let hits = $lookup(low1, a & nibble) & $lookup(high1, a >> 4) & $lookup(low2, b & nibble) & $lookup(high2, b >> 4)
+        let mask = $mask_bits($ne(hits, zero))
+        if mask != 0 : return i + mask.trailing_zeros()
+        i += 32
+    }
+    return i
+}
+
+fn skip_to_pair_ssse3(text: local &[u8], pos: uint, filter: PairFilter) uint $target_ssse3 {
     let length = text.length
     let low1 = $load[u8x16](&filter.low1, 0)
     let high1 = $load[u8x16](&filter.high1, 0)
@@ -257,6 +312,43 @@ fn skip_to_pair(text: local &[u8], pos: uint, filter: PairFilter) uint {
 }
 #end
 
+#if ARCH == "x64"
+fn bytes_index_of_avx2(text: local &[u8], part: local &[u8], start_index: uint) uint !LookupError $target_avx2 {
+    let part_bytes = part.length
+    let last_start = text.length - part_bytes
+    let first = part[0]
+    let index = start_index
+    if part_bytes == 1 {
+        let needle = $splat[u8x32](first)
+        while index + 32 <= text.length {
+            let hits = $mask_bits($eq($load[u8x32](text, index), needle))
+            if hits != 0 : return index + hits.trailing_zeros()
+            index += 32
+        }
+    } else {
+        let shift = part_bytes - 1
+        let first_lanes = $splat[u8x32](first)
+        let last_lanes = $splat[u8x32](part[shift])
+        while index + 32 <= last_start + 1 {
+            let hits = $mask_bits($eq($load[u8x32](text, index), first_lanes) & $eq($load[u8x32](text, index + shift), last_lanes))
+            while hits != 0 {
+                let at = index + hits.trailing_zeros()
+                if mem.equals(text.view(at, part_bytes), part) : return at
+                hits = hits & (hits - 1)
+            }
+            index += 32
+        }
+    }
+    while index <= last_start {
+        let found = mem.find_char(text.view(index, last_start - index + 1), first) ! throw .missing
+        index += found
+        if part_bytes == 1 || mem.equals(text.view(index, part_bytes), part) : return index
+        index++
+    }
+    throw .missing
+}
+#end
+
 fn bytes_index_of(text: local &[u8], part: local &[u8], start_index: uint) uint !LookupError {
     let part_bytes = part.length
     if part_bytes > text.length : throw .missing
@@ -266,6 +358,11 @@ fn bytes_index_of(text: local &[u8], part: local &[u8], start_index: uint) uint 
     }
     let last_start = text.length - part_bytes
     if start_index > last_start : throw .missing
+    #if ARCH == "x64"
+    if last_start - start_index + 1 >= 32 && core.cpu_has(.avx2) {
+        return bytes_index_of_avx2(text, part, start_index) !>
+    }
+    #end
     let first = part[0]
     let index = start_index
     if part_bytes >= 2 {
@@ -309,38 +406,31 @@ class InnerLiteral {
         while n.kind == NODE_GROUP : n = n.children[0]
         if n.kind != NODE_CONCAT : return null
         let children = n.children
-        // The longest run of plain ASCII characters that does not begin the pattern
-        let best_at: uint = 0
-        let best_len: uint = 0
+        // Pick the longest valid run of plain ASCII characters after position 0;
+        // on 1-byte ties, prefer rarer punctuation bytes (e.g. '@', ':') over common ones.
+        let best: ?SELF = null
+        let best_score: uint = 0
         let i: uint = 0
         while i < children.length {
             let run: uint = 0
             while i + run < children.length && is_plain_char(children[i + run]) : run++
-            if run > best_len && i > 0 {
-                best_at = i
-                best_len = run
+            if run > 0 && i > 0 {
+                let score = run > 1 ? (100 + run) : inner_byte_score(plain_char(children[i]).code.to(u8))
+                if score > best_score {
+                    let buf = ByteBuffer.new(run)
+                    each 0..run as k : buf.write_byte(plain_char(children[i + k]).code.to(u8))
+                    let literal = buf.into_string()
+                    let prefix = Node { kind: NODE_CONCAT, children: children.range(0, i) }
+                    let program = Compiler.compile_reverse(prefix) ! null
+                    if isset(program) && prefix_disjoint(program, literal) {
+                        best = SELF { literal: literal, program: program }
+                        best_score = score
+                    }
+                }
             }
             i += run + 1
         }
-        if best_len == 0 : return null
-        let buf = ByteBuffer.new(best_len)
-        each 0..best_len as k : buf.write_byte(plain_char(children[best_at + k]).code.to(u8))
-        let literal = buf.into_string()
-        // Jumping between the occurrences of one common byte costs more than the scan it saves
-        if literal.bytes == 1 && common_byte(literal[0]) : return null
-        let prefix = Node { kind: NODE_CONCAT, children: children.range(0, best_at) }
-        let program = Compiler.compile_reverse(prefix) ! return null
-        // Every byte the compiled prefix can consume, case folding included
-        each program as inst {
-            if inst.op > OP_ANY_NL : continue
-            if inst.op == OP_ANY || inst.op == OP_ANY_NL : return null
-            let k: uint = 0
-            while k < literal.bytes {
-                if inst_accepts(inst, literal[k].to(u32)) : return null
-                k++
-            }
-        }
-        return SELF { literal: literal, program: program }
+        return best
     }
 
     fn get_dfa() Dfa {
@@ -363,6 +453,21 @@ fn is_plain_char(node: Node) bool {
     return n.kind == NODE_CHAR && n.code < 0x80 && (n.flags & FLAG_CASELESS) == 0
 }
 
-fn common_byte(b: u8) bool {
-    return b.is_alpha_numeric() || " .,-_/:;'\"\n\t()".contains_byte(b)
+fn prefix_disjoint(program: Array[Inst], literal: String) bool {
+    each program as inst {
+        if inst.op > OP_ANY_NL : continue
+        if inst.op == OP_ANY || inst.op == OP_ANY_NL : return false
+        let k: uint = 0
+        while k < literal.bytes {
+            if inst_accepts(inst, literal[k].to(u32)) : return false
+            k++
+        }
+    }
+    return true
+}
+
+fn inner_byte_score(b: u8) uint {
+    if b.is_alpha_numeric() || " .,-_/'\"\n\t()".contains_byte(b) : return 0
+    if b == ':' || b == ';' : return 1
+    return 2
 }
