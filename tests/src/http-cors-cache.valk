@@ -1,0 +1,179 @@
+@ignore_access
+use valk.http
+use valk.time
+
+fn cors_test_handler(req: http.Request) http.Response {
+    let res = http.Response.text("cors:" + req.path)
+    if req.path == "/vary" : res.set_header("Vary", "Accept-Encoding")
+    return res
+}
+
+test "HTTP CORS middleware: wildcard, explicit origins, credentials, preflight, and Vary" {
+    // 1. Default wildcard CORS
+    let p_wild: u16 = 9899
+    let srv_wild = http.Server.new("127.0.0.1", p_wild, cors_test_handler)
+    srv_wild.add_middleware(http.cors())
+    let r_wild = co srv_wild.start(1)
+    defer stop_http_test_server(srv_wild, r_wild)
+    time.sleep_ms(60)
+
+    // Non-CORS request (no Origin header) gets no Access-Control headers
+    let plain = http.request("GET", "http://127.0.0.1:" + p_wild + "/hello") !!
+    assert(plain.status == 200 && plain.body == "cors:/hello")
+    assert(!plain.headers.has("access-control-allow-origin"))
+
+    // CORS GET with Origin gets wildcard
+    let h_get = http.Headers.new()
+    h_get.set("Origin", "https://any.example")
+    let res_get = http.request("GET", "http://127.0.0.1:" + p_wild + "/hello", http.Options { headers: h_get }) !!
+    assert(res_get.status == 200)
+    assert((res_get.headers.get("access-control-allow-origin") ! "") == "*")
+    assert(!res_get.headers.has("access-control-allow-credentials"))
+
+    // Preflight OPTIONS reflects Access-Control-Request-Headers when allow_headers is empty
+    let h_pre = http.Headers.new()
+    h_pre.set("Origin", "https://any.example")
+    h_pre.set("Access-Control-Request-Method", "POST")
+    h_pre.set("Access-Control-Request-Headers", "X-Token, Content-Type")
+    let res_pre = http.request("OPTIONS", "http://127.0.0.1:" + p_wild + "/hello", http.Options { headers: h_pre }) !!
+    assert(res_pre.status == 204)
+    assert((res_pre.headers.get("access-control-allow-origin") ! "") == "*")
+    assert((res_pre.headers.get("access-control-allow-headers") ! "") == "X-Token, Content-Type")
+    assert((res_pre.headers.get("access-control-allow-methods") ! "").contains("POST"))
+
+    // 2. Explicit origins + credentials + expose_headers + max_age
+    let p_strict: u16 = 9900
+    let srv_strict = http.Server.new("127.0.0.1", p_strict, cors_test_handler)
+    srv_strict.add_middleware(http.cors(http.CorsConfig {
+        allow_origins: .{ "*", "https://app.example" }
+        allow_methods: .{ "GET", "POST" }
+        allow_headers: .{ "Authorization", "Content-Type" }
+        expose_headers: .{ "X-Request-Id" }
+        allow_credentials: true
+        max_age: 600
+    }))
+    let r_strict = co srv_strict.start(1)
+    defer stop_http_test_server(srv_strict, r_strict)
+    time.sleep_ms(60)
+
+    // Allowed origin is echoed, credentials enabled, Vary preserves existing Accept-Encoding
+    let h_ok = http.Headers.new()
+    h_ok.set("Origin", "https://app.example")
+    let res_ok = http.request("GET", "http://127.0.0.1:" + p_strict + "/vary", http.Options { headers: h_ok }) !!
+    assert(res_ok.status == 200)
+    assert((res_ok.headers.get("access-control-allow-origin") ! "") == "https://app.example")
+    assert((res_ok.headers.get("access-control-allow-credentials") ! "") == "true")
+    assert((res_ok.headers.get("access-control-expose-headers") ! "") == "X-Request-Id")
+    let vary = res_ok.headers.get("vary") ! ""
+    assert(vary.contains("Accept-Encoding") && vary.contains("Origin"))
+
+    // Disallowed origin does NOT get Access-Control-Allow-Origin (even though "*" was in config, because allow_credentials is true)
+    let h_bad = http.Headers.new()
+    h_bad.set("Origin", "https://evil.example")
+    let res_bad = http.request("GET", "http://127.0.0.1:" + p_strict + "/hello", http.Options { headers: h_bad }) !!
+    assert(res_bad.status == 200)
+    assert(!res_bad.headers.has("access-control-allow-origin"))
+    assert((res_bad.headers.get("vary") ! "").contains("Origin"))
+
+    // Preflight for allowed origin returns configured allow_headers and max_age
+    let h_pre_ok = http.Headers.new()
+    h_pre_ok.set("Origin", "https://app.example")
+    h_pre_ok.set("Access-Control-Request-Method", "POST")
+    let res_pre_ok = http.request("OPTIONS", "http://127.0.0.1:" + p_strict + "/hello", http.Options { headers: h_pre_ok }) !!
+    assert(res_pre_ok.status == 204)
+    assert((res_pre_ok.headers.get("access-control-allow-origin") ! "") == "https://app.example")
+    assert((res_pre_ok.headers.get("access-control-allow-credentials") ! "") == "true")
+    assert((res_pre_ok.headers.get("access-control-allow-headers") ! "") == "Authorization, Content-Type")
+    assert((res_pre_ok.headers.get("access-control-max-age") ! "") == "600")
+}
+
+test "HTTP static dir Cache-Control (immutable & stale-while-revalidate) across H1, H2, and H3" {
+    let port: u16 = 9901
+    let srv = http.Server.new("127.0.0.1", port, https_test_handler)
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.http2 = true
+    srv.http3 = true
+    let assets_dir = __DIR__ + "/../assets"
+    srv.add_static_dir("/immutable", assets_dir, null, "public, max-age=31536000, immutable") !!
+    srv.add_static_dir("/swr", assets_dir, null, "public, max-age=60, stale-while-revalidate=300") !!
+    srv.add_static_dir("/plain", assets_dir) !!
+    let running = co srv.start(1)
+    defer stop_http_test_server(srv, running)
+    time.sleep_ms(120)
+
+    let imm = "public, max-age=31536000, immutable"
+    let swr = "public, max-age=60, stale-while-revalidate=300"
+
+    // HTTP/1.1
+    let h1_imm = http.request("GET", "https://127.0.0.1:" + port + "/immutable/embed.json", http.Options { verify_tls_cert: false }) !!
+    assert(h1_imm.status == 200 && (h1_imm.headers.get("cache-control") ! "") == imm)
+    let h1_swr = http.request("GET", "https://127.0.0.1:" + port + "/swr/embed.json", http.Options { verify_tls_cert: false }) !!
+    assert(h1_swr.status == 200 && (h1_swr.headers.get("cache-control") ! "") == swr)
+    let h1_plain = http.request("GET", "https://127.0.0.1:" + port + "/plain/embed.json", http.Options { verify_tls_cert: false }) !!
+    assert(h1_plain.status == 200 && !h1_plain.headers.has("cache-control"))
+
+    // HTTP/2 (including 304 Not Modified retaining Cache-Control)
+    let h2_imm = http.request("GET", "https://127.0.0.1:" + port + "/immutable/embed.json", http.Options { verify_tls_cert: false, http2: true }) !!
+    assert(h2_imm.status == 200 && (h2_imm.headers.get("cache-control") ! "") == imm)
+    let etag = h2_imm.headers.get("etag") ! ""
+    assert(etag.bytes > 0)
+    let h_inm = http.Headers.new()
+    h_inm.set("If-None-Match", etag)
+    let h2_304 = http.request("GET", "https://127.0.0.1:" + port + "/immutable/embed.json", http.Options { verify_tls_cert: false, http2: true, headers: h_inm }) !!
+    assert(h2_304.status == 304 && (h2_304.headers.get("cache-control") ! "") == imm)
+
+    // HTTP/3
+    let h3_imm = http.request("GET", "https://127.0.0.1:" + port + "/immutable/embed.json", http.Options { verify_tls_cert: false, http3: true }) !!
+    assert(h3_imm.status == 200 && (h3_imm.headers.get("cache-control") ! "") == imm)
+    let h3_swr = http.request("GET", "https://127.0.0.1:" + port + "/swr/embed.json", http.Options { verify_tls_cert: false, http3: true }) !!
+    assert(h3_swr.status == 200 && (h3_swr.headers.get("cache-control") ! "") == swr)
+}
+
+fn sec_test_handler(req: http.Request) http.Response {
+    let res = http.Response.text("ok:" + req.path)
+    if req.path == "/custom" : res.set_header("X-Frame-Options", "SAMEORIGIN")
+    return res
+}
+
+test "HTTP security_headers middleware: defaults, HSTS, CSP, Permissions-Policy, and handler overrides" {
+    let p1: u16 = 9902
+    let s1 = http.Server.new("127.0.0.1", p1, sec_test_handler)
+    s1.add_middleware(http.security_headers())
+    let r1 = co s1.start(1)
+    defer stop_http_test_server(s1, r1)
+    time.sleep_ms(60)
+
+    let d = http.request("GET", "http://127.0.0.1:" + p1 + "/") !!
+    assert(d.status == 200)
+    assert((d.headers.get("x-content-type-options") ! "") == "nosniff")
+    assert((d.headers.get("x-frame-options") ! "") == "DENY")
+    assert((d.headers.get("referrer-policy") ! "") == "strict-origin-when-cross-origin")
+    assert(!d.headers.has("strict-transport-security"))
+    assert(!d.headers.has("content-security-policy"))
+    assert(!d.headers.has("permissions-policy"))
+
+    // Handler-set X-Frame-Options is preserved
+    let custom = http.request("GET", "http://127.0.0.1:" + p1 + "/custom") !!
+    assert((custom.headers.get("x-frame-options") ! "") == "SAMEORIGIN")
+
+    // Full policy with HSTS + CSP + Permissions-Policy
+    let p2: u16 = 9903
+    let s2 = http.Server.new("127.0.0.1", p2, sec_test_handler)
+    s2.add_middleware(http.security_headers(http.SecurityHeaders {
+        hsts_max_age: 31536000
+        hsts_include_subdomains: true
+        hsts_preload: true
+        content_security_policy: "default-src 'self'"
+        permissions_policy: "geolocation=(), camera=()"
+    }))
+    let r2 = co s2.start(1)
+    defer stop_http_test_server(s2, r2)
+    time.sleep_ms(60)
+
+    let full = http.request("GET", "http://127.0.0.1:" + p2 + "/") !!
+    assert(full.status == 200)
+    assert((full.headers.get("strict-transport-security") ! "") == "max-age=31536000; includeSubDomains; preload")
+    assert((full.headers.get("content-security-policy") ! "") == "default-src 'self'")
+    assert((full.headers.get("permissions-policy") ! "") == "geolocation=(), camera=()")
+    assert((full.headers.get("x-content-type-options") ! "") == "nosniff")
+}
