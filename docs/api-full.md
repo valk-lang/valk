@@ -12417,6 +12417,8 @@ The kind of a WebSocket message.
 ## Functions for 'http'
 
 ```js
+// Returns middleware implementing Cross-Origin Resource Sharing (Fetch Standard) for `Server.add_middleware`.
++ fn cors(config: CorsConfig (.{})) atomic fn(Request, atomic fn(Request)(Response))(Response)
 // Connects and prepares a request without sending it; drive it with `progress`.
 + fn create_request(method: String, url: String, options: ?Options (null)) ClientRequest !HttpError
 // Sends a DELETE request; see `request`.
@@ -12435,6 +12437,8 @@ The kind of a WebSocket message.
 + fn head(url: String, options: ?Options (null)) ClientResponse !HttpError
 // Reads an HTTP date such as `Sun, 06 Nov 1994 08:49:37 GMT`.
 + fn parse_date(text: local &[u8]) DateTime !SyntaxError
+// Parses an RFC 7239 `Forwarded` header value into its ordered list of proxy hops.
++ fn parse_forwarded(value: local &[u8]) Array[ForwardedEntry]
 // Sends a PATCH request with `body`; see `post`.
 + fn patch(url: String, body: String, options: ?Options (null)) ClientResponse !HttpError
 // Sends a POST request with `body`; see `request`.
@@ -12443,9 +12447,20 @@ The kind of a WebSocket message.
 + fn put(url: String, body: String, options: ?Options (null)) ClientResponse !HttpError
 // Sends a request and returns the final response, following redirects.
 + fn request(method: String, url: String, options: ?Options (null)) ClientResponse !HttpError
+// Returns middleware for `Server.add_middleware` that applies browser security headers (HSTS, CSP, Permissions-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy) without overwriting headers a handler already set.
++ fn security_headers(config: SecurityHeaders (.{})) atomic fn(Request, atomic fn(Request)(Response))(Response)
 // Creates a `Server` with default settings for `handler` and runs it; see `Server.start` and `Server.handle`.
 + fn serve(host: String, port: u16, handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response), worker_count: uint (0)) void !HttpError
 ```
+
+### cors
+
+Returns middleware implementing Cross-Origin Resource Sharing (Fetch Standard) for
+`Server.add_middleware`.
+
+Handles `OPTIONS` preflight requests (`Origin` + `Access-Control-Request-Method`),
+sets `Access-Control-Allow-*` headers on allowed origins, and maintains `Vary: Origin`
+when not using a wildcard origin.
 
 ### create_request
 
@@ -12503,6 +12518,13 @@ Also accepts the two obsolete forms RFC 9110 asks recipients to read:
 `Sunday, 06-Nov-94 08:49:37 GMT` (a two-digit year below 69 is in the 2000s) and
 `Sun Nov  6 08:49:37 1994`. Throws `SyntaxError` for anything else.
 
+### parse_forwarded
+
+Parses an RFC 7239 `Forwarded` header value into its ordered list of proxy hops.
+
+Handles comma-separated hops, semicolon-separated `name=value` parameters (case-insensitive
+names), and quoted-string values with `\` escapes (such as IPv6 literals or host:port).
+
 ### patch
 
 Sends a PATCH request with `body`; see `post`.
@@ -12529,6 +12551,12 @@ connection, which is closed afterwards.
 let res = http.request("GET", "https://example.com/") ! panic("request failed")
 println(res.status)
 ```
+
+### security_headers
+
+Returns middleware for `Server.add_middleware` that applies browser security headers
+(HSTS, CSP, Permissions-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy)
+without overwriting headers a handler already set.
 
 ### serve
 
@@ -13166,6 +13194,56 @@ only. Its `secure` flag applies too, and `Cookie.new` sets it.
 Stores the cookies of `response`, which answered a request to `url`.
 
 ```js
+// Configuration for Cross-Origin Resource Sharing (CORS, Fetch Standard).
++ struct CorsConfig {
+    // Sets `Access-Control-Allow-Credentials: true` on allowed origins.
+    + allow_credentials: bool
+    // Allowed request headers for preflight responses (`Access-Control-Allow-Headers`). Leave empty to reflect the request's `Access-Control-Request-Headers`.
+    + allow_headers: Array[String]
+    // Allowed HTTP methods for preflight responses (`Access-Control-Allow-Methods`).
+    + allow_methods: Array[String]
+    // Allowed `Origin` values (e.g. `.{ "https://app.example.com" }`, or `.{ "*" }`). Note: `"*"` is never emitted when `allow_credentials` is true; list explicit origins instead.
+    + allow_origins: Array[String]
+    // Response headers exposed to browser scripts (`Access-Control-Expose-Headers`).
+    + expose_headers: Array[String]
+    // Preflight cache lifetime in seconds (`Access-Control-Max-Age`); `0` omits it.
+    + max_age: uint
+}
+```
+
+### CorsConfig
+
+Configuration for Cross-Origin Resource Sharing (CORS, Fetch Standard).
+
+Pass to `http.cors(config)` to create middleware for `Server.add_middleware`.
+
+#### allow_credentials
+
+Sets `Access-Control-Allow-Credentials: true` on allowed origins.
+
+#### allow_headers
+
+Allowed request headers for preflight responses (`Access-Control-Allow-Headers`).
+Leave empty to reflect the request's `Access-Control-Request-Headers`.
+
+#### allow_methods
+
+Allowed HTTP methods for preflight responses (`Access-Control-Allow-Methods`).
+
+#### allow_origins
+
+Allowed `Origin` values (e.g. `.{ "https://app.example.com" }`, or `.{ "*" }`).
+Note: `"*"` is never emitted when `allow_credentials` is true; list explicit origins instead.
+
+#### expose_headers
+
+Response headers exposed to browser scripts (`Access-Control-Expose-Headers`).
+
+#### max_age
+
+Preflight cache lifetime in seconds (`Access-Control-Max-Age`); `0` omits it.
+
+```js
 // Thrown by `Request.form` and `RequestView.form` when a form body is invalid or exceeds the field limit.
 + union FormParseError {
     too_many_fields
@@ -13183,6 +13261,40 @@ or exceeds the field limit.
 - `too_many_fields`: the body contains more fields or multipart parts than allowed.
 - `invalid`: the body could not be parsed for its `Content-Type` (for example a missing
   multipart boundary or invalid JSON).
+
+```js
+// One proxy hop parsed from an RFC 7239 `Forwarded` header.
++ struct ForwardedEntry {
+    // The `by` parameter (proxy interface identifier).
+    + by: ?String
+    // The `for` parameter (client or upstream node, e.g. `"192.0.2.60"` or `"[2001:db8::1]"`).
+    + for_node: ?String
+    // The `host` parameter (original `Host` header received by the proxy).
+    + host: ?String
+    // The `proto` parameter (e.g. `"https"` or `"http"`).
+    + proto: ?String
+}
+```
+
+### ForwardedEntry
+
+One proxy hop parsed from an RFC 7239 `Forwarded` header.
+
+#### by
+
+The `by` parameter (proxy interface identifier).
+
+#### for_node
+
+The `for` parameter (client or upstream node, e.g. `"192.0.2.60"` or `"[2001:db8::1]"`).
+
+#### host
+
+The `host` parameter (original `Host` header received by the proxy).
+
+#### proto
+
+The `proto` parameter (e.g. `"https"` or `"http"`).
 
 ```js
 // An HTTP/2 framing, HPACK or flow-control violation, found by the HTTP/2 server or client.
@@ -13417,6 +13529,8 @@ Thrown by `parse_http` when HTTP/1.x bytes are not a valid request or response.
     + http1: bool
     // Enables HTTP/2 on this listener (ALPN with TLS, h2c prior knowledge without TLS).
     + http2: bool
+    // Origins advertised in an HTTP/2 `ORIGIN` frame (RFC 8336) on TLS connections for connection coalescing; `null` omits the frame, and an empty array sends an empty `ORIGIN` frame.
+    + http2_origins: ?Array[String]
     // Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
     + http3: bool
     // The port this listener binds to.
@@ -13424,6 +13538,8 @@ Thrown by `parse_http` when HTTP/1.x bytes are not a valid request or response.
     // How often to check the TLS certificate and private key files on disk and reload them without dropping connections, in milliseconds; 0 disables automatic reloading.
     + tls_reload_interval_ms: uint
 
+    // Adds an additional TLS certificate selected by SNI for `hostname` on this listener.
+    + fn add_tls_cert(hostname: String, certificate_file: String, private_key_file: String) void !HttpError
     // Reloads this listener's TLS certificate and private key from disk without dropping active connections.
     + fn reload_tls() void !HttpError
     // Serves this listener over TLS with the given PEM certificate and private key files.
@@ -13458,6 +13574,12 @@ Enables HTTP/1.1 on this listener. Set to `false` with `http2 = true` for a clea
 
 Enables HTTP/2 on this listener (ALPN with TLS, h2c prior knowledge without TLS).
 
+#### http2_origins
+
+Origins advertised in an HTTP/2 `ORIGIN` frame (RFC 8336) on TLS connections for
+connection coalescing; `null` omits the frame, and an empty array sends an empty
+`ORIGIN` frame.
+
 #### http3
 
 Enables HTTP/3 over QUIC (UDP) on this listener's port; requires `tls`.
@@ -13470,6 +13592,13 @@ The port this listener binds to.
 
 How often to check the TLS certificate and private key files on disk and reload them
 without dropping connections, in milliseconds; 0 disables automatic reloading.
+
+#### add_tls_cert
+
+Adds an additional TLS certificate selected by SNI for `hostname` on this listener.
+
+Supports exact hostnames (`"api.example.com"`) and single-label wildcards
+(`"*.example.com"`), case-insensitively. Call after `tls` and before `Server.start`.
 
 #### reload_tls
 
@@ -13904,6 +14033,8 @@ Encodes `data` as JSON and sends the deferred response with `Content-Type: appli
     + fn files() Map[InMemoryFile]
     // Returns the form fields of the request body.
     + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
+    // Parses all RFC 7239 `Forwarded` header fields of this request into ordered hops.
+    + fn forwarded() Array[ForwardedEntry]
     // Returns the value of the first header called `name`, compared without case, like `headers().get(name)` but without parsing the other headers.
     + fn header(name: local &[u8]) String !LookupError
     // Returns the request headers, with names lowercased.
@@ -13991,6 +14122,10 @@ Throws `FormParseError` when the body exceeds `max_fields` fields/parts or is
 malformed for its `Content-Type`. Oversized urlencoded and multipart bodies are
 rejected before decoding individual fields.
 
+#### forwarded
+
+Parses all RFC 7239 `Forwarded` header fields of this request into ordered hops.
+
 #### header
 
 Returns the value of the first header called `name`, compared without case, like
@@ -14066,6 +14201,8 @@ wins. Throws `LookupError` when the query string has no such parameter.
     + fn files() Map[InMemoryFile]
     // Returns the form fields of the request body, like `Request.form`: throws `FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
     + fn form(max_fields: uint (HTTP_MAX_FORM_FIELDS)) Map[String] !FormParseError
+    // Parses all RFC 7239 `Forwarded` header fields of this request into ordered hops.
+    + fn forwarded() Array[ForwardedEntry]
     // Returns the value of the first header called `name` (case-insensitive).
     + fn header(name: local &[u8]) String !LookupError
     // Returns a zero-copy iterator over all headers of this request.
@@ -14152,6 +14289,10 @@ Returns the uploaded files of a `multipart/form-data` body, like `Request.files`
 Returns the form fields of the request body, like `Request.form`: throws
 `FormParseError` when the body exceeds `max_fields` fields/parts or is malformed.
 
+#### forwarded
+
+Parses all RFC 7239 `Forwarded` header fields of this request into ordered hops.
+
 #### header
 
 Returns the value of the first header called `name` (case-insensitive).
@@ -14220,6 +14361,8 @@ Copies the borrowed request data into an owned `Request` that may outlive the ha
     + fn clear_cookie(name: String, path: String ("/"), domain: ?String (null)) void
     // Creates a response with an empty body; also backs default construction.
     + static fn empty(code: u16 (200), headers: ?Headers (null)) Response
+    // Creates a Server-Sent Events response (`text/event-stream`) from structured `ServerEvent` values carrying `data`, optional `event` type, `id`, and `retry_ms`.
+    + static fn event_stream(channel: Channel[ServerEvent], headers: ?Headers (null)) Response
     // Creates a Server-Sent Events response (`text/event-stream`): each value received from `channel` is sent as one event, its lines as `data:` lines.
     + static fn events(channel: Channel[String], headers: ?Headers (null)) Response
     // Creates a response that sends the file at `path`.
@@ -14292,6 +14435,11 @@ cookie and this one sits next to it.
 #### empty
 
 Creates a response with an empty body; also backs default construction.
+
+#### event_stream
+
+Creates a Server-Sent Events response (`text/event-stream`) from structured
+`ServerEvent` values carrying `data`, optional `event` type, `id`, and `retry_ms`.
 
 #### events
 
@@ -14389,6 +14537,8 @@ Trailing headers sent after the response body over HTTP/2 and HTTP/3, created em
     + fn defer() PendingResponse
     // Responds with status `code`, `content_type` and `body`.
     + fn send(body: local &[u8], code: u16 (200), content_type: local &[u8] ("text/plain; charset=utf-8"), headers: ?Headers (null), trailers: ?Headers (null)) void
+    // Sends a `103 Early Hints` interim response (RFC 8297) before the final response.
+    + fn send_early_hints(headers: Headers) void
     // Responds with status `code` and the file at `path`; responds 404 when it cannot be opened.
     + fn send_file(path: String, code: u16 (200), filename: ?String (null), headers: ?Headers (null)) void
     // Encodes `data` as JSON and sends it with `Content-Type: application/json`.
@@ -14444,6 +14594,14 @@ responses have no `Content-Length`.
 
 `trailers` are sent after the body over HTTP/2 and HTTP/3, like the trailers of a
 `Response`; an HTTP/1.1 response leaves them out.
+
+#### send_early_hints
+
+Sends a `103 Early Hints` interim response (RFC 8297) before the final response.
+
+Flushes immediately over HTTP/1.1, HTTP/2, and HTTP/3 so clients can start preloading
+resources (e.g. `Link: </app.css>; rel=preload; as=style`) while the handler builds the
+final response. Ignored for HTTP/1.0 clients or after a final/deferred response starts.
 
 #### send_file
 
@@ -14623,6 +14781,68 @@ Throws `missing` when no route matches. `path` must not contain the query string
 Creates an empty router; also backs `Router[T]{}` and default construction.
 
 ```js
+// Configuration for `http.security_headers` middleware.
++ struct SecurityHeaders {
+    // `Content-Security-Policy` header value; `""` omits it.
+    + content_security_policy: String
+    // Appends `; includeSubDomains` to `Strict-Transport-Security`.
+    + hsts_include_subdomains: bool
+    // `Strict-Transport-Security` max-age in seconds (RFC 6797); `0` omits HSTS.
+    + hsts_max_age: uint
+    // Appends `; preload` to `Strict-Transport-Security`.
+    + hsts_preload: bool
+    // `Permissions-Policy` header value; `""` omits it.
+    + permissions_policy: String
+    // `Referrer-Policy` header value; `""` omits it.
+    + referrer_policy: String
+    // `X-Content-Type-Options` header value; `""` omits it.
+    + x_content_type_options: String
+    // `X-Frame-Options` header value (RFC 7034, e.g. `"DENY"` or `"SAMEORIGIN"`); `""` omits it.
+    + x_frame_options: String
+}
+```
+
+### SecurityHeaders
+
+Configuration for `http.security_headers` middleware.
+
+Defaults set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+`Referrer-Policy: strict-origin-when-cross-origin`. Set any string field to `""` to omit it.
+HSTS (`Strict-Transport-Security`, RFC 6797) is opt-in via `hsts_max_age > 0`.
+
+#### content_security_policy
+
+`Content-Security-Policy` header value; `""` omits it.
+
+#### hsts_include_subdomains
+
+Appends `; includeSubDomains` to `Strict-Transport-Security`.
+
+#### hsts_max_age
+
+`Strict-Transport-Security` max-age in seconds (RFC 6797); `0` omits HSTS.
+
+#### hsts_preload
+
+Appends `; preload` to `Strict-Transport-Security`.
+
+#### permissions_policy
+
+`Permissions-Policy` header value; `""` omits it.
+
+#### referrer_policy
+
+`Referrer-Policy` header value; `""` omits it.
+
+#### x_content_type_options
+
+`X-Content-Type-Options` header value; `""` omits it.
+
+#### x_frame_options
+
+`X-Frame-Options` header value (RFC 7034, e.g. `"DENY"` or `"SAMEORIGIN"`); `""` omits it.
+
+```js
 // A multi-threaded HTTP/1.1 server, with optional TLS, HTTP/2 and HTTP/3.
 + class Server {
     // The `Alt-Svc` header advertised on TCP (HTTP/1.1 and HTTP/2) responses.
@@ -14643,6 +14863,8 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     ~ host: String
     // Enables HTTP/2: negotiated through ALPN with HTTP/1.1 as fallback when `tls` is configured, or cleartext HTTP/2 (`h2c` prior knowledge) with HTTP/1.1 as fallback without `tls`.
     + http2: bool
+    // Origins advertised in an HTTP/2 `ORIGIN` frame (RFC 8336) on TLS connections for connection coalescing; `null` omits the frame, and an empty array sends an empty `ORIGIN` frame.
+    + http2_origins: ?Array[String]
     // Enables HTTP/3 over QUIC (UDP) on the same port alongside the TCP listener.
     + http3: bool
     // How long a connection may wait for the next request, in milliseconds. Defaults to 75 seconds: an idle connection costs little, and a client that comes back within a minute keeps its connection.
@@ -14687,7 +14909,9 @@ Creates an empty router; also backs `Router[T]{}` and default construction.
     // Wraps the handler in `middleware`, which runs for every request that reaches the handler.
     + fn add_middleware(middleware: atomic fn(Request, atomic fn(Request)(Response))(Response)) void
     // Serves files from the directory `dir` under `route_prefix` before a request reaches the handler.
-    + fn add_static_dir(route_prefix: String, dir: String, index: ?String (null)) void !io:IoError
+    + fn add_static_dir(route_prefix: String, dir: String, index: ?String (null), cache_control: ?String (null)) void !io:IoError
+    // Adds an additional TLS certificate selected by SNI for `hostname` on the primary listener.
+    + fn add_tls_cert(hostname: String, certificate_file: String, private_key_file: String) void !HttpError
     // Sets the handler that answers each request: a regular handler that gets a `Request` and returns a `Response`, or a direct handler that gets a `&RequestView` and answers through a `ResponseWriter`.
     + fn handle(handler: atomic fn(&RequestView, ResponseWriter)() | atomic fn(Request)(Response)) void
     // Creates a server for `host` and `port`; nothing is opened until `start`.
@@ -14777,6 +15001,12 @@ The address the server listens on.
 Enables HTTP/2: negotiated through ALPN with HTTP/1.1 as fallback when `tls` is
 configured, or cleartext HTTP/2 (`h2c` prior knowledge) with HTTP/1.1 as fallback
 without `tls`.
+
+#### http2_origins
+
+Origins advertised in an HTTP/2 `ORIGIN` frame (RFC 8336) on TLS connections for
+connection coalescing; `null` omits the frame, and an empty array sends an empty
+`ORIGIN` frame.
 
 #### http3
 
@@ -14932,7 +15162,17 @@ directories (redirecting `/docs` to `/docs/` with 301 first so relative links re
 inside the directory).
 
 Files are sent like `Response.file`: with `ETag` and `Last-Modified`, 304 for a
-current copy and 206 for a `Range`.
+current copy and 206 for a `Range`. Pass `cache_control` (such as
+`"public, max-age=31536000, immutable"` or `"public, max-age=60, stale-while-revalidate=300"`)
+to emit a `Cache-Control` header on served files.
+
+#### add_tls_cert
+
+Adds an additional TLS certificate selected by SNI for `hostname` on the primary listener.
+
+Supports exact hostnames (`"api.example.com"`) and single-label wildcards
+(`"*.example.com"`), case-insensitively. Applies to HTTP/1.1, HTTP/2, and HTTP/3.
+Call after `tls` and before `start`.
 
 #### handle
 
@@ -15016,6 +15256,40 @@ With `required` a client without a valid certificate cannot connect; without it 
 client may send none. A handler finds the certificate in `Request.client_subject` and
 `Request.client_certificate_sha256`. Throws `init` before `tls`, and `ssl` when the file
 cannot be read.
+
+```js
+// One structured Server-Sent Event (`text/event-stream`) sent through `Response.event_stream`.
++ class ServerEvent {
+    // Event payload; each line is emitted as a `data:` field.
+    + data: String
+    // Optional event type (`event:` field), matched by `EventSource.addEventListener`.
+    + event: ?String
+    // Optional event ID (`id:` field), sent back by clients in `Last-Event-ID`.
+    + id: ?String
+    // Optional client reconnection delay in milliseconds (`retry:` field); `0` omits it.
+    + retry_ms: uint
+}
+```
+
+### ServerEvent
+
+One structured Server-Sent Event (`text/event-stream`) sent through `Response.event_stream`.
+
+#### data
+
+Event payload; each line is emitted as a `data:` field.
+
+#### event
+
+Optional event type (`event:` field), matched by `EventSource.addEventListener`.
+
+#### id
+
+Optional event ID (`id:` field), sent back by clients in `Last-Event-ID`.
+
+#### retry_ms
+
+Optional client reconnection delay in milliseconds (`retry:` field); `0` omits it.
 
 ```js
 // A WebSocket connection (RFC 6455), on the server or the client side.
@@ -18802,6 +19076,8 @@ and `write`.
     // The OpenSSL `SSL_CTX` handle.
     ~ ctx: SSL_CTX
 
+    // Registers `context` for TLS Server Name Indication (SNI) matching `hostname`.
+    + fn add_sni(hostname: String, context: atomic SslServerContext) void !NetError
     // Returns a new server session using `context`, for one connection.
     + static fn connection(context: atomic SslServerContext) Ssl
     // Loads the PEM `certificate_file` and `private_key_file` and checks that they match.
@@ -18821,6 +19097,13 @@ The OpenSSL context is freed when the object is collected.
 #### ctx
 
 The OpenSSL `SSL_CTX` handle.
+
+#### add_sni
+
+Registers `context` for TLS Server Name Indication (SNI) matching `hostname`.
+
+Supports exact hostnames (`"api.example.com"`) and single-label wildcards
+(`"*.example.com"`), matched case-insensitively. Call before serving connections.
 
 #### connection
 
