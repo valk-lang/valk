@@ -348,6 +348,15 @@ fn tls_stamp_same(a: TlsFileStamp, b: TlsFileStamp) bool {
     return a.valid && b.valid && a.size == b.size && a.modified_time == b.modified_time && a.changed_time == b.changed_time && a.inode == b.inode
 }
 
+class TlsSniEntry {
+    hostname: String
+    cert_file: String
+    key_file: String
+    cert_stamp: TlsFileStamp (.{})
+    key_stamp: TlsFileStamp (.{})
+    context: ?atomic net.SslServerContext (null)
+}
+
 class TlsReloadState {
     cert_file: String
     key_file: String
@@ -359,6 +368,7 @@ class TlsReloadState {
     http2: bool
     cert_stamp: TlsFileStamp
     key_stamp: TlsFileStamp
+    sni_certs: Array[TlsSniEntry] (.new(0))
 }
 
 class ServerListenerData {
@@ -388,6 +398,11 @@ fn reload_listener_tls(listener: atomic ServerListenerData, only_if_changed: boo
     let http2 = false
     let prev_cert = TlsFileStamp {}
     let prev_key = TlsFileStamp {}
+    let sni_hosts = Array[String].new(0)
+    let sni_certs = Array[String].new(0)
+    let sni_keys = Array[String].new(0)
+    let prev_sni_certs = Array[TlsFileStamp].new(0)
+    let prev_sni_keys = Array[TlsFileStamp].new(0)
     lock state_lock as s {
         cert_file = s.cert_file
         key_file = s.key_file
@@ -399,14 +414,32 @@ fn reload_listener_tls(listener: atomic ServerListenerData, only_if_changed: boo
         http2 = s.http2
         prev_cert = s.cert_stamp
         prev_key = s.key_stamp
+        each s.sni_certs as entry {
+            sni_hosts.append(entry.hostname)
+            sni_certs.append(entry.cert_file)
+            sni_keys.append(entry.key_file)
+            prev_sni_certs.append(entry.cert_stamp)
+            prev_sni_keys.append(entry.key_stamp)
+        }
     }
 
     // Stat before reading so a rename arriving mid-load triggers one more check rather than being missed
     let next_cert = tls_file_stamp(cert_file)
     let next_key = tls_file_stamp(key_file)
+    let next_sni_certs = Array[TlsFileStamp].new(sni_hosts.length)
+    let next_sni_keys = Array[TlsFileStamp].new(sni_hosts.length)
+    let any_changed = !tls_stamp_same(prev_cert, next_cert) || !tls_stamp_same(prev_key, next_key)
+    let all_valid = next_cert.valid && next_key.valid
+    each sni_hosts as _, si {
+        let sc = tls_file_stamp(sni_certs[si])
+        let sk = tls_file_stamp(sni_keys[si])
+        next_sni_certs.append(sc)
+        next_sni_keys.append(sk)
+        if !sc.valid || !sk.valid : all_valid = false
+        if !tls_stamp_same(prev_sni_certs[si], sc) || !tls_stamp_same(prev_sni_keys[si], sk) : any_changed = true
+    }
     if only_if_changed {
-        if !next_cert.valid || !next_key.valid : return false
-        if tls_stamp_same(prev_cert, next_cert) && tls_stamp_same(prev_key, next_key) : return false
+        if !all_valid || !any_changed : return false
     }
 
     let ctx = net.SslServerContext.new(cert_file, key_file, min_version, cipher_list, cipher_suites) !>
@@ -414,11 +447,25 @@ fn reload_listener_tls(listener: atomic ServerListenerData, only_if_changed: boo
     if http2 {
         @unsafe : net.SSL_CTX_set_alpn_select_cb(ctx.ctx, h2_alpn_select, null)
     }
+    each sni_hosts as host, si {
+        let child = net.SslServerContext.new(sni_certs[si], sni_keys[si], min_version, cipher_list, cipher_suites) !>
+        if isset(client_ca_file) : child.set_client_ca(client_ca_file, client_ca_required) !>
+        if http2 {
+            @unsafe : net.SSL_CTX_set_alpn_select_cb(child.ctx, h2_alpn_select, null)
+        }
+        ctx.add_sni(host, child) !>
+    }
 
     lock state_lock as s {
         listener.tls_context = ctx
         s.cert_stamp = next_cert
         s.key_stamp = next_key
+        each s.sni_certs as entry, si {
+            if si < next_sni_certs.length {
+                entry.cert_stamp = next_sni_certs[si]
+                entry.key_stamp = next_sni_keys[si]
+            }
+        }
     }
     return true
 }
@@ -496,6 +543,7 @@ class TlsConfig {
     client_ca_required: bool (true)
     cert_stamp: TlsFileStamp (.{})
     key_stamp: TlsFileStamp (.{})
+    sni_certs: Array[TlsSniEntry] (.new(0))
 
     fn configure(
         certificate_file: String,
@@ -520,11 +568,40 @@ class TlsConfig {
         this.cipher_suites = cipher_suites
         this.cert_stamp = cert_stamp
         this.key_stamp = key_stamp
+        this.sni_certs.clear()
+    }
+
+    fn add_cert(hostname: String, certificate_file: String, private_key_file: String) !HttpError {
+        let context = this.context ?? throw .net(.init)
+        let cert_stamp = tls_file_stamp(certificate_file)
+        let key_stamp = tls_file_stamp(private_key_file)
+        let child = net.SslServerContext.new(
+            certificate_file,
+            private_key_file,
+            this.min_version,
+            this.cipher_list,
+            this.cipher_suites
+        ) !>
+        let ca = this.client_ca_file
+        if isset(ca) : child.set_client_ca(ca, this.client_ca_required) !>
+        context.add_sni(hostname, child) !>
+        this.sni_certs.append(TlsSniEntry {
+            hostname: hostname
+            cert_file: certificate_file
+            key_file: private_key_file
+            cert_stamp: cert_stamp
+            key_stamp: key_stamp
+            context: child
+        })
     }
 
     fn set_client_ca(ca_file: String, required: bool) !HttpError {
         let context = this.context ?? throw .net(.init)
         context.set_client_ca(ca_file, required) !>
+        each this.sni_certs as entry {
+            let child = entry.context
+            if isset(child) : child.set_client_ca(ca_file, required) !>
+        }
         this.client_ca_file = ca_file
         this.client_ca_required = required
     }
@@ -546,9 +623,32 @@ class TlsConfig {
         ) !>
         let ca = this.client_ca_file
         if isset(ca) : ctx.set_client_ca(ca, this.client_ca_required) !>
+        let reloaded_sni = Array[TlsSniEntry].new(this.sni_certs.length)
+        each this.sni_certs as entry {
+            let sc = tls_file_stamp(entry.cert_file)
+            let sk = tls_file_stamp(entry.key_file)
+            let child = net.SslServerContext.new(
+                entry.cert_file,
+                entry.key_file,
+                this.min_version,
+                this.cipher_list,
+                this.cipher_suites
+            ) !>
+            if isset(ca) : child.set_client_ca(ca, this.client_ca_required) !>
+            ctx.add_sni(entry.hostname, child) !>
+            reloaded_sni.append(TlsSniEntry {
+                hostname: entry.hostname
+                cert_file: entry.cert_file
+                key_file: entry.key_file
+                cert_stamp: sc
+                key_stamp: sk
+                context: child
+            })
+        }
         this.context = ctx
         this.cert_stamp = cert_stamp
         this.key_stamp = key_stamp
+        this.sni_certs = reloaded_sni
     }
 }
 
@@ -556,6 +656,11 @@ fn bind_h3_listeners(tls_cfg: TlsConfig, host: String, bound_port: u16, reuse_po
     let quic_ctx = net.QuicServerContext.new(tls_cfg.cert_file, tls_cfg.key_file, tls_cfg.cipher_suites) !>
     let ca = tls_cfg.client_ca_file
     if isset(ca) : quic_ctx.set_client_ca(ca, tls_cfg.client_ca_required) !>
+    each tls_cfg.sni_certs as entry {
+        let child_qctx = net.QuicServerContext.new(entry.cert_file, entry.key_file, tls_cfg.cipher_suites) !>
+        if isset(ca) : child_qctx.set_client_ca(ca, tls_cfg.client_ca_required) !>
+        quic_ctx.add_sni(entry.hostname, child_qctx) !>
+    }
     let first_ql = net.QuicListener.new(quic_ctx, host, bound_port, 5000, reuse_port) !>
     let head: atomic ServerQuicLink = .{ listener: first_ql, next: null }
     #if OS == "linux" || OS == "macos"
@@ -586,6 +691,12 @@ fn bind_listener(
     let tls_context = tls_cfg.context
     if http2 && isset(tls_context) {
         @unsafe : net.SSL_CTX_set_alpn_select_cb(tls_context.ctx, h2_alpn_select, null)
+        each tls_cfg.sni_certs as entry {
+            let child = entry.context
+            if isset(child) {
+                @unsafe : net.SSL_CTX_set_alpn_select_cb(child.ctx, h2_alpn_select, null)
+            }
+        }
     }
     if http3 && !isset(tls_context) : throw .net(.init)
 
@@ -630,6 +741,16 @@ fn bind_listener(
 
     let tls_reload: ?atomic core.Lock[TlsReloadState] = null
     if isset(tls_context) && tls_cfg.cert_file.bytes > 0 && tls_cfg.key_file.bytes > 0 {
+        let reload_sni = Array[TlsSniEntry].new(tls_cfg.sni_certs.length)
+        each tls_cfg.sni_certs as entry {
+            reload_sni.append(TlsSniEntry {
+                hostname: entry.hostname
+                cert_file: entry.cert_file
+                key_file: entry.key_file
+                cert_stamp: entry.cert_stamp
+                key_stamp: entry.key_stamp
+            })
+        }
         let state = TlsReloadState {
             cert_file: tls_cfg.cert_file
             key_file: tls_cfg.key_file
@@ -641,6 +762,7 @@ fn bind_listener(
             http2: http2
             cert_stamp: tls_cfg.cert_stamp
             key_stamp: tls_cfg.key_stamp
+            sni_certs: reload_sni
         }
         tls_reload = core.Lock[TlsReloadState].new(state) ! {
             socket.close() ! core.cleanup_warning("Failed to close HTTP listener", __FILE__, __LINE__)
@@ -883,6 +1005,14 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         this.tls_cfg.configure(certificate_file, private_key_file, min_version, cipher_list, cipher_suites) !>
     }
 
+    /// Adds an additional TLS certificate selected by SNI for `hostname` on this listener.
+    ///
+    /// Supports exact hostnames (`"api.example.com"`) and single-label wildcards
+    /// (`"*.example.com"`), case-insensitively. Call after `tls` and before `Server.start`.
+    + fn add_tls_cert(hostname: String, certificate_file: String, private_key_file: String) !HttpError {
+        this.tls_cfg.add_cert(hostname, certificate_file, private_key_file) !>
+    }
+
     /// Asks clients on this listener for a certificate leading to a CA in `ca_file` (mTLS).
     + fn tls_client_ca(ca_file: String, required: bool (true)) !HttpError {
         this.tls_cfg.set_client_ca(ca_file, required) !>
@@ -1113,6 +1243,15 @@ fn server_wrap(middleware: atomic fn(Request, RequestHandler)(Response), next: R
         cipher_suites: ?String (null)
     ) !HttpError {
         this.tls_cfg.configure(certificate_file, private_key_file, min_version, cipher_list, cipher_suites) !>
+    }
+
+    /// Adds an additional TLS certificate selected by SNI for `hostname` on the primary listener.
+    ///
+    /// Supports exact hostnames (`"api.example.com"`) and single-label wildcards
+    /// (`"*.example.com"`), case-insensitively. Applies to HTTP/1.1, HTTP/2, and HTTP/3.
+    /// Call after `tls` and before `start`.
+    + fn add_tls_cert(hostname: String, certificate_file: String, private_key_file: String) !HttpError {
+        this.tls_cfg.add_cert(hostname, certificate_file, private_key_file) !>
     }
 
     /// Asks every client for a certificate that leads to a CA in the PEM file `ca_file`

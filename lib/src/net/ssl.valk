@@ -75,6 +75,171 @@ fn get_default_client_ctx(quic: bool) SSL_CTX {
     tls_1_3 (TLS1_3_VERSION)
 }
 
+struct SniEntry {
+    name: ptr
+    len: uint
+    wildcard: bool
+    ctx: SSL_CTX
+}
+
+struct SniTable {
+    entries: ?ptr (null)
+    count: uint (0)
+    cap: uint (0)
+}
+
+fn sni_normalize_pattern(host: String) (String, bool) !NetError {
+    if host.bytes == 0 || has_nul_byte(host) : throw .ssl
+    let end = host.bytes
+    if end > 1 && host[end - 1] == '.' : end--
+    if end == 0 || end > 255 : throw .ssl
+    let wildcard = false
+    let start: uint = 0
+    if end >= 2 && host[0] == '*' && host[1] == '.' {
+        wildcard = true
+        // Keep the leading '.' (e.g. ".example.com") for single-label suffix matching
+        start = 1
+        if end - start < 2 : throw .ssl
+    }
+    let out = ByteBuffer.new(end - start)
+    let prev_dot = false
+    let i = start
+    while i < end {
+        let b = host[i]
+        if b == '*' || b <= 0x20 || b >= 0x7f : throw .ssl
+        if b == '.' {
+            if i == start && !wildcard : throw .ssl
+            if prev_dot : throw .ssl
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        if b >= 'A' && b <= 'Z' : b = b + 32
+        out.write_byte(b)
+        i++
+    }
+    if prev_dot : throw .ssl
+    return (out.into_string(), wildcard)
+}
+
+fn sni_table_new() *SniTable {
+    let t = mem.alloc(size_of(SniTable)).@cast(*SniTable)
+    t.entries = null
+    t.count = 0
+    t.cap = 0
+    return t
+}
+
+fn sni_table_add(table: *SniTable, pattern: String, wildcard: bool, ctx: SSL_CTX) {
+    @unsafe {
+        let count = table.count
+        let entries_ptr = table.entries
+        if isset(entries_ptr) {
+            let i: uint = 0
+            while i < count {
+                let e = entries_ptr.@offset(i * size_of(SniEntry)).@cast(*SniEntry)
+                if e.wildcard == wildcard && e.len == pattern.bytes && mem.equals_bytes(e.name, pattern.data, e.len) {
+                    SSL_CTX_up_ref(ctx)
+                    SSL_CTX_free(e.ctx)
+                    e.ctx = ctx
+                    return
+                }
+                i++
+            }
+        }
+        if count == table.cap {
+            let new_cap = table.cap == 0 ? 4 : table.cap * 2
+            let next = mem.alloc(new_cap * size_of(SniEntry))
+            if isset(entries_ptr) {
+                mem.copy_bytes(entries_ptr, next, count * size_of(SniEntry))
+                mem.free(entries_ptr)
+            }
+            table.entries = next
+            table.cap = new_cap
+            entries_ptr = next
+        }
+        let name_copy = mem.alloc(pattern.bytes)
+        mem.copy_bytes(pattern.data, name_copy, pattern.bytes)
+        let slot = (entries_ptr ?? panic("sni table missing")).@offset(count * size_of(SniEntry)).@cast(*SniEntry)
+        SSL_CTX_up_ref(ctx)
+        slot.name = name_copy
+        slot.len = pattern.bytes
+        slot.wildcard = wildcard
+        slot.ctx = ctx
+        table.count = count + 1
+    }
+}
+
+fn sni_table_free(table: ?*SniTable) {
+    if !isset(table) : return
+    @unsafe {
+        let entries_ptr = table.entries
+        if isset(entries_ptr) {
+            let i: uint = 0
+            while i < table.count {
+                let e = entries_ptr.@offset(i * size_of(SniEntry)).@cast(*SniEntry)
+                SSL_CTX_free(e.ctx)
+                mem.free(e.name)
+                i++
+            }
+            mem.free(entries_ptr)
+        }
+        mem.free(table.@cast(ptr))
+    }
+}
+
+fn sni_select_cb(ssl: OSSL, ad: *i32, arg: ?ptr) i32 $entrance {
+    let table_raw = arg ?? return SSL_TLSEXT_ERR_NOACK
+    @unsafe {
+        let raw = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) ?? return SSL_TLSEXT_ERR_NOACK
+        let raw_ptr = raw.@cast(ptr)
+        let lower: [u8 x 256] = .{ 0... }
+        let len: uint = 0
+        while len < 256 {
+            let b = @ptrv(raw_ptr, u8, len)
+            if b == 0 : break
+            if b >= 'A' && b <= 'Z' : b = b + 32
+            lower[len] = b
+            len++
+        }
+        if len == 0 || len == 256 : return SSL_TLSEXT_ERR_NOACK
+        if len > 1 && lower[len - 1] == '.' : len--
+        let table = table_raw.@cast(*SniTable)
+        let entries_ptr = table.entries ?? return SSL_TLSEXT_ERR_NOACK
+        let count = table.count
+        let lower_ptr = @ref(lower).@cast(ptr)
+
+        // Exact match first
+        let i: uint = 0
+        while i < count {
+            let e = entries_ptr.@offset(i * size_of(SniEntry)).@cast(*SniEntry)
+            if !e.wildcard && e.len == len && mem.equals_bytes(e.name, lower_ptr, len) {
+                SSL_set_SSL_CTX(ssl, e.ctx)
+                return SSL_TLSEXT_ERR_OK
+            }
+            i++
+        }
+
+        // Single-label wildcard match (e.g. foo.example.com -> .example.com)
+        let dot: uint = 0
+        while dot < len && lower[dot] != '.' : dot++
+        if dot > 0 && dot + 1 < len {
+            let suf_len = len - dot
+            let suf_ptr = lower_ptr.@offset(dot)
+            i = 0
+            while i < count {
+                let e = entries_ptr.@offset(i * size_of(SniEntry)).@cast(*SniEntry)
+                if e.wildcard && e.len == suf_len && mem.equals_bytes(e.name, suf_ptr, suf_len) {
+                    SSL_set_SSL_CTX(ssl, e.ctx)
+                    return SSL_TLSEXT_ERR_OK
+                }
+                i++
+            }
+        }
+    }
+    return SSL_TLSEXT_ERR_NOACK
+}
+
 /// Server-side TLS settings (certificate, key, versions, ciphers) shared by all connections.
 ///
 /// Share one context and call `TcpConnection.ssl_accept` with it for each accepted connection.
@@ -82,6 +247,7 @@ fn get_default_client_ctx(quic: bool) SSL_CTX {
 + class SslServerContext {
     /// The OpenSSL `SSL_CTX` handle.
     ~ ctx: SSL_CTX
+    - sni_table_addr: uint (0)
 
     /// Loads the PEM `certificate_file` and `private_key_file` and checks that they match.
     ///
@@ -148,6 +314,27 @@ fn get_default_client_ctx(quic: bool) SSL_CTX {
         @unsafe : ssl_ctx_set_client_ca(this.ctx, ca_file, required) !>
     }
 
+    /// Registers `context` for TLS Server Name Indication (SNI) matching `hostname`.
+    ///
+    /// Supports exact hostnames (`"api.example.com"`) and single-label wildcards
+    /// (`"*.example.com"`), matched case-insensitively. Call before serving connections.
+    + fn add_sni(hostname: String, context: atomic SslServerContext) !NetError {
+        let pattern, wildcard = sni_normalize_pattern(hostname) !>
+        let addr = atomic_load(this.sni_table_addr)
+        let table: *SniTable = @undefined
+        if addr == 0 {
+            table = sni_table_new()
+            atomic_store(this.sni_table_addr, table.@cast(uint))
+            @unsafe {
+                SSL_CTX_callback_ctrl(this.ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, sni_select_cb)
+                SSL_CTX_ctrl(this.ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, table.@cast(ptr))
+            }
+        } else {
+            table = addr.@cast(*SniTable)
+        }
+        @unsafe : sni_table_add(table, pattern, wildcard, context.ctx)
+    }
+
     /// Returns a new server session using `context`, for one connection.
     ///
     /// The session keeps `context` alive. `TcpConnection.ssl_accept` calls this for you.
@@ -163,6 +350,11 @@ fn get_default_client_ctx(quic: bool) SSL_CTX {
 
     fn _on_free() {
         @unsafe : SSL_CTX_free(this.ctx)
+        let addr = atomic_load(this.sni_table_addr)
+        if addr != 0 {
+            sni_table_free(addr.@cast(*SniTable))
+            atomic_store(this.sni_table_addr, 0)
+        }
     }
 }
 

@@ -1,0 +1,282 @@
+@ignore_access
+use valk.http
+use valk.net
+use valk.time
+
+fn sni_second_cert_path() String {
+    return __DIR__ + "/../assets/tls-client-cert.pem"
+}
+
+fn sni_second_key_path() String {
+    return __DIR__ + "/../assets/tls-client-key.pem"
+}
+
+fn sni_second_cert_sha256() String {
+    return "b4580d34c4fc1330f955c0f87f6ce02e81e6c74ea03788046016f073b8b86025"
+}
+
+fn sni_tcp_probe(port: u16, host: ?String, alpn: ?Array[String] (null)) (String, ?String) {
+    let con = net.tcp_client("127.0.0.1", port) ! panic("SNI TCP connect failed")
+    defer con.close() _
+    let ssl = net.Ssl.new()
+    ssl.set_verify(false)
+    if isset(host) : ssl.set_host(host) ! panic("set_host failed")
+    if isset(alpn) : ssl.set_alpn(alpn) ! panic("set_alpn failed")
+    con.ssl_connect(ssl, 3000) ! panic("SNI TCP handshake failed")
+    let sha = ssl.peer_certificate_sha256() ! panic("peer_certificate_sha256 failed")
+    let proto = ssl.selected_alpn()
+    return (sha, proto)
+}
+
+fn sni_quic_probe(port: u16, host: ?String) String {
+    let ssl = net.Ssl.new_quic()
+    ssl.set_verify(false)
+    ssl.set_alpn(.{ "h3" }) ! panic("set_alpn h3 failed")
+    if isset(host) : ssl.set_host(host) ! panic("quic set_host failed")
+    let qc = net.QuicClient.connect("127.0.0.1", port, ssl, 3000) ! panic("SNI QUIC connect failed")
+    defer qc.close()
+    return ssl.peer_certificate_sha256() ! panic("quic peer_certificate_sha256 failed")
+}
+
+fn early_hints_direct_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    if req.path.equals("/single") {
+        let hints = http.Headers.new()
+        hints.set("Link", "</app.css>; rel=preload; as=style")
+        hints.set("Content-Length", "999")
+        hints.set("Transfer-Encoding", "chunked")
+        res.send_early_hints(hints)
+        res.send("ok-single", 200, "text/plain")
+        // Calling after final response must be a no-op
+        res.send_early_hints(hints)
+        return
+    }
+    if req.path.equals("/multi") {
+        let h1 = http.Headers.new()
+        h1.set("Link", "</a.css>; rel=preload; as=style")
+        res.send_early_hints(h1)
+        let h2 = http.Headers.new()
+        h2.set("Link", "</b.js>; rel=preload; as=script")
+        res.send_early_hints(h2)
+        res.send("ok-multi", 200, "text/plain")
+        return
+    }
+    res.send("plain", 200, "text/plain")
+}
+
+test "TLS SNI: pattern validation rejects malformed hostnames" {
+    let ctx = net.SslServerContext.new(tls_cert_path(), tls_key_path()) !!
+    let child = net.SslServerContext.new(sni_second_cert_path(), sni_second_key_path()) !!
+    let invalid = Array[String]{
+        "",
+        "*",
+        "*.",
+        "*.*.example.com",
+        "a*.example.com",
+        ".example.com",
+        "bad..example.com",
+        "bad host.com",
+    }
+    each invalid as bad {
+        let failed = false
+        ctx.add_sni(bad, child) ! { failed = true }
+        assert(failed)
+    }
+    ctx.add_sni("API.Example.Test.", child) !!
+    ctx.add_sni("*.Wild.Test", child) !!
+}
+
+test "TLS SNI: multi-domain certs on HTTP/1.1, HTTP/2 ALPN, HTTP/3 QUIC, and hot reload" {
+    let port: u16 = 9891
+    let srv = http.Server.new("127.0.0.1", port, https_test_handler)
+    // Calling add_tls_cert before tls() must fail with init error
+    let before_tls_failed = false
+    srv.add_tls_cert("api.example.test", sni_second_cert_path(), sni_second_key_path()) ! {
+        before_tls_failed = true
+    }
+    assert(before_tls_failed)
+
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.add_tls_cert("api.example.test", sni_second_cert_path(), sni_second_key_path()) !!
+    srv.add_tls_cert("*.wild.test", sni_second_cert_path(), sni_second_key_path()) !!
+    srv.http2 = true
+    srv.http3 = true
+
+    let running = co srv.start(1)
+    defer stop_http_test_server(srv, running)
+    time.sleep_ms(120)
+
+    let default_sha = tls_cert_sha256()
+    let second_sha = sni_second_cert_sha256()
+
+    // Unmatched host and missing SNI receive default cert
+    let sha_none, alpn_none = sni_tcp_probe(port, null, .{ "h2", "http/1.1" })
+    assert(sha_none == default_sha)
+    assert(alpn_none == "h2")
+
+    let sha_other, _ = sni_tcp_probe(port, "other.example.test", .{ "http/1.1" })
+    assert(sha_other == default_sha)
+
+    // Exact match (case-insensitive + trailing dot) selects SNI cert and negotiates h2
+    let sha_exact, alpn_exact = sni_tcp_probe(port, "API.Example.Test", .{ "h2", "http/1.1" })
+    assert(sha_exact == second_sha)
+    assert(alpn_exact == "h2")
+
+    let sha_dot, _ = sni_tcp_probe(port, "api.example.test.", .{ "http/1.1" })
+    assert(sha_dot == second_sha)
+
+    // Single-label wildcard matches sub.wild.test, not apex or multi-label subdomain
+    let sha_wild, alpn_wild = sni_tcp_probe(port, "sub.wild.test", .{ "h2", "http/1.1" })
+    assert(sha_wild == second_sha)
+    assert(alpn_wild == "h2")
+
+    let sha_apex, _ = sni_tcp_probe(port, "wild.test", .{ "http/1.1" })
+    assert(sha_apex == default_sha)
+
+    let sha_deep, _ = sni_tcp_probe(port, "a.b.wild.test", .{ "http/1.1" })
+    assert(sha_deep == default_sha)
+
+    // HTTP/3 (QUIC) selects SNI cert too
+    let q_default = sni_quic_probe(port, "other.example.test")
+    assert(q_default == default_sha)
+
+    let q_exact = sni_quic_probe(port, "api.example.test")
+    assert(q_exact == second_sha)
+
+    let q_wild = sni_quic_probe(port, "cdn.wild.test")
+    assert(q_wild == second_sha)
+
+    // Hot TLS reload preserves SNI mapping and ALPN
+    srv.reload_tls() !!
+    let sha_reloaded, alpn_reloaded = sni_tcp_probe(port, "api.example.test", .{ "h2", "http/1.1" })
+    assert(sha_reloaded == second_sha)
+    assert(alpn_reloaded == "h2")
+}
+
+test "HTTP 103 Early Hints: HTTP/1.1, HTTP/1.0 skip, HTTP/2, and HTTP/3" {
+    assert(http.ResponseWriter.code_name(103) == "Early Hints")
+
+    // HTTP/1.1 server
+    let h1_port: u16 = 9892
+    let h1_srv = http.Server.new("127.0.0.1", h1_port, early_hints_direct_handler)
+    let h1_running = co h1_srv.start(1)
+    defer stop_http_test_server(h1_srv, h1_running)
+    time.sleep_ms(80)
+
+    // Raw HTTP/1.1 verifies exact 103 bytes arrive before 200 OK and framing headers are dropped
+    let raw1 = raw_http_exchange(h1_port, "GET /single HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    let hint_pos = raw1.index_of("HTTP/1.1 103 Early Hints\r\n") ! 999999
+    let ok_pos = raw1.index_of("HTTP/1.1 200 OK\r\n") ! 0
+    assert(hint_pos == 0)
+    assert(ok_pos > hint_pos)
+    let hint_block = raw1.range(0, ok_pos)
+    assert(hint_block.contains("Link: </app.css>; rel=preload; as=style\r\n"))
+    assert(!hint_block.contains("Content-Length"))
+    assert(!hint_block.contains("Transfer-Encoding"))
+    assert(raw1.ends_with("ok-single"))
+    // Post-response send_early_hints must not emit a second 103 after 200 OK
+    assert(raw1.index_of("103 Early Hints", ok_pos) ! 0 == 0)
+
+    // Multiple 103 Early Hints before final response
+    let raw_multi = raw_http_exchange(h1_port, "GET /multi HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    assert(raw_multi.contains("Link: </a.css>; rel=preload; as=style\r\n"))
+    assert(raw_multi.contains("Link: </b.js>; rel=preload; as=script\r\n"))
+    assert(raw_multi.ends_with("ok-multi"))
+
+    // HTTP/1.0 client must NOT receive 103 Early Hints (RFC 8297 §2)
+    let raw10 = raw_http_exchange(h1_port, "GET /single HTTP/1.0\r\nHost: localhost\r\n\r\n")
+    assert(!raw10.contains("103 Early Hints"))
+    assert(raw10.starts_with("HTTP/1.1 200 OK\r\n"))
+    assert(raw10.ends_with("ok-single"))
+
+    // Valk HTTP/1.1 client skips 103 and returns final 200 OK response
+    let h1_resp = http.request("GET", "http://127.0.0.1:" + h1_port + "/single") !!
+    assert(h1_resp.status == 200)
+    assert(h1_resp.body == "ok-single")
+
+    // HTTP/2 + HTTP/3 TLS server
+    let h23_port: u16 = 9893
+    let h23_srv = http.Server.new("127.0.0.1", h23_port, early_hints_direct_handler)
+    h23_srv.tls(tls_cert_path(), tls_key_path()) !!
+    h23_srv.http2 = true
+    h23_srv.http3 = true
+    let h23_running = co h23_srv.start(1)
+    defer stop_http_test_server(h23_srv, h23_running)
+    time.sleep_ms(120)
+
+    // HTTP/2 client receives final 200 after single and multiple 103 Early Hints
+    let h2_resp = http.request("GET", "https://127.0.0.1:" + h23_port + "/single", http.Options {
+        verify_tls_cert: false
+        http2: true
+    }) !!
+    assert(h2_resp.status == 200)
+    assert(h2_resp.body == "ok-single")
+
+    let h2_multi = http.request("GET", "https://127.0.0.1:" + h23_port + "/multi", http.Options {
+        verify_tls_cert: false
+        http2: true
+    }) !!
+    assert(h2_multi.status == 200)
+    assert(h2_multi.body == "ok-multi")
+
+    // Wire-level HTTP/2 check: verify HEADERS(:status=103, no END_STREAM) arrives before HEADERS(:status=200)
+    let h2_sock = net.tcp_client("127.0.0.1", h23_port) !!
+    defer h2_sock.close() _
+    let h2_ssl = net.Ssl.new()
+    h2_ssl.set_verify(false)
+    h2_ssl.set_alpn(.{ "h2" }) !!
+    h2_sock.ssl_connect(h2_ssl) !!
+    h2_sock.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    h2_sock.write(http.H2Frame { kind: 4 }.encode() !!) !!
+    let req_enc = http.HpackEncoder {}
+    let req_block = req_enc.encode(Array[http.HpackField]{
+        .{ name: ":method", value: "GET" },
+        .{ name: ":scheme", value: "https" },
+        .{ name: ":authority", value: "127.0.0.1" },
+        .{ name: ":path", value: "/single" },
+    }, 65536) !!
+    h2_sock.write(http.H2Frame { kind: 1, flags: 5, stream: 1, payload: req_block }.encode() !!) !!
+    let h2_in = ByteBuffer.new(4096)
+    let h2_dec = http.HpackDecoder {}
+    let saw_103 = false
+    let saw_103_link = false
+    let saw_200 = false
+    while !saw_200 {
+        let f = h2_tls_frame(h2_sock, h2_in, "early hints")
+        if f.kind == 4 && (f.flags & 1) == 0 {
+            h2_sock.write(http.H2Frame { kind: 4, flags: 1 }.encode() !!) !!
+            continue
+        }
+        if f.kind == 1 && f.stream == 1 {
+            let fields = h2_dec.decode(f.payload) !!
+            let st = ""
+            each fields as fld {
+                if fld.name == ":status" : st = fld.value
+                if fld.name == "link" && fld.value == "</app.css>; rel=preload; as=style" : saw_103_link = true
+            }
+            if st == "103" {
+                assert((f.flags & 1) == 0)
+                assert(!saw_200)
+                saw_103 = true
+            } else if st == "200" {
+                assert(saw_103)
+                saw_200 = true
+            }
+        }
+    }
+    assert(saw_103 && saw_103_link && saw_200)
+
+    // HTTP/3 client receives final 200 after single and multiple 103 Early Hints
+    let h3_resp = http.request("GET", "https://127.0.0.1:" + h23_port + "/single", http.Options {
+        verify_tls_cert: false
+        http3: true
+    }) !!
+    assert(h3_resp.status == 200)
+    assert(h3_resp.body == "ok-single")
+
+    let h3_multi = http.request("GET", "https://127.0.0.1:" + h23_port + "/multi", http.Options {
+        verify_tls_cert: false
+        http3: true
+    }) !!
+    assert(h3_multi.status == 200)
+    assert(h3_multi.body == "ok-multi")
+}
