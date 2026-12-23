@@ -1,0 +1,165 @@
+@ignore_access
+use valk.http
+use valk.net
+use valk.time
+
+fn forwarded_summary(entries: Array[http.ForwardedEntry]) String {
+    let out = ByteBuffer.new(64)
+    each entries as e, i {
+        if i > 0 : out.write("|")
+        out.write((e.for_node ?? "-") + ";" + (e.by ?? "-") + ";" + (e.host ?? "-") + ";" + (e.proto ?? "-"))
+    }
+    return out.into_string()
+}
+
+fn forwarded_req_handler(req: http.Request) http.Response {
+    return http.Response.text(forwarded_summary(req.forwarded()))
+}
+
+fn forwarded_direct_handler(req: &http.RequestView, res: http.ResponseWriter) {
+    res.send(forwarded_summary(req.forwarded()), 200, "text/plain")
+}
+
+test "HTTP Forwarded (RFC 7239): parsing edge cases, multi-hop, quotes, IPv6, and Request/RequestView" {
+    // Single hop with IPv4, proto, host, by
+    let e1 = http.parse_forwarded("for=192.0.2.60;proto=https;by=203.0.113.43;host=example.com")
+    assert(e1.length == 1)
+    assert(e1[0].for_node == "192.0.2.60")
+    assert(e1[0].proto == "https")
+    assert(e1[0].by == "203.0.113.43")
+    assert(e1[0].host == "example.com")
+
+    // Multi-hop, case-insensitive names, quoted IPv6 + port, escaped chars, unknown ext params, empty elements
+    let e2 = http.parse_forwarded("FOR=\"[2001:db8:cafe::17]:4711\";Proto=https;ext=\"a,b;c\", , by=_hidden;HOST=\"api.example.com:8443\";for=192.0.2.43")
+    assert(e2.length == 2)
+    assert(e2[0].for_node == "[2001:db8:cafe::17]:4711")
+    assert(e2[0].proto == "https")
+    assert(e2[0].by == null)
+    assert(e2[1].by == "_hidden")
+    assert(e2[1].host == "api.example.com:8443")
+    assert(e2[1].for_node == "192.0.2.43")
+
+    // Escaped quote and backslash inside quoted-string
+    let e3 = http.parse_forwarded("host=\"a\\\"b\\\\c\";for=unknown")
+    assert(e3.length == 1)
+    assert(e3[0].host == "a\"b\\c")
+    assert(e3[0].for_node == "unknown")
+
+    // Empty / malformed input returns empty array
+    assert(http.parse_forwarded("").length == 0)
+    assert(http.parse_forwarded("   , , ; ").length == 0)
+    assert(http.parse_forwarded("noequals;other=1").length == 0)
+
+    // Live HTTP/1.1 with multiple Forwarded header lines on Request handler
+    let p1: u16 = 9895
+    let s1 = http.Server.new("127.0.0.1", p1, forwarded_req_handler)
+    let r1 = co s1.start(1)
+    defer stop_http_test_server(s1, r1)
+    time.sleep_ms(60)
+    let raw1 = raw_http_exchange(p1, "GET / HTTP/1.1\r\nHost: localhost\r\nForwarded: for=192.0.2.1;proto=https\r\nForwarded: for=198.51.100.2;host=\"app.test:443\"\r\nConnection: close\r\n\r\n")
+    assert(raw1.ends_with("192.0.2.1;-;-;https|198.51.100.2;-;app.test:443;-"))
+
+    // Live HTTP/1.1 + HTTP/2 direct handler (RequestView.forwarded)
+    let p2: u16 = 9896
+    let s2 = http.Server.new("127.0.0.1", p2, forwarded_direct_handler)
+    s2.tls(tls_cert_path(), tls_key_path()) !!
+    s2.http2 = true
+    let r2 = co s2.start(1)
+    defer stop_http_test_server(s2, r2)
+    time.sleep_ms(80)
+
+    let hdrs = http.Headers.new()
+    hdrs.append("Forwarded", "for=\"[2001:db8::1]\";proto=https")
+    hdrs.append("Forwarded", "for=10.0.0.1;by=edge1")
+    let resp_h2 = http.request("GET", "https://127.0.0.1:" + p2 + "/", http.Options {
+        verify_tls_cert: false
+        http2: true
+        headers: hdrs
+    }) !!
+    assert(resp_h2.status == 200)
+    assert(resp_h2.body == "[2001:db8::1];-;-;https|10.0.0.1;edge1;-;-")
+}
+
+test "HTTP/2 ORIGIN frame (RFC 8336): encoding, validation, and TLS emission" {
+    // Validation rejects invalid origins
+    let bad = Array[String]{
+        "",
+        "example.com",
+        "https://",
+        "https://example.com/path",
+        "https://example.com?q=1",
+        "https://example.com#frag",
+        "https://user@example.com",
+        "https://bad host.com",
+    }
+    each bad as b {
+        let failed = false
+        http.h2_encode_origin_frame(.{ b }) ! { failed = true }
+        assert(failed)
+    }
+
+    // Roundtrip encoding/decoding
+    let enc = http.h2_encode_origin_frame(.{ "https://example.com", "https://api.example.com:8443" }) !!
+    assert(enc.bytes > 9)
+    assert(enc[3] == http.H2_ORIGIN)
+    let dec = http.h2_decode_origin_payload(enc.view(9, enc.bytes - 9)) !!
+    assert(dec.length == 2 && dec[0] == "https://example.com" && dec[1] == "https://api.example.com:8443")
+
+    // Live TLS HTTP/2 server emitting ORIGIN frame
+    let p_orig: u16 = 9897
+    let srv = http.Server.new("127.0.0.1", p_orig, https_test_handler)
+    srv.tls(tls_cert_path(), tls_key_path()) !!
+    srv.http2 = true
+    srv.http2_origins = .{ "https://example.com", "https://api.example.com:8443" }
+    let running = co srv.start(1)
+    defer stop_http_test_server(srv, running)
+    time.sleep_ms(100)
+
+    // Raw TLS h2 probe verifies ORIGIN frame arrives right after server SETTINGS on stream 0
+    let sock = net.tcp_client("127.0.0.1", p_orig) !!
+    defer sock.close() _
+    let ssl = net.Ssl.new()
+    ssl.set_verify(false)
+    ssl.set_alpn(.{ "h2" }) !!
+    sock.ssl_connect(ssl) !!
+    sock.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    sock.write(http.H2Frame { kind: 4 }.encode() !!) !!
+    let h2_in = ByteBuffer.new(4096)
+    let f1 = h2_tls_frame(sock, h2_in, "server settings")
+    assert(f1.kind == http.H2_SETTINGS && f1.stream == 0)
+    let f2 = h2_tls_frame(sock, h2_in, "origin frame")
+    assert(f2.kind == http.H2_ORIGIN && f2.flags == 0 && f2.stream == 0)
+    let got_origins = http.h2_decode_origin_payload(f2.payload) !!
+    assert(got_origins.length == 2 && got_origins[0] == "https://example.com" && got_origins[1] == "https://api.example.com:8443")
+
+    // Valk HTTP/2 client cleanly interoperates with server sending ORIGIN frame
+    let resp = http.request("GET", "https://127.0.0.1:" + p_orig + "/ok", http.Options {
+        verify_tls_cert: false
+        http2: true
+    }) !!
+    assert(resp.status == 200 && resp.body == "secure:/ok")
+
+    // Live TLS HTTP/2 server with explicit empty http2_origins = .{} emits empty ORIGIN frame
+    let p_empty: u16 = 9898
+    let srv_empty = http.Server.new("127.0.0.1", p_empty, https_test_handler)
+    srv_empty.tls(tls_cert_path(), tls_key_path()) !!
+    srv_empty.http2 = true
+    srv_empty.http2_origins = .{}
+    let r_empty = co srv_empty.start(1)
+    defer stop_http_test_server(srv_empty, r_empty)
+    time.sleep_ms(100)
+
+    let sock2 = net.tcp_client("127.0.0.1", p_empty) !!
+    defer sock2.close() _
+    let ssl2 = net.Ssl.new()
+    ssl2.set_verify(false)
+    ssl2.set_alpn(.{ "h2" }) !!
+    sock2.ssl_connect(ssl2) !!
+    sock2.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") !!
+    sock2.write(http.H2Frame { kind: 4 }.encode() !!) !!
+    let h2_in2 = ByteBuffer.new(4096)
+    let e_f1 = h2_tls_frame(sock2, h2_in2, "empty server settings")
+    assert(e_f1.kind == http.H2_SETTINGS)
+    let e_f2 = h2_tls_frame(sock2, h2_in2, "empty origin frame")
+    assert(e_f2.kind == http.H2_ORIGIN && e_f2.flags == 0 && e_f2.stream == 0 && e_f2.payload.bytes == 0)
+}
