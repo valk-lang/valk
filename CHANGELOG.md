@@ -4,10 +4,16 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.12.1
++ Release 0.12.1
++ Safety & compiler:
+  + Reject direct `@ptrv` reads of GC-managed types at compile time (requiring `@property_get(@ptrv(...))` to strip GC tag bits), and fix `valk.template` `TypedListCursor.render_each_html` reading GC-tagged `Array[Class]` elements without `@property_get`
+  + Reject atomic writes in block loop guards and relock GC in `llvm_fatal_error` with balanced-lock guards
++ HTTP & TLS (`valk.http`):
+  + Added server-side TLS SNI multi-certificate support, HTTP `103 Early Hints`, structured `ServerEvent` / `Response.event_stream` for SSE, RFC 7239 `Forwarded` header parser, RFC 8336 HTTP/2 `ORIGIN` frame, CORS and security-headers middleware, and static directory `Cache-Control`
+  + Force flush yielded HTTP/2 handlers
 + Performance (stdlib):
   + Case conversion and comparison, `last_index_of`, `escape`, `utf8.length`, hex, `url.encode`/`decode`, and `index_of`/`equals` on number arrays handle 8 or 16 bytes at a time on every target
-  + `url.encode` and `html.escape` of short text allocate only the result; SHA-3 rounds are unrolled
+  + `url.encode` and `html.escape` of short text allocate only the result; SHA hashing, regex scanning, zstd decoding, and float formatting are faster
   + Constant lookup tables are `@shared` instead of thread-local, so threads no longer copy them at startup
   + `json.Document.parse`, `json.read` and `json.decode` read numbers, short strings, escapes and non-ASCII text faster
   + Floats with few digits, such as `12.5` or `199.99`, are converted to text faster
@@ -16,7 +22,7 @@
 + Performance (compiler): loops over a view of an `atomic` array, and `each start .. count as i` loops that read `v[i]`, test their bounds once before the loop
 + `valk bench` builds with `--release` instead of `--opt`, so it measures the code that ships; pass `--opt` for the old behavior
 + Standard library: `read_u16_le`, `read_u32_be` and the like on `&[u8]` read an integer at an offset with a single bounds check
-+ Fix (`valk bench`): `b.keep` keeps the computation of its value; release builds removed it and reported times near 0
++ Fix (`valk bench`, `lsp`): `b.keep` keeps the computation of its value in release builds; fixed LSP JSON-RPC 2.0 header and reported missing dependency errors on `use` statements
 
 + Release 0.12.0
 + Language & syntax (with deprecations & `valk fix`):
