@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.12.2
+
 + Release 0.12.1
 + Safety & compiler:
   + Reject direct `@ptrv` reads of GC-managed types at compile time (requiring `@property_get(@ptrv(...))` to strip GC tag bits), and fix `valk.template` `TypedListCursor.render_each_html` reading GC-tagged `Array[Class]` elements without `@property_get`
