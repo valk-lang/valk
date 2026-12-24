@@ -1440,6 +1440,522 @@ case "$out" in
         ;;
 esac
 
+# ---------------------------------------------------------------------------
+# Audit 1: URI percent-encoding & workspaceFolders / rootPath fallbacks
+# ---------------------------------------------------------------------------
+mkdir -p "$workdir/dir with spaces"
+enc_file="$workdir/dir with spaces/file#1%2.valk"
+printf 'fn greet() int {\n    return 42\n}\nfn main() {\n    let x = greet()\n    println(x)\n    let bad: int = "nope"\n}\n' > "$enc_file"
+enc_uri="file://${workdir}/dir%20with%20spaces/file%231%252.valk"
+enc_text=$(json_escape < "$enc_file")
+
+count=$((count + 1))
+echo "> URI percent-encoding round-trips spaces, # and % in diagnostics and definition"
+open_enc=$(printf '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"%s","text":"%s"}}}' "$enc_uri" "$enc_text")
+def_enc=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"%s"},"position":{"line":4,"character":14}}}' "$enc_uri")
+out=$(printf '%s%s%s' "$(frame "$init")" "$(frame "$open_enc")" "$(frame "$def_enc")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'"uri":"file://'*'dir%20with%20spaces/file%231%252.valk"'*'"method":"textDocument/publishDiagnostics"'*'"uri":"file://'*'dir%20with%20spaces/file%231%252.valk"'*) ;;
+    *)
+        echo "# URI percent-encoding failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+mkdir -p "$workdir/wf-pkg/src"
+printf '{ "src": "src" }\n' > "$workdir/wf-pkg/valk.json"
+printf 'fn WfFallbackSymbol() int { return 1 }\n' > "$workdir/wf-pkg/src/main.valk"
+
+count=$((count + 1))
+echo "> initialize falls back to workspaceFolders[0].uri when rootUri is null"
+init_wf=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":null,"workspaceFolders":[{"uri":"file://%s/wf-pkg","name":"wf"}]}}' "$workdir")
+ws_q='{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"WfFallbackSymbol"}}'
+out=$(printf '%s%s' "$(frame "$init_wf")" "$(frame "$ws_q")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"name":"WfFallbackSymbol"'*) ;;
+    *)
+        echo "# workspaceFolders fallback failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> initialize falls back to rootPath when rootUri and workspaceFolders are absent"
+init_rp=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootPath":"%s/wf-pkg"}}' "$workdir")
+out=$(printf '%s%s' "$(frame "$init_rp")" "$(frame "$ws_q")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"name":"WfFallbackSymbol"'*) ;;
+    *)
+        echo "# rootPath fallback failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 2: Cross-namespace references/rename & 0-use declarations
+# ---------------------------------------------------------------------------
+mkdir -p "$workdir/xns-pkg/src/api" "$workdir/xns-pkg/src/consumer"
+printf '{ "src": "src" }\n' > "$workdir/xns-pkg/valk.json"
+printf '+ fn compute(n: int) int {\n    let orphan = 10\n    return n + 1\n}\n+ fn unused_api() int {\n    return 0\n}\n' > "$workdir/xns-pkg/src/api/api.valk"
+printf 'use api\n\nfn main() {\n    let v = api.compute(5)\n    println(v)\n}\n' > "$workdir/xns-pkg/src/consumer/consumer.valk"
+
+count=$((count + 1))
+echo "> references finds callers across sibling namespaces of the same package"
+req_xns_refs=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"file://%s/xns-pkg/src/api/api.valk"},"position":{"line":0,"character":7},"context":{"includeDeclaration":true}}}' "$workdir")
+out=$(printf '%s%s' "$(frame "$init")" "$(frame "$req_xns_refs")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'api/api.valk'*'consumer/consumer.valk'*) ;;
+    *)
+        echo "# Cross-namespace references missed consumer.valk"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> rename updates callers across sibling namespaces"
+req_xns_ren=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{"textDocument":{"uri":"file://%s/xns-pkg/src/api/api.valk"},"position":{"line":0,"character":7},"newName":"calc"}}' "$workdir")
+out=$(printf '%s%s' "$(frame "$init")" "$(frame "$req_xns_ren")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'api/api.valk'*'"newText":"calc"'*'consumer/consumer.valk'*'"newText":"calc"'*|*'consumer/consumer.valk'*'"newText":"calc"'*'api/api.valk'*'"newText":"calc"'*) ;;
+    *)
+        echo "# Cross-namespace rename missed consumer.valk"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> prepareRename and rename work on 0-use function and local declarations"
+req_prep_fn=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file://%s/xns-pkg/src/api/api.valk"},"position":{"line":4,"character":8}}}' "$workdir")
+req_ren_fn=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"file://%s/xns-pkg/src/api/api.valk"},"position":{"line":4,"character":8},"newName":"still_unused"}}' "$workdir")
+req_prep_loc=$(printf '{"jsonrpc":"2.0","id":4,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file://%s/xns-pkg/src/api/api.valk"},"position":{"line":1,"character":10}}}' "$workdir")
+req_ren_loc=$(printf '{"jsonrpc":"2.0","id":5,"method":"textDocument/rename","params":{"textDocument":{"uri":"file://%s/xns-pkg/src/api/api.valk"},"position":{"line":1,"character":10},"newName":"renamed_orphan"}}' "$workdir")
+out=$(printf '%s%s%s%s%s' "$(frame "$init")" "$(frame "$req_prep_fn")" "$(frame "$req_ren_fn")" "$(frame "$req_prep_loc")" "$(frame "$req_ren_loc")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'"placeholder":"unused_api"'*'"id":3'*'"newText":"still_unused"'*'"id":4'*'"placeholder":"orphan"'*'"id":5'*'"newText":"renamed_orphan"'*) ;;
+    *)
+        echo "# 0-use prepareRename/rename failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 3: keep_going = true across cursor requests
+# ---------------------------------------------------------------------------
+kg_file="$workdir/kg-cursor.valk"
+printf 'fn broken_decl() MissingTypeXyz {\n    return 0\n}\n\nfn healthy(val: int) int {\n    let doubled = val + val\n    return doubled\n}\n' > "$kg_file"
+
+count=$((count + 1))
+echo "> hover, definition and documentSymbol succeed despite broken declaration in same file"
+req_kg_h=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file://%s"},"position":{"line":5,"character":20}}}' "$kg_file")
+req_kg_d=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file://%s"},"position":{"line":6,"character":14}}}' "$kg_file")
+req_kg_s=$(printf '{"jsonrpc":"2.0","id":4,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file://%s"}}}' "$kg_file")
+out=$(printf '%s%s%s%s' "$(frame "$init")" "$(frame "$req_kg_h")" "$(frame "$req_kg_d")" "$(frame "$req_kg_s")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'```valk\nint\n```'*'"id":3'*'"line":5'*'"id":4'*'"name":"healthy"'*) ;;
+    *)
+        echo "# keep_going on cursor requests failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 4: Live signature help (trailing comma, unclosed (, broken arg, union, closure, docs)
+# ---------------------------------------------------------------------------
+sig_file="$workdir/sig-live.valk"
+cat > "$sig_file" <<'EOF'
+/// Adds two values together.
+fn add_two(a: int, b: String) bool {
+    return a > 0 && b.bytes > 0
+}
+
+union Outcome {
+    /// Success payload.
+    ok(int, String)
+    fail
+}
+
+fn test_trailing() {
+    let _ = add_two(1, )
+}
+
+fn test_unclosed() {
+    let _ = add_two(1, 
+}
+
+fn test_broken_arg() {
+    let _ = add_two(1, unknown_ident_xyz)
+}
+
+fn test_union_sig() {
+    let _ = Outcome.ok(1, )
+}
+
+fn test_closure_sig(cb: fn(int, String)(bool)) {
+    let _ = cb(1, )
+}
+EOF
+
+count=$((count + 1))
+echo "> signatureHelp works on trailing comma, unclosed (, broken arg, union ctor, closure and includes docs"
+req_s1=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file://%s"},"position":{"line":12,"character":23}}}' "$sig_file")
+req_s2=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file://%s"},"position":{"line":16,"character":23}}}' "$sig_file")
+req_s3=$(printf '{"jsonrpc":"2.0","id":4,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file://%s"},"position":{"line":20,"character":28}}}' "$sig_file")
+req_s4=$(printf '{"jsonrpc":"2.0","id":5,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file://%s"},"position":{"line":24,"character":26}}}' "$sig_file")
+req_s5=$(printf '{"jsonrpc":"2.0","id":6,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file://%s"},"position":{"line":28,"character":18}}}' "$sig_file")
+out=$(printf '%s%s%s%s%s%s' "$(frame "$init")" "$(frame "$req_s1")" "$(frame "$req_s2")" "$(frame "$req_s3")" "$(frame "$req_s4")" "$(frame "$req_s5")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'"label":"fn(a: int, b: String) bool"'*'Adds two values together.'*'"activeParameter":1'*'"id":3'*'"label":"fn(a: int, b: String) bool"'*'"activeParameter":1'*'"id":4'*'"label":"fn(a: int, b: String) bool"'*'"activeParameter":1'*'"id":5'*'"label":"Outcome.ok(int, String)"'*'Success payload.'*'"activeParameter":1'*'"id":6'*'"label":"fn(int, String) bool"'*'"activeParameter":1'*) ;;
+    *)
+        echo "# Live signatureHelp checks failed"
+        echo "$out" | head -c 4000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 5: Richer completion (detail/docs, insertTextFormat, static vs instance,
+#          0.12 .variant shorthand, struct init fields)
+# ---------------------------------------------------------------------------
+comp_file="$workdir/comp-rich.valk"
+cat > "$comp_file" <<'EOF'
+class Widget {
+    /// Display label.
+    + title: String
+    /// Renders widget.
+    + fn render() String {
+        return this.title
+    }
+    /// Constructs default widget.
+    + static fn create() Widget {
+        return Widget { title: "ok" }
+    }
+}
+
+union Shape {
+    circle(int)
+    rect(int, int)
+}
+
+fn test_inst(w: Widget) {
+    w.
+}
+
+fn test_static() {
+    Widget.
+}
+
+fn test_union_is(s: Shape) {
+    let _ = s is .
+}
+
+fn test_union_assign() {
+    let s: Shape = .
+}
+
+fn test_struct_init_empty() {
+    let w = Widget {  }
+}
+
+fn test_struct_init_partial() {
+    let w = Widget { title: "hi",  }
+}
+EOF
+
+count=$((count + 1))
+echo "> instance completion includes detail & doc, omits static-only methods and bogus insertTextFormat"
+req_ci=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s"},"position":{"line":19,"character":6}}}' "$comp_file")
+out=$(printf '%s%s' "$(frame "$init")" "$(frame "$req_ci")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"label":"render"'*'"detail":"fn() String"'*'Renders widget.'*) ;;
+    *)
+        echo "# Instance completion missing detail/doc"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+case "$out" in
+    *'"label":"create"'*|*'insertTextFormat'*)
+        echo "# Instance completion leaked static method or bogus insertTextFormat"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> static completion offers static methods and omits instance fields/methods"
+req_cs=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s"},"position":{"line":23,"character":11}}}' "$comp_file")
+out=$(printf '%s%s' "$(frame "$init")" "$(frame "$req_cs")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"label":"create"'*'"detail":"fn() Widget"'*) ;;
+    *)
+        echo "# Static completion missing create"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+case "$out" in
+    *'"label":"title"'*|*'"label":"render"'*)
+        echo "# Static completion leaked instance members"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> 0.12 dot-shorthand completion works in 'is .' and typed '.variant' assignment"
+req_cu1=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s"},"position":{"line":27,"character":18}}}' "$comp_file")
+req_cu2=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s"},"position":{"line":31,"character":20}}}' "$comp_file")
+out=$(printf '%s%s%s' "$(frame "$init")" "$(frame "$req_cu1")" "$(frame "$req_cu2")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'"label":"circle"'*'"label":"rect"'*'"id":3'*'"label":"circle"'*'"label":"rect"'*) ;;
+    *)
+        echo "# 0.12 dot-shorthand completion failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> struct/class initializer completion offers unset fields and omits already-set fields"
+req_si1=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s"},"position":{"line":35,"character":21}}}' "$comp_file")
+req_si2=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s"},"position":{"line":39,"character":34}}}' "$comp_file")
+out=$(printf '%s%s%s' "$(frame "$init")" "$(frame "$req_si1")" "$(frame "$req_si2")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'"label":"title"'*'"detail":"String"'*'"id":3'*'"items":[]'*) ;;
+    *)
+        echo "# Struct init field completion failed"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 6: didClose diagnostic cleanup & buffer_versions staleness fix
+# ---------------------------------------------------------------------------
+mkdir -p "$workdir/close-pkg/src"
+printf '{ "src": "src" }\n' > "$workdir/close-pkg/valk.json"
+printf '+ fn stable_helper() int { return 7 }\n' > "$workdir/close-pkg/src/a.valk"
+printf 'fn main() {\n    let x = stable_helper()\n    println(x)\n}\n' > "$workdir/close-pkg/src/b.valk"
+
+count=$((count + 1))
+echo "> didClose clears unsaved diagnostics and invalidates sibling cache against unchanged disk mtime"
+open_ca=$(notify_open_path "$workdir/close-pkg/src/a.valk")
+open_cb=$(notify_open_path "$workdir/close-pkg/src/b.valk")
+chg_ca=$(printf '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://%s/close-pkg/src/a.valk"},"contentChanges":[{"text":"+ fn broken_helper() int { return nope_xyz }\\n"}]}}' "$workdir")
+close_ca=$(printf '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file://%s/close-pkg/src/a.valk"}}}' "$workdir")
+# Flush diagnostics after didChange by sending a harmless request before didClose, then flush after didClose
+sync_req=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file://%s/close-pkg/src/b.valk"}}}' "$workdir")
+out=$(printf '%s%s%s%s%s%s' "$(frame "$init_live")" "$(frame "$open_ca")" "$(frame "$open_cb")" "$(frame "$chg_ca")" "$(frame "$sync_req")" "$(frame "$close_ca")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'Unknown identifier: stable_helper'*'"uri":"file://'*'close-pkg/src/a.valk","diagnostics":[]'*'"uri":"file://'*'close-pkg/src/b.valk","diagnostics":[]'*) ;;
+    *)
+        echo "# didClose diagnostic cleanup or buffer_versions staleness failed"
+        echo "$out" | head -c 4000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 7: documentSymbol for extend Type { ... } + trait/enum children
+# ---------------------------------------------------------------------------
+mkdir -p "$workdir/ext-sym/src"
+printf '{ "src": "src" }\n' > "$workdir/ext-sym/valk.json"
+cat > "$workdir/ext-sym/src/base.valk" <<'EOF'
+class Boxed {
+    + v: int
+}
+
+trait Printable {
+    fn show() String {
+        return ""
+    }
+}
+
+enum Palette {
+    red
+    blue
+}
+EOF
+cat > "$workdir/ext-sym/src/ext.valk" <<'EOF'
+extend Boxed {
+    + fn doubled() int {
+        return this.v * 2
+    }
+}
+EOF
+
+count=$((count + 1))
+echo "> documentSymbol outlines extend Type files and emits trait/enum children"
+req_ds_ext=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file://%s/ext-sym/src/ext.valk"}}}' "$workdir")
+req_ds_base=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file://%s/ext-sym/src/base.valk"}}}' "$workdir")
+out=$(printf '%s%s%s' "$(frame "$init")" "$(frame "$req_ds_ext")" "$(frame "$req_ds_base")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'"name":"Boxed","detail":"extend"'*'"name":"doubled"'*'"id":3'*'"name":"Printable"'*'"name":"show"'*'"name":"Palette"'*'"name":"red"'*'"name":"blue"'*) ;;
+    *)
+        echo "# documentSymbol for extend/trait/enum failed"
+        echo "$out" | head -c 4000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 8: Semantic tokens for props, union variants, groups, enum items, ns prefixes
+# ---------------------------------------------------------------------------
+sem_file="$workdir/sem-rich.valk"
+cat > "$sem_file" <<'EOF'
+use valk.fs
+
+struct Score {
+    points: int
+    group math {
+        fn inc() int { return this.points + 1 }
+    }
+}
+
+union TagVal {
+    pair(int, int)
+}
+
+enum Compass {
+    north
+    south
+}
+
+fn run_sem() {
+    let _ = fs.cwd()
+}
+EOF
+
+count=$((count + 1))
+echo "> semanticTokens/full emits tokens for props, union variants, groups, enum items and namespace prefixes"
+req_sem=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file://%s"}}}' "$sem_file")
+out=$(printf '%s%s' "$(frame "$init")" "$(frame "$req_sem")" | $TIMEOUT "$VALK" lsp run 2>&1)
+# Check token types (line-decoded in awk):
+#   0=namespace, 8=property(mod 1), 9=enumMember(mod 3), 11=method(mod 1)
+# Verify expected (len, type, mod) tuples appear in the data array:
+#   "fs" on use line -> 2,0,0 ; "points" -> 6,8,1 ; "math" -> 4,0,1 ; "inc" -> 3,11,1 ;
+#   "pair" -> 4,9,3 ; "north" -> 5,9,3 ; "fs" in fs.cwd() -> 2,0,0
+case "$out" in
+    *',2,0,0,'*',6,8,1,'*',4,0,1,'*',3,11,1,'*',4,9,3,'*',5,9,3,'*',2,0,0,'*) ;;
+    *)
+        echo "# semanticTokens/full missing expected tokens"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 9: use statement LSP support + valk.json/vendor deps in workspace/symbol & auto-import
+# ---------------------------------------------------------------------------
+mkdir -p "$workdir/dep-ws/src" "$workdir/dep-ws/vendor/mydep/libsrc/extra"
+printf '{\n  "src": "libsrc"\n}\n' > "$workdir/dep-ws/vendor/mydep/valk.json"
+printf '+ local struct DepView {\n    + x: int\n}\n+ @shared DEP_FLAG: int = 1\n+ fn dep_root() int { return 1 }\n' > "$workdir/dep-ws/vendor/mydep/libsrc/root.valk"
+printf '+ fn dep_extra() int { return 2 }\n' > "$workdir/dep-ws/vendor/mydep/libsrc/extra/extra.valk"
+printf '{\n  "src": "src",\n  "dependencies": {\n    "mydep": { "src": "./vendor/mydep" }\n  }\n}\n' > "$workdir/dep-ws/valk.json"
+printf 'use valk.json\n\nfn main() {\n    let _ = json.new_null()\n}\n' > "$workdir/dep-ws/src/main.valk"
+printf 'use \n' > "$workdir/dep-ws/src/use_blank.valk"
+printf 'use valk.\n' > "$workdir/dep-ws/src/use_valk.valk"
+printf 'use mydep.\n' > "$workdir/dep-ws/src/use_dep.valk"
+printf 'fn use_missing(v: DepView) {}\nfn use_flag() int {\n    return DEP_FLAG\n}\n' > "$workdir/dep-ws/src/autoimp.valk"
+
+count=$((count + 1))
+echo "> use statement supports hover, definition and completion (use , use valk., use dep.)"
+req_uh=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file://%s/dep-ws/src/main.valk"},"position":{"line":0,"character":10}}}' "$workdir")
+req_ud=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file://%s/dep-ws/src/main.valk"},"position":{"line":0,"character":10}}}' "$workdir")
+req_uc1=$(printf '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s/dep-ws/src/use_blank.valk"},"position":{"line":0,"character":4}}}' "$workdir")
+req_uc2=$(printf '{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s/dep-ws/src/use_valk.valk"},"position":{"line":0,"character":9}}}' "$workdir")
+req_uc3=$(printf '{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://%s/dep-ws/src/use_dep.valk"},"position":{"line":0,"character":10}}}' "$workdir")
+out=$(printf '%s%s%s%s%s%s' "$(frame "$init")" "$(frame "$req_uh")" "$(frame "$req_ud")" "$(frame "$req_uc1")" "$(frame "$req_uc2")" "$(frame "$req_uc3")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'namespace valk.json'*'"id":3'*'/src/json/'*'"id":4'*'"label":"valk"'*'"label":"mydep"'*'"id":5'*'"label":"json"'*'"id":6'*'"label":"extra"'*) ;;
+    *)
+        echo "# use statement hover/definition/completion failed"
+        echo "$out" | head -c 4000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> workspace/symbol indexes valk.json dependency packages"
+init_dep_ws=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://%s/dep-ws"}}' "$workdir")
+req_ws_dep='{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"DepView"}}'
+out=$(printf '%s%s' "$(frame "$init_dep_ws")" "$(frame "$req_ws_dep")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"name":"DepView"'*'vendor/mydep/libsrc/root.valk'*) ;;
+    *)
+        echo "# workspace/symbol missed dependency DepView"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
+count=$((count + 1))
+echo "> auto-import indexes custom-src dependencies and 0.12 local struct / @shared declarations"
+open_ai=$(notify_open_path "$workdir/dep-ws/src/autoimp.valk")
+req_ca1=$(printf '{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file://%s/dep-ws/src/autoimp.valk"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":30}},"context":{"diagnostics":[]}}}' "$workdir")
+req_ca2=$(printf '{"jsonrpc":"2.0","id":3,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file://%s/dep-ws/src/autoimp.valk"},"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":20}},"context":{"diagnostics":[]}}}' "$workdir")
+out=$(printf '%s%s%s%s' "$(frame "$init")" "$(frame "$open_ai")" "$(frame "$req_ca1")" "$(frame "$req_ca2")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'"id":2'*'"title":"Import '\''mydep'\'' (mydep.DepView)"'*'"id":3'*'"title":"Import '\''mydep'\'' (mydep.DEP_FLAG)"'*) ;;
+    *)
+        echo "# auto-import for custom-src dependency / local struct / @shared failed"
+        echo "$out" | head -c 4000
+        failed=1
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Audit 10: lsp_decl_signature handles %{...} interpolation & get/set fields
+# ---------------------------------------------------------------------------
+mkdir -p "$workdir/sig-skip/src"
+printf '{ "src": "src" }\n' > "$workdir/sig-skip/valk.json"
+cat > "$workdir/sig-skip/src/a.valk" <<'EOF'
+fn wrap(s: String) String { return s }
+
+fn fmt_val(n: int) String {
+    return "x=%{wrap("}")} n=%n"
+}
+
++ class Endpoint {
+    + get: int (1)
+    + set: int (2)
+    + fn ping() int {
+        return this.get + this.set
+    }
+}
+EOF
+cat > "$workdir/sig-skip/src/b.valk" <<'EOF'
+fn main() {
+    let ep = Endpoint {}
+    let g: int = ep.get
+    let p: int = ep.ping()
+    println(g + p)
+}
+EOF
+
+count=$((count + 1))
+echo "> lsp_decl_signature handles string interpolation and get/set fields without cache corruption"
+open_sa=$(notify_open_path "$workdir/sig-skip/src/a.valk")
+open_sb=$(notify_open_path "$workdir/sig-skip/src/b.valk")
+# Change field `get: int` -> `get: String` after the interpolated string function; b.valk MUST invalidate and report type mismatch
+chg_sa=$(printf '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://%s/sig-skip/src/a.valk"},"contentChanges":[{"text":"fn wrap(s: String) String { return s }\\n\\nfn fmt_val(n: int) String {\\n    return \\"x=%%{wrap(\\"}\\")} n=%%n\\"\\n}\\n\\n+ class Endpoint {\\n    + get: String (\\"hi\\")\\n    + set: int (2)\\n    + fn ping() int {\\n        return this.set\\n    }\\n}\\n"}]}}' "$workdir")
+out=$(printf '%s%s%s%s' "$(frame "$init_live")" "$(frame "$open_sa")" "$(frame "$open_sb")" "$(frame "$chg_sa")" | $TIMEOUT "$VALK" lsp run 2>&1)
+case "$out" in
+    *'sig-skip/src/b.valk'*'Incompatible types'*) ;;
+    *)
+        echo "# lsp_decl_signature failed to invalidate sibling after get field type change"
+        echo "$out" | head -c 3000
+        failed=1
+        ;;
+esac
+
 echo ""
 if [ "$failed" -ne 0 ]; then
     echo "# LSP tests failed"

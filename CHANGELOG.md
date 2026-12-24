@@ -5,6 +5,18 @@
 
 ```
 - Release 0.12.2
++ LSP (`valk lsp`):
+  + Percent-encoded file URIs (`lsp_uri_from_path`) for spaces, `#`, `%`, `?`, brackets, control chars, and non-ASCII paths, and added `workspaceFolders[0].uri` and `rootPath` fallbacks in `initialize`
+  + Loaded all package namespaces during `references`, `prepareRename`, and `rename` for cross-namespace symbol lookup/renaming, and allowed `prepareRename`/`rename` on declarations with zero use sites
+  + Enabled `keep_going` across cursor requests (`hover`, `definition`, `completion`, `signatureHelp`, `documentSymbol`) with immediate early exit once answered
+  + Added live `signatureHelp` on trailing commas, unclosed `(`, incomplete/broken arguments, named union variant constructors, and function values/closures, with doc comments on `SignatureInformation`
+  + Enriched completions with `detail` signatures/types and markdown `documentation`, separated static (`Type.`) vs instance (`obj.`) members, fixed `insertTextFormat: 2` to only emit with `insertText`, and added completion for 0.12 dot-shorthand (`.variant`, `is .`) and struct/class initializer fields (`Foo { ... }`)
+  + Cleared stale unsaved-buffer diagnostics on `textDocument/didClose` and invalidated diagnostic, file-analysis, and workspace-symbol caches when previously dirty buffers are closed without changing disk mtime
+  + Outlined `extend Type { ... }` blocks in `documentSymbol` and emitted trait and enum child symbols
+  + Fixed property declaration semantic tokens, added semantic tokens for union variants, groups/group methods, enum items/methods, and qualified `ns.Symbol` namespace prefixes
+  + Added `use` statement hover, go-to-definition, completion (`use `, `use valk.`, `use dep.`), and semantic tokens; indexed `valk.json`/`vendor/` dependencies in `workspace/symbol` and auto-import quickfixes (respecting custom dependency `src` dirs and 0.12 `local struct`, `local fn`, and `@shared` declarations)
+  + Fixed `lsp_decl_signature` body-skipping for string interpolation (`%{ ... }`) and fields named `get`/`set`
++ Fix (`valk.http`): preserved HTTP/2 inline accept-encoding flags when materializing streams on yield
 
 + Release 0.12.1
 + Safety & compiler:

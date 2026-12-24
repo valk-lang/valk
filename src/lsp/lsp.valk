@@ -56,12 +56,50 @@ fn lsp_path_from_uri(uri: String) String {
     return fs.resolve(uri)
 }
 
+fn lsp_uri_needs_encode(ch: u8) bool $inline {
+    if ch <= 0x20 || ch >= 0x7F : return true
+    return ch == '%' || ch == '#' || ch == '?' || ch == '[' || ch == ']'
+        || ch == '<' || ch == '>' || ch == '"' || ch == '\\' || ch == '^'
+        || ch == '`' || ch == '{' || ch == '|' || ch == '}'
+}
+
+fn lsp_uri_encode_path(path: String) String {
+    let bytes = path.bytes
+    let data = path.data
+    let i: uint = 0
+    while i < bytes {
+        if lsp_uri_needs_encode(@ptrv(data, u8, i)) : break
+        i++
+    }
+    if i == bytes : return path
+
+    let hex = "0123456789ABCDEF"
+    let out = ByteBuffer.new(bytes + 16)
+    let span: uint = 0
+    while i < bytes {
+        let ch = @ptrv(data, u8, i)
+        if lsp_uri_needs_encode(ch) {
+            if i > span : out.append_text(path.range(span, i - span))
+            out.write_byte('%')
+            out.write_byte(hex.get((ch >> 4).to(uint)))
+            out.write_byte(hex.get((ch & 0x0F).to(uint)))
+            span = i + 1
+        }
+        i++
+    }
+    if span < bytes : out.append_text(path.range(span, bytes - span))
+    return out.into_string()
+}
+
 fn lsp_uri_from_path(path: String) String {
     #if OS == "win"
     path = path.replace("\\", "/")
-    if !path.starts_with("/") : return "file:///" + path
+    let encoded = lsp_uri_encode_path(path)
+    if !encoded.starts_with("/") : return "file:///" + encoded
+    return "file://" + encoded
+    #else
+    return "file://" + lsp_uri_encode_path(path)
     #end
-    return "file://" + path
 }
 
 class LspLineCol {
@@ -560,8 +598,11 @@ class Lsp {
         }
         this.did_build = true
         this.attach_to_build(b)
-        if this.request == req_formatting : b.options.is_fmt = true
-        if this.request == req_inlay_hint || this.request == req_semantic_tokens : b.options.keep_going = true
+        if this.request == req_formatting {
+            b.options.is_fmt = true
+        } else {
+            b.options.keep_going = true
+        }
         b.run() ! {}
 
         if b.lsp_answered : return
@@ -787,7 +828,8 @@ class Lsp {
                     if sig != old_sig : return GroupAction { mode: 2 }
                 } else {
                     // File was unopened during the last build, now opened in another group
-                    if (fs.modified_time(path) !? 0) != mtime : return GroupAction { mode: 2 }
+                    if group.buffer_versions.has(path) : return GroupAction { mode: 2 }
+            if (fs.modified_time(path) !? 0) != mtime : return GroupAction { mode: 2 }
                     let buf = this.file_content.get(path) !? ""
                     let disk = fs.read(path) !? ""
                     if buf != disk {
@@ -799,6 +841,7 @@ class Lsp {
                 }
                 continue
             }
+            if group.buffer_versions.has(path) : return GroupAction { mode: 2 }
             if (fs.modified_time(path) !? 0) != mtime : return GroupAction { mode: 2 }
         }
 
@@ -984,6 +1027,7 @@ class Lsp {
             let cur_ver = this.file_versions.get(path) !? 0
             if cur_ver != cache.target_version : return false
         } else {
+            if cache.target_version != 0 || cache.buffer_versions.has(path) : return false
             let old_mtime = cache.loaded.get(path) !? 0
             if old_mtime == 0 || (fs.modified_time(path) !? 0) != old_mtime : return false
         }
@@ -1000,6 +1044,7 @@ class Lsp {
                 if sig != old_sig || old_sig.is_empty() : return false
                 continue
             }
+            if cache.buffer_versions.has(dep) : return false
             if (fs.modified_time(dep) !? 0) != mtime : return false
         }
         return true
@@ -1092,6 +1137,100 @@ class GroupAction {
     single_file: String ("")
 }
 
+fn lsp_is_raw_string_prefix(content: String, quote_i: uint) bool {
+    return quote_i >= 1 && content.get(quote_i - 1) == 'r'
+        && (quote_i == 1 || !lsp_word_byte(content.get(quote_i - 2)))
+}
+
+// Advance past a `"..."` string literal starting at the opening `"`, handling `%{ ... }`.
+fn lsp_skip_string_lit(content: String, i: uint, raw: bool, out: ?ByteBuffer) uint {
+    let bytes = content.bytes
+    if isset(out) : out.write_byte('"')
+    i++
+    while i < bytes {
+        let c = content.get(i)
+        if isset(out) : out.write_byte(c)
+        i++
+        if c == '\\' && i < bytes {
+            if isset(out) : out.write_byte(content.get(i))
+            i++
+        } else if c == '"' {
+            break
+        } else if !raw && c == '%' && i < bytes && content.get(i) == '{' {
+            if isset(out) : out.write_byte('{')
+            i++
+            i = lsp_skip_interpolation(content, i, out)
+        }
+    }
+    return i
+}
+
+// Advance past the `}` closing a `%{` interpolation, handling nested braces, strings, chars, comments.
+fn lsp_skip_interpolation(content: String, i: uint, out: ?ByteBuffer) uint {
+    let bytes = content.bytes
+    let depth: uint = 1
+    while i < bytes && depth > 0 {
+        let c = content.get(i)
+        if c == '/' && i + 1 < bytes && content.get(i + 1) == '/' {
+            i += 2
+            while i < bytes && content.get(i) != '\n' : i++
+            continue
+        }
+        if c == '/' && i + 1 < bytes && content.get(i + 1) == '*' {
+            i += 2
+            while i + 1 < bytes {
+                if content.get(i) == '*' && content.get(i + 1) == '/' {
+                    i += 2
+                    break
+                }
+                i++
+            }
+            continue
+        }
+        if c == '"' {
+            i = lsp_skip_string_lit(content, i, lsp_is_raw_string_prefix(content, i), out)
+            continue
+        }
+        if c == '\'' {
+            if isset(out) : out.write_byte(c)
+            i++
+            while i < bytes {
+                let s = content.get(i)
+                if isset(out) : out.write_byte(s)
+                i++
+                if s == '\\' && i < bytes {
+                    if isset(out) : out.write_byte(content.get(i))
+                    i++
+                } else if s == '\'' {
+                    break
+                }
+            }
+            continue
+        }
+        if isset(out) : out.write_byte(c)
+        if c == '{' : depth++
+        else if c == '}' : depth--
+        i++
+    }
+    return i
+}
+
+// True when `get` or `set` at `after_word` is followed on the same line by an identifier name
+// (accessor `get name : Type { ... }` / `set name (...) { ... }`), not a field `get: Type`.
+fn lsp_is_accessor_keyword(content: String, after_word: uint) bool {
+    let bytes = content.bytes
+    let p = after_word
+    while p < bytes {
+        let c = content.get(p)
+        if c == ' ' || c == '\t' {
+            p++
+            continue
+        }
+        return c.is_alpha() || c == '_'
+    }
+    return false
+}
+
 // Fingerprint of top-level and type declarations, replacing non-generic function/test/bench
 // bodies with `{}` so body-only edits can be detected quickly.
 fn lsp_decl_signature(content: String) String {
@@ -1132,19 +1271,7 @@ fn lsp_decl_signature(content: String) String {
         }
         // String literal
         if ch == '"' {
-            out.write_byte(ch)
-            i++
-            while i < bytes {
-                let c = @ptrv(data, u8, i)
-                out.write_byte(c)
-                i++
-                if c == '\\' && i < bytes {
-                    out.write_byte(@ptrv(data, u8, i))
-                    i++
-                } else if c == '"' {
-                    break
-                }
-            }
+            i = lsp_skip_string_lit(content, i, lsp_is_raw_string_prefix(content, i), out)
             continue
         }
         // Char literal
@@ -1206,7 +1333,7 @@ fn lsp_decl_signature(content: String) String {
                         fn_is_generic = false
                         fn_is_accessor = true
                     }
-                } else if (word == "get" || word == "set") && brace_depth >= 1 {
+                } else if (word == "get" || word == "set") && brace_depth >= 1 && !in_fn_header && lsp_is_accessor_keyword(content, i) {
                     in_fn_header = true
                     fn_has_parens = true
                     fn_is_generic = false
@@ -1254,14 +1381,17 @@ fn lsp_decl_signature(content: String) String {
                         }
                         continue
                     }
-                    if c == '"' || c == '\'' {
-                        let q = c
+                    if c == '"' {
+                        i = lsp_skip_string_lit(content, i, lsp_is_raw_string_prefix(content, i), null)
+                        continue
+                    }
+                    if c == '\'' {
                         i++
                         while i < bytes {
                             let s = @ptrv(data, u8, i)
                             i++
                             if s == '\\' && i < bytes : i++
-                            else if s == q : break
+                            else if s == '\'' : break
                         }
                         continue
                     }
