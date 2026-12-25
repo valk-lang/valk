@@ -17,6 +17,7 @@
   + Added `use` statement hover, go-to-definition, completion (`use `, `use valk.`, `use dep.`), and semantic tokens; indexed `valk.json`/`vendor/` dependencies in `workspace/symbol` and auto-import quickfixes (respecting custom dependency `src` dirs and 0.12 `local struct`, `local fn`, and `@shared` declarations)
   + Fixed `lsp_decl_signature` body-skipping for string interpolation (`%{ ... }`) and fields named `get`/`set`
 + Fix (`valk.http`): preserved HTTP/2 inline accept-encoding flags when materializing streams on yield
++ Fix (compiler): skip redundant `zext i64 to i64` in `$mask_bits` for 64-lane vectors (`u8x64`/`i8x64`)
 
 + Release 0.12.1
 + Safety & compiler:
