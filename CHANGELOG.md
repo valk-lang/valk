@@ -18,6 +18,7 @@
   + Fixed `lsp_decl_signature` body-skipping for string interpolation (`%{ ... }`) and fields named `get`/`set`
 + Fix (`valk.http`): preserved HTTP/2 inline accept-encoding flags when materializing streams on yield
 + Fix (compiler): skip redundant `zext i64 to i64` in `$mask_bits` for 64-lane vectors (`u8x64`/`i8x64`)
++ Performance (`valk.compress`): sped up `ZstdStreamDecoder` and `ZstdDecoder` with an unfilled `ZstdRawBuf` sliding window/scratch buffer, direct `in_buf` reads, branchless left-aligned Huffman decoding, single-refill FSE sequence decoding, and exponential-doubling overlapping match copies
 
 + Release 0.12.1
 + Safety & compiler:

@@ -114,13 +114,99 @@ class ZstdStreamEncoder {
     }
 }
 
+// Unfilled growable byte buffer for internal Zstd streaming and scratch storage.
+// Avoids ByteBuffer's zero-fill on growth; every byte is written before `length` advances.
+class ZstdRawBuf {
+    data: ptr (0.@cast(ptr))
+    size: uint (0)
+    length: uint (0)
+    min_cap: uint (65536)
+
+    fn _on_free() {
+        if this.size > 0 {
+            @unsafe : mem.free(this.data)
+            this.data = 0.@cast(ptr)
+            this.size = 0
+            this.length = 0
+        }
+    }
+
+    fn clear() $inline {
+        this.length = 0
+    }
+
+    fn clear_until(index: uint) {
+        let len = this.length
+        if index >= len {
+            this.length = 0
+            return
+        }
+        let rem = len - index
+        if rem > 0 {
+            @unsafe : mem.move_bytes(this.data.@offset(index), this.data, rem)
+        }
+        this.length = rem
+    }
+
+    fn reserve(amount: uint) $inline {
+        if $unlikely(amount > this.size - this.length) {
+            this.grow(amount)
+        }
+    }
+
+    fn grow(amount: uint) $noinline $cold {
+        let needed = this.length.checked_add(amount) ! panic("ZstdRawBuf capacity overflow")
+        let new_size = this.size
+        if new_size < this.min_cap : new_size = this.min_cap
+        while new_size < needed {
+            new_size = new_size.checked_add(new_size) ! panic("ZstdRawBuf capacity overflow")
+        }
+        @unsafe : this.data = mem.resize(this.data, this.size, new_size)
+        this.size = new_size
+    }
+
+    fn skip(amount: uint) $inline {
+        this.reserve(amount)
+        this.length += amount
+    }
+
+    fn get(index: uint) u8 $inline {
+        @unsafe : return @ptrv(this.data, u8, index)
+    }
+
+    fn write(slice: local &[u8]) $inline {
+        let n = slice.length
+        if n == 0 : return
+        this.reserve(n)
+        @unsafe : mem.copy_bytes(slice.data, this.data.@offset(this.length), n)
+        this.length += n
+    }
+
+    fn fill(byte: u8, count: uint) {
+        if count == 0 : return
+        this.reserve(count)
+        @unsafe : this.data.@offset(this.length).fill_bytes(byte, count)
+        this.length += count
+    }
+
+    fn view(offset: uint, count: uint) &[u8] $inline {
+        @unsafe : return [u8]{ owner: null, data: this.data.@offset(offset).@cast(*[u8]), length: count }
+    }
+
+    fn view_spare(amount: uint) mut &[u8] $inline {
+        let free = this.size - this.length
+        if amount > free : amount = free
+        @unsafe : return [u8]{ owner: null, data: this.data.@offset(this.length).@cast(*[u8]), length: amount }
+    }
+}
+
 class ZstdStreamDecoder {
     source: io.Reader
-    in_buf: ByteBuffer (ByteBuffer.new(65536))
-    read_chunk: mut &[u8] ([u8]{ 0 x 65536 })
+    in_buf: ZstdRawBuf (ZstdRawBuf {})
     in_pos: uint (0)
     consumed: uint (0)
     dec: ZstdDecoder
+    out: ZstdRawBuf (ZstdRawBuf { min_cap: 262144 })
     out_pos: uint (0)
     in_frame: bool (false)
     finished: bool (false)
@@ -139,7 +225,7 @@ class ZstdStreamDecoder {
             dec: ZstdDecoder {
                 in_data: null.@cast(*[u8])
                 in_len: 0
-                out: ByteBuffer.new(65536)
+                out: zstd_idle_buf
                 limit: uint.$max
             }
         }
@@ -150,7 +236,7 @@ class ZstdStreamDecoder {
         this.in_buf.clear()
         this.in_pos = 0
         this.consumed = 0
-        this.dec.out.clear()
+        this.out.clear()
         this.dec.reset_frame()
         this.out_pos = 0
         this.in_frame = false
@@ -171,15 +257,22 @@ class ZstdStreamDecoder {
 
     fn refill() bool !io.IoError {
         if this.in_pos > 0 {
-            this.in_buf.clear_until(this.in_pos)
-            this.in_pos = 0
+            if this.in_pos >= this.in_buf.length {
+                this.in_buf.clear()
+                this.in_pos = 0
+            } else if this.in_buf.size - this.in_buf.length < 65536 {
+                this.in_buf.clear_until(this.in_pos)
+                this.in_pos = 0
+            }
         }
-        let count = this.source.read(this.read_chunk) ! {
+        this.in_buf.reserve(65536)
+        let spare = this.in_buf.view_spare(65536)
+        let count = this.source.read(spare) ! {
             if E == .closed : return false
             throw E
         }
         if count == 0 : return false
-        this.in_buf.write(this.read_chunk.view(0, count))
+        this.in_buf.skip(count)
         this.consumed += count
         return true
     }
@@ -256,7 +349,7 @@ class ZstdStreamDecoder {
 
             let dec = this.dec
             dec.reset_frame()
-            dec.out.clear()
+            this.out.clear()
             this.out_pos = 0
 
             let hdr = zstd_parse_frame_header(this) !>
@@ -289,34 +382,35 @@ class ZstdStreamDecoder {
         let block_size = header >> 3
 
         let dec = this.dec
-        let out_before = dec.out.length
+        let out = this.out
+        let out_before = out.length
 
         if block_type == 0 {
             if block_size > this.max_block_size : throw .invalid_input
             if block_size > 0 {
                 this.ensure(block_size) !>
-                dec.out.write(this.in_buf.view(this.in_pos, block_size))
+                out.write(this.in_buf.view(this.in_pos, block_size))
                 this.in_pos += block_size
             }
         } else if block_type == 1 {
             if block_size > this.max_block_size : throw .invalid_input
             let b = (this.read_u8() !>).to(u8)
-            dec.out.fill(b, block_size)
+            out.fill(b, block_size)
         } else if block_type == 2 {
             if block_size > ZSTD_MAX_BLOCK_SIZE || block_size > this.max_block_size : throw .invalid_input
             this.ensure(block_size) !>
             let blk = this.in_buf.view(this.in_pos, block_size)
             this.in_pos += block_size
-            dec.decode_compressed_block(blk, 0, this.window_size, this.max_block_size) !>
+            dec.decode_compressed_block(out, blk, 0, this.window_size, this.max_block_size) !>
         } else {
             throw .invalid_input
         }
 
-        let produced = dec.out.length - out_before
+        let produced = out.length - out_before
         this.frame_produced += produced
         if this.has_fcs && this.frame_produced > this.fcs : throw .invalid_input
         if this.has_checksum && produced > 0 {
-            this.xxh.update(produced_bytes(dec.out, out_before))
+            this.xxh.update(out.view(out_before, produced))
         }
 
         if last_block {
@@ -331,7 +425,7 @@ class ZstdStreamDecoder {
     }
 
     fn compact() {
-        let out = this.dec.out
+        let out = this.out
         if !this.in_frame {
             if this.out_pos >= out.length {
                 out.clear()
@@ -351,11 +445,10 @@ class ZstdStreamDecoder {
 
     fn read_inner(buf: local mut &[u8]) uint !CompressError {
         while true {
-            let avail = this.dec.out.length - this.out_pos
+            let avail = this.out.length - this.out_pos
             if avail > 0 {
                 let count = avail > buf.length ? buf.length : avail
-                let view = this.dec.out.view(this.out_pos, count)
-                mem.copy(view, buf)
+                @unsafe : mem.copy_bytes(this.out.data.@offset(this.out_pos), buf.data, count)
                 this.out_pos += count
                 this.compact()
                 return count
