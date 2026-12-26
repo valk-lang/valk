@@ -1096,6 +1096,23 @@ check_with_init "workspace/symbol reflects edits in open files" '"name":"ws_rena
     "$(printf '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://%s","text":"fn ws_renamed_entry() uint { return 1 }\\n"}}}' "$workdir/ws-sym/src/main.valk")" \
     '{"jsonrpc":"2.0","id":3,"method":"workspace/symbol","params":{"query":"ws_renamed"}}'
 
+# Monorepo root with valk.json (no root src/) scans direct child sub-packages
+mkdir -p "$workdir/ws-mono/tool-a/src" "$workdir/ws-mono/tool-b/src"
+printf '{"make":{"tool-a":{"dir":"tool-a"},"tool-b":{"dir":"tool-b"}}}\n' > "$workdir/ws-mono/valk.json"
+printf '{"src":"src"}\n' > "$workdir/ws-mono/tool-a/valk.json"
+printf '{"src":"src"}\n' > "$workdir/ws-mono/tool-b/valk.json"
+cat > "$workdir/ws-mono/tool-a/src/main.valk" <<'EOF'
+fn mono_alpha_fn() uint { return 1 }
+EOF
+cat > "$workdir/ws-mono/tool-b/src/main.valk" <<'EOF'
+fn mono_beta_fn() uint { return 2 }
+EOF
+init_mono=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://%s"}}' "$workdir/ws-mono")
+check_with_init "workspace/symbol discovers sub-packages under make-only root valk.json (tool-a)" '"name":"mono_alpha_fn"' \
+    "$init_mono" "$(ws_query "mono_alpha")"
+check_with_init "workspace/symbol discovers sub-packages under make-only root valk.json (tool-b)" '"name":"mono_beta_fn"' \
+    "$init_mono" "$(ws_query "mono_beta")"
+
 # Result cap (<= 200) on a large workspace (the compiler repo itself)
 count=$((count + 1))
 echo "> workspace/symbol caps results at 200 on a large workspace"

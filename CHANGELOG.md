@@ -16,6 +16,7 @@
   + Fixed property declaration semantic tokens, added semantic tokens for union variants, groups/group methods, enum items/methods, and qualified `ns.Symbol` namespace prefixes
   + Added `use` statement hover, go-to-definition, completion (`use `, `use valk.`, `use dep.`), and semantic tokens; indexed `valk.json`/`vendor/` dependencies in `workspace/symbol` and auto-import quickfixes (respecting custom dependency `src` dirs and 0.12 `local struct`, `local fn`, and `@shared` declarations)
   + Fixed `lsp_decl_signature` body-skipping for string interpolation (`%{ ... }`) and fields named `get`/`set`
+  + Discovered direct child sub-packages in `workspace/symbol` when the workspace root has a `valk.json` without a root `src` directory (e.g. multi-binary repos)
 + Fix (`valk.http`): preserved HTTP/2 inline accept-encoding flags when materializing streams on yield
 + Fix (compiler): skip redundant `zext i64 to i64` in `$mask_bits` for 64-lane vectors (`u8x64`/`i8x64`)
 + Compiler & SIMD: switched `--release` LLVM backend codegen to `LLVMCodeGenLevelAggressive` (`-O3`), added `$target_avx512bw` and `core.CpuFeature.avx512bw`, and extended `$lookup` on x64 to 64-lane byte vectors (`u8x64`/`i8x64`) via `vpshufb zmm`
