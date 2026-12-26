@@ -142,7 +142,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 
 ```js
 // A CPU feature that `cpu_has` checks at run time, for code with a `$target_` variant.
-+ enum CpuFeature { ssse3, sse41, avx2, pclmul }
++ enum CpuFeature { ssse3, sse41, avx2, avx512bw, pclmul }
 // How `Process.start` connects one standard stream of a child.
 + enum Stdio { inherit, pipe, discard }
 ```
@@ -2434,7 +2434,7 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
 + fn await_last() void
 // Yields the current coroutine once it has run for at least `slice_ms` milliseconds since its last resume or yield, and returns whether it yielded.
 + fn makeway(slice_ms: uint (5)) bool
-// Unmaps the coroutine stacks this thread keeps for reuse; called when the thread stops.
+// Releases the coroutine stacks this thread keeps for reuse; called when the thread stops.
 + fn stack_cache_release() void
 // Takes the calling thread's alternate signal stack down; the runtime calls it at thread end.
 + fn stack_guard_free() void
