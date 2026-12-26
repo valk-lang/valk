@@ -145,7 +145,8 @@ Optimization hints: `$inline`, `$noinline`, `$cold`, `$hot`, `$likely(cond)`, `$
   - Owned tree / typed structs: `json.decode(src)`, `json.decode_to[T](src)`, `json.encode(val)`, `json.encode_into(val, out)`.
   - Reusable mutable arena DOM (fast parse/edit/encode): `let doc = json.Document.new()`, `let root = doc.parse(src) !>`, `root.set_bool("ok", true)`, `root["items"].append_int(1)`, `root.remove("old")`, `root.encode_into(buf) !>`, `doc.clear()`.
 - **`valk.time`:** `DateTime.now()`, `DateTime.now_in_zone(zone)`, `DateTime.new_in_zone(...)`, `DateTime.from_format_in_zone(...)`, `time.sleep_ms(ms)`, `time.mono_ns()`.
-- **Other namespaces:** `valk.fs`, `valk.io`, `valk.net`, `valk.sync`, `valk.thread`, `valk.coro`, `valk.crypto`, `valk.compress` (gzip/deflate/zstd), `valk.regex`, `valk.template`, `valk.html`, `valk.url`, `valk.markdown`, `valk.log`, `valk.math`, `valk.mem`, `valk.ansi`, `valk.signal`, `valk.validate`.
+- **`valk.fs`:** `fs.read`/`write`/`stat`/`glob`, `fs.read_dir(path)` (`next`, `next_into`, `next_with_kind` returning `DirEntryInfo { name, kind }` without extra `stat`), and cross-platform read-only `fs.mmap(path)` (`MappedFile` with `$view`/`$auto` `&[u8]`, `close()`, and zero-copy `imut fs.MappedFile` cross-thread sharing).
+- **Other namespaces:** `valk.io`, `valk.net`, `valk.sync`, `valk.thread`, `valk.coro`, `valk.crypto`, `valk.compress` (gzip/deflate/zstd), `valk.regex`, `valk.template`, `valk.html`, `valk.url`, `valk.markdown`, `valk.log`, `valk.math`, `valk.mem`, `valk.ansi`, `valk.signal`, `valk.validate`.
 
 ## Common Pitfalls & Tests
 

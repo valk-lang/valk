@@ -1,0 +1,147 @@
+use ext
+use io
+use core
+use gc
+
+#if OS == "win"
+value WIN_PAGE_READONLY (0x02)
+value WIN_FILE_MAP_READ (0x0004)
+#else
+value POSIX_PROT_READ (1)
+value POSIX_MAP_PRIVATE (2)
+#end
+
+/// Maps the regular file at `path` into memory for read-only access.
+///
+/// The OS file descriptor or handle is closed immediately after mapping; only the virtual
+/// mapping remains open until `close` or garbage collection. Mapping an empty (0-byte) regular
+/// file succeeds and returns an empty `MappedFile`.
+///
+/// Throws `.open` when `path` cannot be opened or is not a regular file (e.g. a directory or
+/// pipe), and `.os` when the OS refuses the mapping.
++ fn mmap(path: String) MappedFile !io.IoError {
+    @unsafe {
+        #if OS == "win"
+        let wide_path = windows_path(path) ! throw .open
+        let handle = ext.CreateFileW(
+            wide_path.items().@cast(ptr),
+            ext.GENERIC_READ,
+            ext.FILE_SHARE_READ | ext.FILE_SHARE_WRITE | ext.FILE_SHARE_DELETE,
+            null,
+            ext.OPEN_EXISTING,
+            ext.FILE_ATTRIBUTE_NORMAL,
+            0
+        )
+        if handle == ext.INVALID_HANDLE_VALUE : throw .open
+
+        let info: ext.BY_HANDLE_FILE_INFORMATION = @undefined
+        let info_ok = ext.GetFileInformationByHandle(handle, @ref(info))
+        if info_ok == 0 || (info.dwFileAttributes & ext.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            ext.CloseHandle(handle)
+            throw .open
+        }
+        let size = (info.nFileSizeHigh.to(uint) << 32) | info.nFileSizeLow
+        if size == 0 {
+            ext.CloseHandle(handle)
+            return MappedFile { length: 0 }
+        }
+
+        let mapping = ext.CreateFileMappingW(handle, null, WIN_PAGE_READONLY, 0, 0, null)
+        ext.CloseHandle(handle)
+        if mapping == 0 : throw .os
+
+        let base = ext.MapViewOfFile(mapping, WIN_FILE_MAP_READ, 0, 0, 0)
+        ext.CloseHandle(mapping)
+        if !isset(base) : throw .os
+
+        return MappedFile { length: size, data: base }
+        #else
+        let fd = ext.open(path.data_cstring, ext.O_RDONLY | ext.O_CLOEXEC, 0)
+        if fd < 0 && io.collected_descriptors() {
+            fd = ext.open(path.data_cstring, ext.O_RDONLY | ext.O_CLOEXEC, 0)
+        }
+        if fd < 0 : throw .open
+
+        let st: ext.libc_stat = @undefined
+        if ext.fstat(fd, @ref(st)) != 0 {
+            ext.close(fd)
+            throw .open
+        }
+        if (st.st_mode & ext.S_IFMT) != ext.S_IFREG {
+            ext.close(fd)
+            throw .open
+        }
+        let size: uint = st.st_size < 0 ? 0 : st.st_size.to(uint)
+        if size == 0 {
+            ext.close(fd)
+            return MappedFile { length: 0 }
+        }
+
+        let mapped = ext.mmap(null, size, POSIX_PROT_READ, POSIX_MAP_PRIVATE, fd, 0)
+        ext.close(fd)
+        if mapped.@cast(uint) == uint.$max : throw .os
+
+        return MappedFile { length: size, data: mapped }
+        #end
+    }
+}
+
+/// A read-only memory-mapped file; see `mmap`.
+///
+/// Converts implicitly to `&[u8]` (`$auto`) and supports `&mapped[offset .. length]` (`$view`).
+/// Views keep the `MappedFile` alive for GC until dropped, and a fresh `MappedFile` can move
+/// directly into `imut MappedFile` to share read-only across worker threads without copying.
+/// Call `close` to unmap deterministically; existing views must not be read after `close`.
++ class MappedFile is io.Closer {
+    /// Length of the mapped file in bytes (0 when empty or closed).
+    ~ length: uint (0)
+    /// Whether `close` has been called.
+    ~ closed: bool (false)
+    - data: ptr (0.@cast(ptr))
+
+    /// Returns whether the mapping has zero bytes (empty file or closed).
+    + fn is_empty() bool $inline @threadsafe {
+        return this.length == 0
+    }
+
+    /// Returns a read-only view of up to `length` bytes starting at `offset`.
+    ///
+    /// Out-of-range offsets or a closed mapping return an empty slice. Marked `$auto` (converts
+    /// to `&[u8]` / `local &[u8]`) and `$view` (backs `&mapped[offset .. length]`).
+    + fn view(offset: uint (0), length: uint (uint.$max)) &[u8] $view $auto $inline @threadsafe {
+        let total = this.length
+        if this.closed || total == 0 || offset >= total {
+            @unsafe : return [u8]{ owner: null, data: 0.@cast(*[u8]), length: 0 }
+        }
+        let avail = total - offset
+        if length > avail : length = avail
+        @unsafe {
+            return [u8]{ owner: this.@cast(gc.GcPtr), data: this.data.@offset(offset).@cast(*[u8]), length: length }
+        }
+    }
+
+    /// Unmaps the file immediately; calling it again does nothing.
+    ///
+    /// Existing views obtained from `view` must not be read after `close`. Throws `.os` when
+    /// the OS reports an unmap failure.
+    + fn close() !io.IoError {
+        if this.closed : return
+        this.closed = true
+        let base = this.data
+        let size = this.length
+        this.data = 0.@cast(ptr)
+        this.length = 0
+        if size == 0 || base.@cast(uint) == 0 : return
+        @unsafe {
+            #if OS == "win"
+            if ext.UnmapViewOfFile(base) == 0 : throw .os
+            #else
+            if ext.munmap(base, size) != 0 : throw .os
+            #end
+        }
+    }
+
+    fn _on_free() {
+        this.close() ! core.cleanup_warning("Failed to unmap file", __FILE__, __LINE__)
+    }
+}

@@ -31,6 +31,9 @@
 + Memory & safety (`valk.mem` & compiler):
   + Added `mem.fill_bytes(adr, length, value)`, `mem.fill(view, value)`, `mem.view[T](adr, length) local &[T]`, and `mem.view_mut[T](adr, length) local mut &[T]` for unmanaged buffers (enforcing `@unsafe`, forbidding GC-referenced `T`, and keeping returned views non-escaping `local`)
   + Fixed `value_call_lends_local` so calls taking raw pointers (`ptr` / `*T` / `*[T]`) never upgrade a `local` borrow return type to an owned borrow
++ Filesystem (`valk.fs`):
+  + Added cross-platform read-only `fs.mmap(path)` returning `fs.MappedFile` (`$auto` / `$view`, GC-pinned views, deterministic `close()` / `_on_free()`, 0-byte file support, and `@threadsafe` views for zero-copy `imut fs.MappedFile` sharing across threads)
+  + Made `fs.DirEntryKind`, `fs.DirEntryInfo`, and `DirIterator.next_with_kind()` public for stat-free directory entry kind inspection
 
 + Release 0.12.1
 + Safety & compiler:
