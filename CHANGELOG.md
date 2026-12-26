@@ -35,8 +35,10 @@
 + Filesystem (`valk.fs`):
   + Added cross-platform read-only `fs.mmap(path)` returning `fs.MappedFile` (`$auto` / `$view`, GC-pinned views, deterministic `close()` / `_on_free()`, 0-byte file support, and `@threadsafe` views for zero-copy `imut fs.MappedFile` sharing across threads)
   + Made `fs.DirEntryKind`, `fs.DirEntryInfo`, and `DirIterator.next_with_kind()` public for stat-free directory entry kind inspection
-+ Stdlib (`valk.io` & `valk.thread`):
-  + Added `io.StdStream.is_terminal()` (`io.stdin().is_terminal()`, `io.stdout().is_terminal()`, `io.stderr().is_terminal()`) and `thread.yield()` across Linux, macOS, Windows, and WASM (`is_terminal`)
+  + Added `fs.open_dir(path)` / `fs.Dir` handle API (`open_dir`, `open`, `stream`, `stat`, `read_into`, and zero-alloc `each_entry` backed by `getdents64` on Linux, `openat`/`fstatat`/`fdopendir` on macOS, and stack UTF-8 `FindFirstFileW` on Windows)
+  + Added `allocated_size`, `device`, and `links` fields to `fs.FileInfo`, `fs.lstat(path)`, `fs.MappedFile.advise(MemoryAdvice)`, and positional `FileStream.read_at` / `write_at`
++ Stdlib (`valk.core`, `valk.io`, `valk.signal`, `valk.thread`):
+  + Added `io.StdStream.is_terminal()`, `thread.yield()`, `core.exit_fast(code)` (`_exit`), and `signal.ignore_pipe()` / `signal.restore_pipe()`
 
 + Release 0.12.1
 + Safety & compiler:

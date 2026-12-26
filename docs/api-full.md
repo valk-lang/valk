@@ -415,6 +415,8 @@ How `Process.start` connects one standard stream of a child.
 + fn exec(cmd: String, print_output: bool (false), capture_stderr: bool (true)) (i32, String)
 // Ends the process with exit code `code`.
 + fn exit(code: i32) void
+// Immediately terminates the process with exit code `code` without running exit hooks, C destructors, or thread teardown (`_exit`).
++ fn exit_fast(code: i32) void
 // Formats floating-point `value` using format specifier `spec` (e.g. `".2f"`, `"08.2f"`, `".3e"`).
 + fn format_float(value: f64, spec: local &[u8]) String !SyntaxError
 // Formats floating-point `value` using format specifier `spec` to `out` and returns the bytes written.
@@ -529,6 +531,14 @@ Ends the process with exit code `code`.
 
 C exit handlers run, unlike with `panic`; `defer` blocks, other coroutines and other
 threads do not get to finish.
+
+### exit_fast
+
+Immediately terminates the process with exit code `code` without running exit hooks,
+C destructors, or thread teardown (`_exit`).
+
+Useful for CLI tools that have already flushed output and want minimal exit latency.
+Marked `$exit`: the compiler knows a call never returns.
 
 ### format_float
 
@@ -11036,6 +11046,8 @@ Counted in bytes, or in UTF-16 units on Windows.
 + enum DirEntryKind { unknown, file, dir, link }
 // The kind of file system entry reported by `stat`.
 + enum FileKind { file, directory, other }
+// Kernel paging hint passed to `MappedFile.advise`.
++ enum MemoryAdvice { normal, sequential, random, willneed, dontneed }
 // The kind of filesystem change reported by `fs.Watcher`.
 + enum WatchEventKind { create, modify, remove, rename }
 // How `open` treats the contents of a file it opens for writing.
@@ -11053,6 +11065,10 @@ reparse points — report `.unknown`, so callers can fall back to `stat` or `is_
 ### FileKind
 
 The kind of file system entry reported by `stat`.
+
+### MemoryAdvice
+
+Kernel paging hint passed to `MappedFile.advise`.
 
 ### WatchEventKind
 
@@ -11115,6 +11131,8 @@ How `open` treats the contents of a file it opens for writing.
 + fn is_symlink(path: String) bool
 // Takes a lock on the file at `path`, creating the file when it is missing, and returns it; also `FileLock.new`.
 + fn lock(path: String, exclusive: bool (true), timeout_ms: uint (0)) FileLock !io:IoError
+// Returns the metadata of the entry at `path` without following a final symlink.
++ fn lstat(path: String) FileInfo !io:IoError
 // Returns the MIME type for a file extension given without the dot, such as `png`.
 + fn mime_type(ext_without_dot: local &[u8]) String
 // Maps the regular file at `path` into memory for read-only access.
@@ -11125,6 +11143,8 @@ How `open` treats the contents of a file it opens for writing.
 + fn move(from_path: String, to_path: String) void !io:IoError
 // Opens the file at `path` and returns its raw descriptor.
 + fn open(path: String, options: ?OpenOptions (null)) i32 !io:IoError
+// Opens the directory at `path` as a `Dir` handle for fast relative operations (`open_dir`, `open`, `stream`, `stat`, `each_entry`).
++ fn open_dir(path: String) Dir !io:IoError
 // Returns `path` as a `Path`, for chaining path methods.
 + fn path(path: String) Path
 // Reads the whole file at `path` into a string.
@@ -11361,6 +11381,13 @@ one process conflict like locks from two processes. `timeout_ms` 0 waits forever
 Throws `open` when the file cannot be opened or created, `timeout` when `timeout_ms`
 passes first, and `os` when the system refuses.
 
+### lstat
+
+Returns the metadata of the entry at `path` without following a final symlink.
+
+For a symbolic link, `kind` is `FileKind.other`. Throws `.open` when `path` cannot be
+inspected.
+
 ### mime_type
 
 Returns the MIME type for a file extension given without the dot, such as `png`.
@@ -11401,6 +11428,18 @@ position instead. Throws `.open` when the options conflict (neither `read` nor `
 `create` without `write`, `exclusive` without `create`) or the OS refuses. On Windows the
 handle is opened for overlapped I/O, and other handles may only read the file while it is
 open. In `WriteMode.append` every write goes to the end of the file on every OS.
+
+### open_dir
+
+Opens the directory at `path` as a `Dir` handle for fast relative operations (`open_dir`,
+`open`, `stream`, `stat`, `each_entry`).
+
+On Linux and macOS this holds an open directory descriptor (`O_DIRECTORY | O_CLOEXEC`) and
+performs child lookups via `openat` / `fstatat` without allocating intermediate path strings;
+on Linux `each_entry` reads entries directly via `getdents64`. On Windows it tracks the
+directory path and uses `FindFirstFileW` with stack UTF-8 conversion.
+
+Throws `.open` when `path` cannot be opened or is not a directory.
 
 ### path
 
@@ -11547,6 +11586,87 @@ reader's error when `reader` fails; a partly written file is left in place.
 ## Classes for 'fs'
 
 ```js
+// An open directory handle for fast relative operations; see `open_dir`.
++ class Dir is Closer {
+    // Whether `close` has been called.
+    ~ closed: bool
+
+    // Closes the directory handle; calling it again does nothing.
+    + fn close() void !io:IoError
+    // Visits every entry in this directory (skipping `.` and `..`) without allocating a `String` per entry.
+    + fn each_entry(visit: local fn(local &[u8], DirEntryKind)(bool)) void !io:IoError
+    // Opens a child file relative to this directory and returns its raw `Fd`.
+    + fn open(name: local &[u8], options: ?OpenOptions (null)) i32 !io:IoError
+    // Opens a child directory relative to this directory.
+    + fn open_dir(name: local &[u8]) Dir !io:IoError
+    // Streams the contents of a child file directly into `out`, returning the bytes read.
+    + fn read_into(name: local &[u8], out: Writer, chunk_size: uint (65536)) uint !io:IoError
+    // Returns metadata for a child entry relative to this directory (`fstatat` on POSIX).
+    + fn stat(name: local &[u8], follow_links: bool (true)) FileInfo !io:IoError
+    // Opens a child file relative to this directory as a `FileStream`.
+    + fn stream(name: local &[u8], options: ?OpenOptions (null)) FileStream !io:IoError
+}
+```
+
+### Dir
+
+An open directory handle for fast relative operations; see `open_dir`.
+
+The underlying handle is released on `close` or when garbage-collected.
+
+#### closed
+
+Whether `close` has been called.
+
+#### close
+
+Closes the directory handle; calling it again does nothing.
+
+Throws `.os` when the OS reports a failure.
+
+#### each_entry
+
+Visits every entry in this directory (skipping `.` and `..`) without allocating a `String`
+per entry.
+
+Passes each bare entry name as `local &[u8]` and its OS-reported `DirEntryKind` to
+`visit`. Return `true` to continue or `false` to stop early. Repeated calls rewind to the
+start of the directory. Throws `.closed` after `close` and `.read` on OS failure.
+
+#### open
+
+Opens a child file relative to this directory and returns its raw `Fd`.
+
+`options` work as for `fs.open`. Throws `.closed` after `close` and `.open` on failure.
+
+#### open_dir
+
+Opens a child directory relative to this directory.
+
+Throws `.closed` after `close` and `.open` when the child cannot be opened or is not a
+directory.
+
+#### read_into
+
+Streams the contents of a child file directly into `out`, returning the bytes read.
+
+Throws `.closed` after `close`, `.open` if the file cannot be opened, `.read` on read
+failure, or `out`'s error on write failure.
+
+#### stat
+
+Returns metadata for a child entry relative to this directory (`fstatat` on POSIX).
+
+Follows symlinks by default; pass `follow_links: false` for `lstat`-style behavior.
+Throws `.closed` after `close` and `.open` when the entry cannot be inspected.
+
+#### stream
+
+Opens a child file relative to this directory as a `FileStream`.
+
+`options` work as for `fs.open`. Throws `.closed` after `close` and `.open` on failure.
+
+```js
 // A directory entry's bare name together with its OS-reported kind; see `DirIterator.next_with_kind`.
 + struct DirEntryInfo {
     // OS-reported entry kind; may be `.unknown` when the file system does not record it.
@@ -11628,12 +11748,18 @@ call. When the file system does not populate entry kinds (or on Windows reparse 
 ```js
 // Metadata of a file system entry, as returned by `stat`.
 + struct FileInfo {
+    // Allocated disk space in bytes (`st_blocks * 512` on POSIX; equals `size` on Windows).
+    + allocated_size: uint
     // Last status change (contents, metadata or a rename onto the path) in nanoseconds since the Unix epoch. It cannot be set back, unlike `modified_time`. On Windows it is the modification time.
     + changed_time: uint
+    // Volume or filesystem device identifier (`st_dev` on POSIX; volume serial on Windows).
+    + device: uint
     // The file's number on its volume: the inode, or the file index on Windows.
     + inode: uint
     // Whether the entry is a file, a directory or something else.
     + kind: FileKind
+    // Number of hard links pointing to this entry (`st_nlink` on POSIX; `nNumberOfLinks` on Windows).
+    + links: uint
     // Last modification time in nanoseconds since the Unix epoch.
     + modified_time: uint
     // Permission bits such as `0c644`.
@@ -11647,11 +11773,19 @@ call. When the file system does not populate entry kinds (or on Windows reparse 
 
 Metadata of a file system entry, as returned by `stat`.
 
+#### allocated_size
+
+Allocated disk space in bytes (`st_blocks * 512` on POSIX; equals `size` on Windows).
+
 #### changed_time
 
 Last status change (contents, metadata or a rename onto the path) in nanoseconds since
 the Unix epoch. It cannot be set back, unlike `modified_time`. On Windows it is the
 modification time.
+
+#### device
+
+Volume or filesystem device identifier (`st_dev` on POSIX; volume serial on Windows).
 
 #### inode
 
@@ -11660,6 +11794,10 @@ The file's number on its volume: the inode, or the file index on Windows.
 #### kind
 
 Whether the entry is a file, a directory or something else.
+
+#### links
+
+Number of hard links pointing to this entry (`st_nlink` on POSIX; `nNumberOfLinks` on Windows).
 
 #### modified_time
 
@@ -11745,12 +11883,16 @@ Throws `os` when the system reports a failure.
     + fn close() void !io:IoError
     // Reads up to `buf.length` bytes at `position` and advances past them.
     + fn read(buf: local mut &[u8]) uint !io:IoError
+    // Reads up to `buf.length` bytes starting at `offset` without changing `position`.
+    + fn read_at(offset: uint, buf: local mut &[u8]) uint !io:IoError
     // Moves `position` to `offset` bytes from `from` and returns the new position.
     + fn seek(offset: int, from: SeekFrom (io.SeekFrom.start)) uint !io:IoError
     // Flushes the written data to disk.
     + fn sync(data_only: bool (false)) void !io:IoError
     // Writes all of `data` at `position`, advances past it and returns `data.length`.
     + fn write(data: local &[u8]) uint !io:IoError
+    // Writes all of `data` starting at `offset` without changing `position`, returning `data.length`.
+    + fn write_at(offset: uint, data: local &[u8]) uint !io:IoError
 }
 ```
 
@@ -11787,6 +11929,14 @@ its descriptor: later reads return 0, but seeks throw `.closed`. A stream opened
 writing stays open. Throws `.read` when the stream was not opened for reading and
 `.closed` after `close`.
 
+#### read_at
+
+Reads up to `buf.length` bytes starting at `offset` without changing `position`.
+
+Returns 0 at or past the end of the file, and never closes the stream automatically.
+Throws `.read` when the stream was not opened for reading or the OS fails, and `.closed`
+after `close`.
+
 #### seek
 
 Moves `position` to `offset` bytes from `from` and returns the new position.
@@ -11808,6 +11958,14 @@ Writes all of `data` at `position`, advances past it and returns `data.length`.
 
 In `WriteMode.append` every write goes to the end of the file. Throws `.write` when the
 stream was not opened for writing or the OS fails, and `.closed` when it is closed.
+
+#### write_at
+
+Writes all of `data` starting at `offset` without changing `position`, returning
+`data.length`.
+
+Throws `.write` when the stream was not opened for writing or the OS fails, and `.closed`
+after `close`.
 
 ```js
 // A file held in memory, such as an HTTP upload, with a name and MIME type.
@@ -11894,6 +12052,8 @@ Writes the bytes to `out` and returns the count, without copying them first.
     // Length of the mapped file in bytes (0 when empty or closed).
     ~ length: uint
 
+    // Passes a memory access pattern hint (`madvise`) to the OS kernel for this mapping.
+    + fn advise(advice: MemoryAdvice) void !io:IoError
     // Unmaps the file immediately; calling it again does nothing.
     + fn close() void !io:IoError
     // Returns whether the mapping has zero bytes (empty file or closed).
@@ -11919,6 +12079,13 @@ Whether `close` has been called.
 #### length
 
 Length of the mapped file in bytes (0 when empty or closed).
+
+#### advise
+
+Passes a memory access pattern hint (`madvise`) to the OS kernel for this mapping.
+
+Does nothing on Windows, empty mappings, or after `close`. Throws `.os` if the OS rejects
+the hint.
 
 #### close
 
@@ -20549,6 +20716,8 @@ throws `unsupported` for them there.
 + fn cancel_on_shutdown(token: CancelToken) void !SignalError
 // Makes the process ignore `sig` and drops the tokens, callbacks and waiters registered for it.
 + fn ignore(sig: Signal) void !SignalError
+// Ignores `SIGPIPE` process-wide so writes to closed pipes or sockets return an error instead of terminating the process; does nothing on Windows.
++ fn ignore_pipe() void
 // Returns the OS signal number of `sig`; throws `unsupported` when the platform lacks it.
 + fn number(sig: Signal) i32 !SignalError
 // Runs `callback` on the dispatcher thread each time `sig` arrives.
@@ -20557,6 +20726,8 @@ throws `unsupported` for them there.
 + fn raise(sig: Signal) void !SignalError
 // Restores the default action of `sig` and drops what was registered for it.
 + fn restore(sig: Signal) void !SignalError
+// Restores the default `SIGPIPE` action so writes to closed pipes terminate the process immediately (standard Unix CLI pipeline behavior); does nothing on Windows.
++ fn restore_pipe() void
 // Waits until `sig` arrives; returns false when `timeout_ms` (0 = forever) ran out first.
 + fn wait(sig: Signal, timeout_ms: uint (0)) bool !SignalError
 ```
@@ -20582,6 +20753,11 @@ Makes the process ignore `sig` and drops the tokens, callbacks and waiters regis
 
 Pending `wait` calls for `sig` are woken and return false.
 
+### ignore_pipe
+
+Ignores `SIGPIPE` process-wide so writes to closed pipes or sockets return an error instead
+of terminating the process; does nothing on Windows.
+
 ### number
 
 Returns the OS signal number of `sig`; throws `unsupported` when the platform lacks it.
@@ -20603,6 +20779,11 @@ Sends `sig` to this process through C `raise`; throws `unsupported` when the pla
 Restores the default action of `sig` and drops what was registered for it.
 
 Pending `wait` calls for `sig` are woken and return false.
+
+### restore_pipe
+
+Restores the default `SIGPIPE` action so writes to closed pipes terminate the process
+immediately (standard Unix CLI pipeline behavior); does nothing on Windows.
 
 ### wait
 

@@ -30,18 +30,25 @@ use io
     + changed_time: uint (0)
     /// The file's number on its volume: the inode, or the file index on Windows.
     + inode: uint (0)
+    /// Allocated disk space in bytes (`st_blocks * 512` on POSIX; equals `size` on Windows).
+    + allocated_size: uint (0)
+    /// Volume or filesystem device identifier (`st_dev` on POSIX; volume serial on Windows).
+    + device: uint (0)
+    /// Number of hard links pointing to this entry (`st_nlink` on POSIX; `nNumberOfLinks` on Windows).
+    + links: uint (1)
 }
 
-/// Returns the metadata of the entry at `path`, following symlinks.
-///
-/// Throws `.open` when `path` cannot be inspected.
-+ fn stat(path: String) FileInfo !io.IoError {
+#if OS == "win"
+value WIN_FILE_FLAG_OPEN_REPARSE_POINT (0x00200000)
+
+fn stat_win(path: String, follow_links: bool) FileInfo !io.IoError {
     @unsafe {
-        #if OS == "win"
         let wide_path = windows_path(path) ! throw .open
+        let flags: u32 = ext.FILE_FLAG_BACKUP_SEMANTICS
+        if !follow_links : flags = flags | WIN_FILE_FLAG_OPEN_REPARSE_POINT
         let handle = ext.CreateFileW(wide_path.items().@cast(ptr), ext.FILE_READ_ATTRIBUTES,
             ext.FILE_SHARE_READ | ext.FILE_SHARE_WRITE | ext.FILE_SHARE_DELETE, null,
-            ext.OPEN_EXISTING, ext.FILE_FLAG_BACKUP_SEMANTICS, 0)
+            ext.OPEN_EXISTING, flags, 0)
         if handle == ext.INVALID_HANDLE_VALUE : throw .open
         let data: ext.BY_HANDLE_FILE_INFORMATION = @undefined
         let ok = ext.GetFileInformationByHandle(handle, @ref(data))
@@ -49,42 +56,84 @@ use io
         if ok == 0 : throw .open
         if closed == 0 : throw .os
         let directory = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_DIRECTORY) != 0
+        let reparse = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_REPARSE_POINT) != 0
         let permissions: u32 = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_READONLY) != 0 ? 0c444 : 0c666
         if directory : permissions = permissions | 0c111
         let ticks = (data.ftLastWriteTime.dwHighDateTime.to(uint) << 32) | data.ftLastWriteTime.dwLowDateTime
         let ts: uint = ticks > 116444736000000000 ? (ticks - 116444736000000000) * 100 : 0
+        let sz = (data.nFileSizeHigh.to(uint) << 32) | data.nFileSizeLow
+        let kind = (!follow_links && reparse) ? FileKind.other : (directory ? FileKind.directory : FileKind.file)
         return FileInfo {
-            size: (data.nFileSizeHigh.to(uint) << 32) | data.nFileSizeLow
-            kind: directory ? FileKind.directory : FileKind.file
+            size: sz
+            kind: kind
             permissions: permissions
             modified_time: ts
             changed_time: ts
             inode: (data.nFileIndexHigh.to(uint) << 32) | data.nFileIndexLow
+            allocated_size: sz
+            device: data.dwVolumeSerialNumber.to(uint)
+            links: data.nNumberOfLinks.to(uint)
         }
-        #else
+    }
+}
+#else
+fn libc_stat_to_file_info(data: ext.libc_stat) FileInfo {
+    let kind = FileKind.other
+    let mode = data.st_mode & ext.S_IFMT
+    if mode == ext.S_IFREG : kind = FileKind.file
+    else if mode == ext.S_IFDIR : kind = FileKind.directory
+    #if OS == "linux"
+    let modified = timespec_to_unix_ns(data.st_mtim)
+    let changed = timespec_to_unix_ns(data.st_ctim)
+    #elif OS == "macos"
+    let modified = timespec_to_unix_ns(data.st_mtimespec)
+    let changed = timespec_to_unix_ns(data.st_ctimespec)
+    #end
+    let sz: uint = data.st_size < 0 ? 0 : data.st_size.to(uint)
+    let alloc: uint = data.st_blocks < 0 ? 0 : data.st_blocks.to(uint) * 512
+    return FileInfo {
+        size: sz
+        kind: kind
+        permissions: (data.st_mode & 0c7777).to(u32)
+        modified_time: modified
+        changed_time: changed
+        inode: data.st_ino.to(uint)
+        allocated_size: alloc
+        device: data.st_dev.to(uint)
+        links: data.st_nlink.to(uint)
+    }
+}
+#end
+
+/// Returns the metadata of the entry at `path`, following symlinks.
+///
+/// Throws `.open` when `path` cannot be inspected.
++ fn stat(path: String) FileInfo !io.IoError {
+    #if OS == "win"
+    return stat_win(path, true) !>
+    #else
+    @unsafe {
         let data: ext.libc_stat = @undefined
         if ext.stat(path.data_cstring, @ref(data)) == -1 : throw .open
-        let kind = FileKind.other
-        let mode = data.st_mode & ext.S_IFMT
-        if mode == ext.S_IFREG : kind = FileKind.file
-        else if mode == ext.S_IFDIR : kind = FileKind.directory
-        #if OS == "linux"
-        let modified = timespec_to_unix_ns(data.st_mtim)
-        let changed = timespec_to_unix_ns(data.st_ctim)
-        #elif OS == "macos"
-        let modified = timespec_to_unix_ns(data.st_mtimespec)
-        let changed = timespec_to_unix_ns(data.st_ctimespec)
-        #end
-        return FileInfo {
-            size: data.st_size.to(uint)
-            kind: kind
-            permissions: (data.st_mode & 0c7777).to(u32)
-            modified_time: modified
-            changed_time: changed
-            inode: data.st_ino.to(uint)
-        }
-        #end
+        return libc_stat_to_file_info(data)
     }
+    #end
+}
+
+/// Returns the metadata of the entry at `path` without following a final symlink.
+///
+/// For a symbolic link, `kind` is `FileKind.other`. Throws `.open` when `path` cannot be
+/// inspected.
++ fn lstat(path: String) FileInfo !io.IoError {
+    #if OS == "win"
+    return stat_win(path, false) !>
+    #else
+    @unsafe {
+        let data: ext.libc_stat = @undefined
+        if ext.lstat(path.data_cstring, @ref(data)) == -1 : throw .open
+        return libc_stat_to_file_info(data)
+    }
+    #end
 }
 
 /// Sets the modification time of the entry at `path`, in nanoseconds since the Unix epoch

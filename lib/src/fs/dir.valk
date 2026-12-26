@@ -1,0 +1,379 @@
+use ext
+use io
+use core
+use mem
+
+#if OS == "linux"
+#if ARCH == "arm64"
+value LINUX_SYS_GETDENTS64 (61)
+#else
+value LINUX_SYS_GETDENTS64 (217)
+#end
+value DIR_DENTS_BUF_SIZE (32768)
+#end
+
+/// Opens the directory at `path` as a `Dir` handle for fast relative operations (`open_dir`,
+/// `open`, `stream`, `stat`, `each_entry`).
+///
+/// On Linux and macOS this holds an open directory descriptor (`O_DIRECTORY | O_CLOEXEC`) and
+/// performs child lookups via `openat` / `fstatat` without allocating intermediate path strings;
+/// on Linux `each_entry` reads entries directly via `getdents64`. On Windows it tracks the
+/// directory path and uses `FindFirstFileW` with stack UTF-8 conversion.
+///
+/// Throws `.open` when `path` cannot be opened or is not a directory.
++ fn open_dir(path: String) Dir !io.IoError {
+    #if OS == "win"
+    if !is_dir(path) : throw .open
+    return Dir { path: path }
+    #else
+    @unsafe {
+        let flags: i32 = ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC
+        let fd = ext.open(path.data_cstring, flags, 0)
+        if fd < 0 && io.collected_descriptors() : fd = ext.open(path.data_cstring, flags, 0)
+        if fd < 0 : throw .open
+        return Dir { fd: fd }
+    }
+    #end
+}
+
+#if OS != "win"
+// Invokes `op` with a NUL-terminated cstring copy of `name` using a 512-byte stack buffer for
+// typical entry names (zero heap allocation) and falling back to `mem.alloc` for long names.
+fn with_cstr_name[R](name: local &[u8], op: local fn(cstring)(R !io.IoError)) R !io.IoError {
+    let len = name.length
+    if len == 0 : throw .open
+    let has_nul = false
+    mem.find_char(name, 0) -> _ { has_nul = true } _
+    if has_nul : throw .open
+    @unsafe {
+        if len < 512 {
+            let buf: [u8 x 512] = @undefined
+            let dst = @ref(buf).@cast(ptr)
+            mem.copy_bytes(name.data, dst, len)
+            @ptrv(dst, u8, len) = 0
+            return op(dst.@cast(cstring)) !>
+        }
+        let heap = mem.alloc(len + 1)
+        mem.copy_bytes(name.data, heap, len)
+        @ptrv(heap, u8, len) = 0
+        let res = op(heap.@cast(cstring)) ! {
+            mem.free(heap)
+            throw E
+        }
+        mem.free(heap)
+        return res
+    }
+}
+#else
+// Encodes a NUL-terminated UTF-16 filename into a caller-provided UTF-8 buffer without heap
+// allocation, returning the number of UTF-8 bytes written.
+fn win_utf16_to_utf8_in(src: *u16, max_units: uint, out: local mut &[u8]) uint {
+    let i: uint = 0
+    let pos: uint = 0
+    let cap = out.length
+    let dst = out.data.@cast(ptr)
+    while i < max_units {
+        let unit = @ptrv(src, u16, i)
+        if unit == 0 : break
+        i++
+        let cp: u32 = unit.to(u32)
+        if unit >= 0xD800 && unit <= 0xDBFF && i < max_units {
+            let low = @ptrv(src, u16, i)
+            if low >= 0xDC00 && low <= 0xDFFF {
+                i++
+                cp = 0x10000 + (((unit.to(u32) - 0xD800) << 10) | (low.to(u32) - 0xDC00))
+            }
+        }
+        if cp < 0x80 {
+            if pos + 1 > cap : break
+            @ptrv(dst, u8, pos) = cp.to(u8)
+            pos++
+        } else if cp < 0x800 {
+            if pos + 2 > cap : break
+            @ptrv(dst, u8, pos) = (0xC0 | (cp >> 6)).to(u8)
+            @ptrv(dst, u8, pos + 1) = (0x80 | (cp & 0x3F)).to(u8)
+            pos += 2
+        } else if cp < 0x10000 {
+            if pos + 3 > cap : break
+            @ptrv(dst, u8, pos) = (0xE0 | (cp >> 12)).to(u8)
+            @ptrv(dst, u8, pos + 1) = (0x80 | ((cp >> 6) & 0x3F)).to(u8)
+            @ptrv(dst, u8, pos + 2) = (0x80 | (cp & 0x3F)).to(u8)
+            pos += 3
+        } else {
+            if pos + 4 > cap : break
+            @ptrv(dst, u8, pos) = (0xF0 | (cp >> 18)).to(u8)
+            @ptrv(dst, u8, pos + 1) = (0x80 | ((cp >> 12) & 0x3F)).to(u8)
+            @ptrv(dst, u8, pos + 2) = (0x80 | ((cp >> 6) & 0x3F)).to(u8)
+            @ptrv(dst, u8, pos + 3) = (0x80 | (cp & 0x3F)).to(u8)
+            pos += 4
+        }
+    }
+    return pos
+}
+#end
+
+/// An open directory handle for fast relative operations; see `open_dir`.
+///
+/// The underlying handle is released on `close` or when garbage-collected.
++ class Dir is io.Closer {
+    /// Whether `close` has been called.
+    ~ closed: bool (false)
+    #if OS == "win"
+    - path: String
+    #else
+    - fd: i32 (-1)
+    #end
+
+    /// Opens a child directory relative to this directory.
+    ///
+    /// Throws `.closed` after `close` and `.open` when the child cannot be opened or is not a
+    /// directory.
+    + fn open_dir(name: local &[u8]) Dir !io.IoError {
+        if this.closed : throw .closed
+        #if OS == "win"
+        return open_dir(add(this.path, name.to_string())) !>
+        #else
+        let dirfd = this.fd
+        return with_cstr_name[Dir](name, fn(cname: cstring) Dir !io.IoError {
+            let flags: i32 = ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC
+            let fd = ext.openat(dirfd, cname, flags, 0)
+            if fd < 0 && io.collected_descriptors() : fd = ext.openat(dirfd, cname, flags, 0)
+            if fd < 0 : throw .open
+            return Dir { fd: fd }
+        }) !>
+        #end
+    }
+
+    /// Opens a child file relative to this directory and returns its raw `Fd`.
+    ///
+    /// `options` work as for `fs.open`. Throws `.closed` after `close` and `.open` on failure.
+    + fn open(name: local &[u8], options: ?OpenOptions (null)) Fd !io.IoError {
+        if this.closed : throw .closed
+        #if OS == "win"
+        return open(add(this.path, name.to_string()), options) !>
+        #else
+        let opts = options ?? OpenOptions {}
+        let writable = isset(opts.write)
+        let truncate = opts.write == WriteMode.truncate
+        if !opts.read && !writable : throw .open
+        if opts.create && !writable : throw .open
+        if opts.exclusive && !opts.create : throw .open
+
+        let flags: i32 = opts.read ? (writable ? ext.O_RDWR : ext.O_RDONLY) : ext.O_WRONLY
+        if opts.create : flags = flags | ext.O_CREAT
+        if opts.exclusive : flags = flags | ext.O_EXCL
+        if truncate : flags = flags | ext.O_TRUNC
+        if opts.write == WriteMode.append : flags = flags | ext.O_APPEND
+        flags = flags | ext.O_CLOEXEC
+
+        let dirfd = this.fd
+        let perms = opts.permissions.to(i32)
+        return with_cstr_name[Fd](name, fn(cname: cstring) Fd !io.IoError {
+            let fd = ext.openat(dirfd, cname, flags, perms)
+            if fd < 0 && io.collected_descriptors() : fd = ext.openat(dirfd, cname, flags, perms)
+            if fd < 0 : throw .open
+            return fd
+        }) !>
+        #end
+    }
+
+    /// Opens a child file relative to this directory as a `FileStream`.
+    ///
+    /// `options` work as for `fs.open`. Throws `.closed` after `close` and `.open` on failure.
+    + fn stream(name: local &[u8], options: ?OpenOptions (null)) FileStream !io.IoError {
+        let opts = options ?? OpenOptions {}
+        let fd = this.open(name, opts) !>
+        #if OS == "win"
+        let full = add(this.path, name.to_string())
+        #else
+        let full = name.to_string()
+        #end
+        return stream_from_fd(full, fd, opts)
+    }
+
+    /// Returns metadata for a child entry relative to this directory (`fstatat` on POSIX).
+    ///
+    /// Follows symlinks by default; pass `follow_links: false` for `lstat`-style behavior.
+    /// Throws `.closed` after `close` and `.open` when the entry cannot be inspected.
+    + fn stat(name: local &[u8], follow_links: bool (true)) FileInfo !io.IoError {
+        if this.closed : throw .closed
+        #if OS == "win"
+        let full = add(this.path, name.to_string())
+        return follow_links ? (stat(full) !>) : (lstat(full) !>)
+        #else
+        let dirfd = this.fd
+        let flags: i32 = follow_links ? 0 : ext.AT_SYMLINK_NOFOLLOW
+        return with_cstr_name[FileInfo](name, fn(cname: cstring) FileInfo !io.IoError {
+            let data: ext.libc_stat = @undefined
+            if ext.fstatat(dirfd, cname, @ref(data), flags) != 0 : throw .open
+            return libc_stat_to_file_info(data)
+        }) !>
+        #end
+    }
+
+    /// Streams the contents of a child file directly into `out`, returning the bytes read.
+    ///
+    /// Throws `.closed` after `close`, `.open` if the file cannot be opened, `.read` on read
+    /// failure, or `out`'s error on write failure.
+    + fn read_into(name: local &[u8], out: io.Writer, chunk_size: uint (65536)) uint !io.IoError {
+        let fd = this.open(name) !>
+        let size = chunk_size > 0 ? chunk_size : 65536.to(uint)
+        let buf = @unsafe([u8]{ @undefined x size })
+        let total: uint = 0
+        while true {
+            let n = io.read(fd, buf) ! {
+                io.close(fd) _
+                throw .read
+            }
+            if n == 0 : break
+            io.write_all(out, buf.view(0, n)) ! {
+                io.close(fd) _
+                throw E
+            }
+            total += n
+        }
+        io.close(fd) !>
+        return total
+    }
+
+    /// Visits every entry in this directory (skipping `.` and `..`) without allocating a `String`
+    /// per entry.
+    ///
+    /// Passes each bare entry name as `local &[u8]` and its OS-reported `DirEntryKind` to
+    /// `visit`. Return `true` to continue or `false` to stop early. Repeated calls rewind to the
+    /// start of the directory. Throws `.closed` after `close` and `.read` on OS failure.
+    + fn each_entry(visit: local fn(local &[u8], DirEntryKind)(bool)) !io.IoError {
+        if this.closed : throw .closed
+        #if OS == "linux"
+        @unsafe {
+            ext.lseek(this.fd, 0, 0)
+            let buf = mem.alloc(DIR_DENTS_BUF_SIZE)
+            let failed = false
+            while true {
+                let n = ext.syscall(LINUX_SYS_GETDENTS64, this.fd, buf, DIR_DENTS_BUF_SIZE)
+                if n < 0 {
+                    if ext.get_errno() == ext.EINTR : continue
+                    failed = true
+                    break
+                }
+                if n == 0 : break
+                let total = n.to(uint)
+                let pos: uint = 0
+                let stopped = false
+                while pos < total {
+                    let rec = buf.@offset(pos)
+                    let reclen = @ptrv(rec, u16, 8).to(uint)
+                    if reclen == 0 : break
+                    let dt = @ptrv(rec, u8, 18)
+                    let name_ptr = rec.@offset(19)
+                    pos += reclen
+                    let b0 = @ptrv(name_ptr, u8, 0)
+                    if b0 == '.' {
+                        let b1 = @ptrv(name_ptr, u8, 1)
+                        if b1 == 0 : continue
+                        if b1 == '.' && @ptrv(name_ptr, u8, 2) == 0 : continue
+                    }
+                    let name_len = name_ptr.@cast(cstring).length()
+                    let kind = DirEntryKind.file
+                    if dt == DIR_DT_DIR : kind = DirEntryKind.dir
+                    else if dt == DIR_DT_LNK : kind = DirEntryKind.link
+                    else if dt == DIR_DT_UNKNOWN : kind = DirEntryKind.unknown
+                    if !visit(mem.view[u8](name_ptr, name_len), kind) {
+                        stopped = true
+                        break
+                    }
+                }
+                if stopped : break
+            }
+            mem.free(buf)
+            if failed : throw .read
+        }
+        #elif OS == "macos"
+        @unsafe {
+            ext.lseek(this.fd, 0, 0)
+            let dup_fd = ext.dup(this.fd)
+            if dup_fd < 0 : throw .read
+            let handle = ext.fdopendir(dup_fd)
+            if !isset(handle) {
+                ext.close(dup_fd)
+                throw .read
+            }
+            let failed = false
+            while true {
+                ext.set_errno(0)
+                let entry = ext.readdir(handle)
+                if !isset(entry) {
+                    if ext.get_errno() != 0 : failed = true
+                    break
+                }
+                let name_ptr = @ref(entry.d_name).@cast(ptr)
+                let b0 = @ptrv(name_ptr, u8, 0)
+                if b0 == '.' {
+                    let b1 = @ptrv(name_ptr, u8, 1)
+                    if b1 == 0 : continue
+                    if b1 == '.' && @ptrv(name_ptr, u8, 2) == 0 : continue
+                }
+                let name_len = name_ptr.@cast(cstring).length()
+                let dt = entry.d_type
+                let kind = DirEntryKind.file
+                if dt == DIR_DT_DIR : kind = DirEntryKind.dir
+                else if dt == DIR_DT_LNK : kind = DirEntryKind.link
+                else if dt == DIR_DT_UNKNOWN : kind = DirEntryKind.unknown
+                if !visit(mem.view[u8](name_ptr, name_len), kind) : break
+            }
+            ext.closedir(handle)
+            if failed : throw .read
+        }
+        #elif OS == "win"
+        @unsafe {
+            let pattern = windows_path(add(this.path, "*")) ! throw .read
+            let data: ext.libc_WIN32_FIND_DATAW = @undefined
+            let handle = ext.FindFirstFileW(pattern.items().@cast(ptr), @ref(data))
+            if handle == ext.INVALID_HANDLE_VALUE {
+                if ext.GetLastError() == ext.ERROR_FILE_NOT_FOUND : return
+                throw .read
+            }
+            let name_buf: [u8 x 1024] = @undefined
+            let failed = false
+            let first = true
+            while true {
+                if first {
+                    first = false
+                } else if ext.FindNextFileW(handle, @ref(data)) == 0 {
+                    if ext.GetLastError() != ext.ERROR_NO_MORE_FILES : failed = true
+                    break
+                }
+                let nlen = win_utf16_to_utf8_in(@ref(data.cFileName).@cast(*u16), 260, name_buf)
+                if nlen == 1 && name_buf[0] == '.' : continue
+                if nlen == 2 && name_buf[0] == '.' && name_buf[1] == '.' : continue
+                let attrs = data.dwFileAttributes
+                let kind = DirEntryKind.file
+                if (attrs & ext.FILE_ATTRIBUTE_REPARSE_POINT) != 0 : kind = DirEntryKind.unknown
+                else if (attrs & ext.FILE_ATTRIBUTE_DIRECTORY) != 0 : kind = DirEntryKind.dir
+                if !visit(&name_buf[0 .. nlen], kind) : break
+            }
+            ext.FindClose(handle)
+            if failed : throw .read
+        }
+        #end
+    }
+
+    /// Closes the directory handle; calling it again does nothing.
+    ///
+    /// Throws `.os` when the OS reports a failure.
+    + fn close() !io.IoError {
+        if this.closed : return
+        this.closed = true
+        #if OS != "win"
+        let fd = this.fd
+        this.fd = -1
+        if fd >= 0 {
+            if ext.close(fd) != 0 : throw .os
+        }
+        #end
+    }
+
+    fn _on_free() {
+        this.close() ! core.cleanup_warning("Failed to close directory", __FILE__, __LINE__)
+    }
+}
