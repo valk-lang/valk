@@ -461,6 +461,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn remove_value(value: T) void
     // Removes the elements for which `func` returns true, keeping the order of the rest.
     + fn remove_where(func: ?local fn(T)(bool) (null)) void
+    // Ensures room for at least `capacity` elements without changing `length`.
+    + fn reserve(capacity: uint) void
     // Reverses the order of the elements in place.
     + fn reverse() void
     // Returns a copy with the elements in reverse order.
@@ -487,6 +489,8 @@ Namespaces: [ansi](#ansi) | [compress](#compress) | [core](#core) | [coro](#coro
     + fn swap(index_a: uint, index_b: uint) void
     // Removes the element at `index` by moving the last element into its slot.
     + fn swap_remove(index: uint) void
+    // Shortens the array to `new_length` elements, keeping the allocated storage for reuse.
+    + fn truncate(new_length: uint) void
     // Returns a copy without duplicates; see `remove_duplicates`.
     + fn unique() Array[T]
     // Returns a writable view of up to `amount` elements starting at `start`, without copying.
@@ -3431,7 +3435,7 @@ alias pid_t for i32
 // Opens the file at `path` and returns its raw descriptor.
 + fn open(path: String, options: ?OpenOptions (null)) i32 !io:IoError
 // Opens the directory at `path` as a `Dir` handle for fast relative operations (`open_dir`, `open`, `stream`, `stat`, `each_entry`).
-+ fn open_dir(path: String) Dir !io:IoError
++ fn open_dir(path: local &[u8]) Dir !io:IoError
 // Returns `path` as a `Path`, for chaining path methods.
 + fn path(path: String) Path
 // Reads the whole file at `path` into a string.
@@ -3486,14 +3490,20 @@ alias pid_t for i32
     + fn close() void !io:IoError
     // Visits every entry in this directory (skipping `.` and `..`) without allocating a `String` per entry.
     + fn each_entry(visit: local fn(local &[u8], DirEntryKind)(bool)) void !io:IoError
+    // Visits every entry in this directory (skipping `.` and `..`) without allocating a `String` per entry, using `buf` as the scratch buffer on Linux (`getdents64`) to avoid per-directory heap allocation.
+    + fn each_entry_in(buf: local mut &[u8], visit: local fn(local &[u8], DirEntryKind)(bool)) void !io:IoError
     // Opens a child file relative to this directory and returns its raw `Fd`.
     + fn open(name: local &[u8], options: ?OpenOptions (null)) i32 !io:IoError
     // Opens a child directory relative to this directory.
     + fn open_dir(name: local &[u8]) Dir !io:IoError
+    // Reads up to `buf.length` bytes of a child file directly into `buf` without allocating.
+    + fn read_file_into(name: local &[u8], buf: local mut &[u8]) uint !io:IoError
     // Streams the contents of a child file directly into `out`, returning the bytes read.
     + fn read_into(name: local &[u8], out: Writer, chunk_size: uint (65536)) uint !io:IoError
     // Returns metadata for a child entry relative to this directory (`fstatat` on POSIX).
     + fn stat(name: local &[u8], follow_links: bool (true)) FileInfo !io:IoError
+    // Returns metadata for this directory itself (`fstat` on POSIX).
+    + fn stat_self() FileInfo !io:IoError
     // Opens a child file relative to this directory as a `FileStream`.
     + fn stream(name: local &[u8], options: ?OpenOptions (null)) FileStream !io:IoError
 }
@@ -6614,6 +6624,26 @@ type c_long (int)
     + fn wait(timeout_ms: uint (0)) bool
     // Wakes the waiter; safe from any thread, and kept for the next `wait` when nobody waits.
     + fn wake() void
+}
+```
+
+```js
+// A bounded lock-free Chase-Lev work-stealing deque for multi-threaded task scheduling.
++ class WorkDeque[T] {
+    // Maximum number of items the deque can hold at once.
+    + get capacity: uint
+    // Returns whether the deque currently appears empty.
+    + fn is_empty() bool
+    // Approximate number of items currently queued.
+    + get length: uint
+    // Creates an empty work-stealing deque with room for at least `capacity` items (rounded up to a power of two, minimum 16).
+    + static fn new(capacity: uint (1024)) WorkDeque[T]
+    // Pops the most recently pushed item from the bottom (LIFO). Must only be called by the owning thread.
+    + fn pop() T !SyncError
+    // Pushes `item` onto the bottom of the deque. Must only be called by the owning thread.
+    + fn push(item: T) void !SyncError
+    // Steals the oldest item from the top (FIFO). Safe to call concurrently from any thread.
+    + fn steal() T !SyncError
 }
 ```
 
