@@ -4,7 +4,7 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.12.2
++ Release 0.12.2
 + LSP (`valk lsp`):
   + Percent-encoded file URIs (`lsp_uri_from_path`) for spaces, `#`, `%`, `?`, brackets, control chars, and non-ASCII paths, and added `workspaceFolders[0].uri` and `rootPath` fallbacks in `initialize`
   + Loaded all package namespaces during `references`, `prepareRename`, and `rename` for cross-namespace symbol lookup/renaming, and allowed `prepareRename`/`rename` on declarations with zero use sites
@@ -19,7 +19,9 @@
   + Discovered direct child sub-packages in `workspace/symbol` when the workspace root has a `valk.json` without a root `src` directory (e.g. multi-binary repos)
 + Fix (`valk.http`): preserved HTTP/2 inline accept-encoding flags when materializing streams on yield
 + Fix (compiler): skip redundant `zext i64 to i64` in `$mask_bits` for 64-lane vectors (`u8x64`/`i8x64`), and keep `!ErrorType` tight in closure literal return signatures during `valk fmt`
-+ Compiler & SIMD: switched `--release` LLVM backend codegen to `LLVMCodeGenLevelAggressive` (`-O3`), added `$target_avx512bw` and `core.CpuFeature.avx512bw`, and extended `$lookup` on x64 to 64-lane byte vectors (`u8x64`/`i8x64`) via `vpshufb zmm`
++ Compiler, SIMD & lints:
+  + Switched `--release` LLVM backend codegen to `LLVMCodeGenLevelAggressive` (`-O3`), added `$target_avx512bw` and `core.CpuFeature.avx512bw`, extended `$lookup` on x64 to 64-lane byte vectors (`u8x64`/`i8x64`) via `vpshufb zmm`, and allowed `$load`/`$store` to accept `[T x N]` fixed arrays directly
+  + Added `alloc-write-string` (warning when writing a freshly allocated temporary `String` into a `ByteBuffer`/`io.Writer`) and `unused-function` compiler lints
 + Performance (runtime & stdlib):
   + Avoided `/proc/self/maps` parsing on Linux main-thread startup via `__libc_stack_end` + `getrlimit(RLIMIT_STACK)` (with `pthread_getattr_np` fallback)
   + Added lazy backing allocation (`Bump.new_lazy`, `Lifo.new_lazy`) for GC scratch lists and `Pool.reuse`, lazy per-thread coroutine arrays and `core.buffer`, and a bounded cross-thread coroutine stack pool
@@ -29,15 +31,17 @@
   + Added `imut T` read-only cross-thread views (emitting plain, LLVM-hoistable loads for all ordinary `+`/`~`/`-` fields) and explicit `atomic` class/struct properties (`+ atomic hits: uint (0)`, `- atomic state: uint (0)`) for interior mutability; deprecated `atomic T` views with `valk fix` auto-migration (and enforced `value_check_shared_store` on `atomic(...)` and `atomic_store(...)`)
   + Published `Lock[T].new` and `RwLock[T].new` arguments at direct call sites and extended publish-copy elision to fresh unaliased calls, collection literals, and dead-after-publish locals — allowing uniquely-owned non-cloneable classes (with raw `ptr`, `-`/`~` fields, or `_on_free`) to move directly into `imut T`, `Lock[T]`, and `RwLock[T]` without a `clone()` method
   + Made `sync.Once` and `sync.Lazy[T]` zero-init and mutex-free via an inline `OnceCore` (`coro.Park` wait queue), so `sync.Once {}` and `shared init: sync.Once (.{})` have zero startup cost and hold no OS resources until contended
+  + Added `sync.WorkDeque[T]` (lock-free Chase-Lev work-stealing deque)
 + Memory & safety (`valk.mem` & compiler):
   + Added `mem.fill_bytes(adr, length, value)`, `mem.fill(view, value)`, `mem.view[T](adr, length) local &[T]`, and `mem.view_mut[T](adr, length) local mut &[T]` for unmanaged buffers (enforcing `@unsafe`, forbidding GC-referenced `T`, and keeping returned views non-escaping `local`)
   + Fixed `value_call_lends_local` so calls taking raw pointers (`ptr` / `*T` / `*[T]`) never upgrade a `local` borrow return type to an owned borrow
 + Filesystem (`valk.fs`):
   + Added cross-platform read-only `fs.mmap(path)` returning `fs.MappedFile` (`$auto` / `$view`, GC-pinned views, deterministic `close()` / `_on_free()`, 0-byte file support, and `@threadsafe` views for zero-copy `imut fs.MappedFile` sharing across threads)
-  + Made `fs.DirEntryKind`, `fs.DirEntryInfo`, and `DirIterator.next_with_kind()` public for stat-free directory entry kind inspection
-  + Added `fs.open_dir(path)` / `fs.Dir` handle API (`open_dir`, `open`, `stream`, `stat`, `read_into`, and zero-alloc `each_entry` backed by `getdents64` on Linux, `openat`/`fstatat`/`fdopendir` on macOS, and stack UTF-8 `FindFirstFileW` on Windows)
-  + Added `allocated_size`, `device`, and `links` fields to `fs.FileInfo`, `fs.lstat(path)`, `fs.MappedFile.advise(MemoryAdvice)`, and positional `FileStream.read_at` / `write_at`
+  + Made `fs.DirEntryKind`, `fs.DirEntryInfo`, and `DirIterator.next_with_kind()` public for stat-free directory entry kind inspection, and fixed `DirEntryKind` to check `DT_REG` explicitly so FIFOs/sockets/devices report `.unknown` instead of `.file`
+  + Added `fs.open_dir(path: local &[u8])` / `fs.Dir` handle API (`open_dir`, `open`, `stream`, `stat`, `stat_self`, `read_into`, `read_file_into`, `each_entry`, and zero-alloc `each_entry_in` backed by `getdents64` on Linux, `openat`/`fstatat`/`fdopendir` on macOS, and stack UTF-8 `FindFirstFileW` on Windows)
+  + Added `allocated_size`, `device`, `links`, and special-kind getters (`is_symlink`, `is_fifo`, `is_socket`, `is_char_device`, `is_block_device`) to `fs.FileInfo`, `fs.lstat(path)`, `fs.stat_fd(fd)`, `fs.MappedFile.advise(MemoryAdvice)`, and positional `FileStream.read_at` / `write_at`
 + Stdlib (`valk.core`, `valk.io`, `valk.signal`, `valk.thread`):
+  + Added `Array.reserve(cap)`, public `Array.truncate(len)`, and `$inline` fast path for `Array.append`
   + Added `io.StdStream.is_terminal()`, `thread.yield()`, `core.exit_fast(code)` (`_exit`), and `signal.ignore_pipe()` / `signal.restore_pipe()`
 
 + Release 0.12.1
