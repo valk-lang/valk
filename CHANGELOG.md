@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.12.3
+
 + Release 0.12.2
 + LSP (`valk lsp`):
   + Percent-encoded file URIs (`lsp_uri_from_path`) for spaces, `#`, `%`, `?`, brackets, control chars, and non-ASCII paths, and added `workspaceFolders[0].uri` and `rootPath` fallbacks in `initialize`
