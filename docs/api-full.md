@@ -383,7 +383,7 @@ The buffer size `to_base_in` requires: a sign plus 64 binary digits.
 
 ```js
 // A CPU feature that `cpu_has` checks at run time, for code with a `$target_` variant.
-+ enum CpuFeature { ssse3, sse41, avx2, pclmul }
++ enum CpuFeature { ssse3, sse41, avx2, avx512bw, pclmul }
 // How `Process.start` connects one standard stream of a child.
 + enum Stdio { inherit, pipe, discard }
 ```
@@ -8400,7 +8400,7 @@ The stack size in bytes of the program's main coroutine: 8 MiB, like a native ma
 + fn await_last() void
 // Yields the current coroutine once it has run for at least `slice_ms` milliseconds since its last resume or yield, and returns whether it yielded.
 + fn makeway(slice_ms: uint (5)) bool
-// Unmaps the coroutine stacks this thread keeps for reuse; called when the thread stops.
+// Releases the coroutine stacks this thread keeps for reuse; called when the thread stops.
 + fn stack_cache_release() void
 // Takes the calling thread's alternate signal stack down; the runtime calls it at thread end.
 + fn stack_guard_free() void
@@ -8434,7 +8434,7 @@ coroutine.
 
 ### stack_cache_release
 
-Unmaps the coroutine stacks this thread keeps for reuse; called when the thread stops.
+Releases the coroutine stacks this thread keeps for reuse; called when the thread stops.
 
 ### stack_guard_free
 
@@ -11032,6 +11032,8 @@ Counted in bytes, or in UTF-16 units on Windows.
 ## Enums for 'fs'
 
 ```js
+// The kind of entry reported by `DirIterator.next_with_kind`.
++ enum DirEntryKind { unknown, file, dir, link }
 // The kind of file system entry reported by `stat`.
 + enum FileKind { file, directory, other }
 // The kind of filesystem change reported by `fs.Watcher`.
@@ -11039,6 +11041,14 @@ Counted in bytes, or in UTF-16 units on Windows.
 // How `open` treats the contents of a file it opens for writing.
 + enum WriteMode { preserve, truncate, append }
 ```
+
+### DirEntryKind
+
+The kind of entry reported by `DirIterator.next_with_kind`.
+
+Comes straight from the OS directory entry (`d_type` on Linux/macOS, file attributes on
+Windows) without an extra `stat`. File systems that do not store entry types — and Windows
+reparse points — report `.unknown`, so callers can fall back to `stat` or `is_dir` only then.
 
 ### FileKind
 
@@ -11107,6 +11117,8 @@ How `open` treats the contents of a file it opens for writing.
 + fn lock(path: String, exclusive: bool (true), timeout_ms: uint (0)) FileLock !io:IoError
 // Returns the MIME type for a file extension given without the dot, such as `png`.
 + fn mime_type(ext_without_dot: local &[u8]) String
+// Maps the regular file at `path` into memory for read-only access.
++ fn mmap(path: String) MappedFile !io:IoError
 // Returns the last modification time of `path` in nanoseconds since the Unix epoch.
 + fn modified_time(path: String) uint !io:IoError
 // Moves or renames `from_path` to `to_path`.
@@ -11356,6 +11368,17 @@ Returns the MIME type for a file extension given without the dot, such as `png`.
 Unknown extensions give `application/octet-stream`. The lookup ignores case, so `PNG`
 gives `image/png`.
 
+### mmap
+
+Maps the regular file at `path` into memory for read-only access.
+
+The OS file descriptor or handle is closed immediately after mapping; only the virtual
+mapping remains open until `close` or garbage collection. Mapping an empty (0-byte) regular
+file succeeds and returns an empty `MappedFile`.
+
+Throws `.open` when `path` cannot be opened or is not a regular file (e.g. a directory or
+pipe), and `.os` when the OS refuses the mapping.
+
 ### modified_time
 
 Returns the last modification time of `path` in nanoseconds since the Unix epoch.
@@ -11524,6 +11547,28 @@ reader's error when `reader` fails; a partly written file is left in place.
 ## Classes for 'fs'
 
 ```js
+// A directory entry's bare name together with its OS-reported kind; see `DirIterator.next_with_kind`.
++ struct DirEntryInfo {
+    // OS-reported entry kind; may be `.unknown` when the file system does not record it.
+    + kind: DirEntryKind
+    // Bare entry name (not a full path).
+    + name: String
+}
+```
+
+### DirEntryInfo
+
+A directory entry's bare name together with its OS-reported kind; see `DirIterator.next_with_kind`.
+
+#### kind
+
+OS-reported entry kind; may be `.unknown` when the file system does not record it.
+
+#### name
+
+Bare entry name (not a full path).
+
+```js
 // An open directory that yields its entry names one by one; see `read_dir`.
 + class DirIterator is Closer {
     // Whether the handle is closed, by `close` or by reaching the end.
@@ -11535,6 +11580,8 @@ reader's error when `reader` fails; a partly written file is left in place.
     + fn next() ?String !io:IoError
     // Writes the next entry name to `out` and returns the bytes written, or `null` once all entries are read; the names are the ones `next` returns.
     + fn next_into(out: Writer) ?uint !io:IoError
+    // Returns the next entry's bare name and OS-reported kind, or `null` once all entries are read.
+    + fn next_with_kind() ?DirEntryInfo !io:IoError
 }
 ```
 
@@ -11568,6 +11615,15 @@ entries are read; the names are the ones `next` returns.
 On Linux and macOS the name is copied from the OS entry straight to `out` through a
 stack buffer; on Windows it is converted from UTF-16 first. Throws as `next` does,
 and the writer's error when `out` fails.
+
+#### next_with_kind
+
+Returns the next entry's bare name and OS-reported kind, or `null` once all entries are
+read.
+
+Uses `d_type` on Linux/macOS and `dwFileAttributes` on Windows without issuing a `stat`
+call. When the file system does not populate entry kinds (or on Windows reparse points),
+`kind` is `DirEntryKind.unknown`. Throws as `next` does.
 
 ```js
 // Metadata of a file system entry, as returned by `stat`.
@@ -11829,6 +11885,58 @@ Returns a copy of the bytes as a `String`.
 #### write_into
 
 Writes the bytes to `out` and returns the count, without copying them first.
+
+```js
+// A read-only memory-mapped file; see `mmap`.
++ class MappedFile is Closer {
+    // Whether `close` has been called.
+    ~ closed: bool
+    // Length of the mapped file in bytes (0 when empty or closed).
+    ~ length: uint
+
+    // Unmaps the file immediately; calling it again does nothing.
+    + fn close() void !io:IoError
+    // Returns whether the mapping has zero bytes (empty file or closed).
+    + fn is_empty() bool
+    // Returns a read-only view of up to `length` bytes starting at `offset`.
+    + fn view(offset: uint (0), length: uint (uint.$max)) &[u8]
+}
+```
+
+### MappedFile
+
+A read-only memory-mapped file; see `mmap`.
+
+Converts implicitly to `&[u8]` (`$auto`) and supports `&mapped[offset .. length]` (`$view`).
+Views keep the `MappedFile` alive for GC until dropped, and a fresh `MappedFile` can move
+directly into `imut MappedFile` to share read-only across worker threads without copying.
+Call `close` to unmap deterministically; existing views must not be read after `close`.
+
+#### closed
+
+Whether `close` has been called.
+
+#### length
+
+Length of the mapped file in bytes (0 when empty or closed).
+
+#### close
+
+Unmaps the file immediately; calling it again does nothing.
+
+Existing views obtained from `view` must not be read after `close`. Throws `.os` when
+the OS reports an unmap failure.
+
+#### is_empty
+
+Returns whether the mapping has zero bytes (empty file or closed).
+
+#### view
+
+Returns a read-only view of up to `length` bytes starting at `offset`.
+
+Out-of-range offsets or a closed mapping return an empty slice. Marked `$auto` (converts
+to `&[u8]` / `local &[u8]`) and `$view` (backs `&mapped[offset .. length]`).
 
 ```js
 // Options for `open` and `stream`; the defaults open an existing file read-only.
@@ -18045,6 +18153,10 @@ Returns `value` with its fractional part removed, rounding toward zero.
 + fn equals(a: local &[u8], b: local &[u8]) bool
 // Returns whether the `length` bytes at `a` and `b` are identical.
 + fn equals_bytes(a: ptr, b: ptr, length: uint) bool
+// Sets every byte of `view` to `value`.
++ fn fill(view: local mut &[u8], value: u8) void
+// Sets `length` bytes at `adr` to `value`.
++ fn fill_bytes(adr: ptr, length: uint, value: u8) void
 // Returns the byte index of the first `ch` in `view`.
 + fn find_char(view: local &[u8], ch: u8) uint !LookupError
 // Returns the byte index of the first `ch` in the `length` bytes at `adr`.
@@ -18065,6 +18177,10 @@ Returns `value` with its fractional part removed, rounding toward zero.
 + fn resize(adr: ptr, size: uint, new_size: uint) ptr
 // Parses `view` as a decimal unsigned integer.
 + fn to_uint(view: local &[u8], allow_plus: bool (false)) uint !SyntaxError
+// Returns a read-only non-owning view of `length` `T` values starting at `adr`.
++ fn view[T](adr: ptr, length: uint) local &[T]
+// Returns a mutable non-owning view of `length` `T` values starting at `adr`.
++ fn view_mut[T](adr: ptr, length: uint) local mut &[T]
 ```
 
 ### alloc
@@ -18144,6 +18260,14 @@ Returns whether `a` and `b` have the same length and bytes.
 
 Returns whether the `length` bytes at `a` and `b` are identical.
 
+### fill
+
+Sets every byte of `view` to `value`.
+
+### fill_bytes
+
+Sets `length` bytes at `adr` to `value`.
+
 ### find_char
 
 Returns the byte index of the first `ch` in `view`.
@@ -18207,6 +18331,20 @@ Parses `view` as a decimal unsigned integer.
 Only digits are accepted, plus one leading `+` when `allow_plus` is set; leading zeros are
 fine. Throws `SyntaxError` for an empty view, any other byte or a value above the `uint`
 maximum.
+
+### view
+
+Returns a read-only non-owning view of `length` `T` values starting at `adr`.
+
+The view does not keep the storage alive and cannot escape the caller's frame. `T` must not
+contain GC references.
+
+### view_mut
+
+Returns a mutable non-owning view of `length` `T` values starting at `adr`.
+
+The view does not keep the storage alive and cannot escape the caller's frame. `T` must not
+contain GC references.
 
 # net
 
@@ -20921,6 +21059,9 @@ Whether the value has been initialized.
 
 Creates a lazy cell that will compute its value on first `get()` by calling `init`.
 
+Never fails since `Lazy` holds no operating system resource; the error type is kept
+for existing callers.
+
 ```js
 // Runs an initialization function at most once across threads and coroutines.
 + class Once {
@@ -20939,10 +21080,11 @@ Runs an initialization function at most once across threads and coroutines.
 
 After the first `call` completes, later calls return immediately after a single atomic
 load without taking a lock. Concurrent callers arriving while the first `call` is still
-running wait until it finishes.
+running wait until it finishes. Holds no operating system resource, so `sync.Once {}`
+and `shared init: sync.Once (.{})` are zero-cost until first use.
 
 ```valk
-let init: sync.Once = sync.Once.new() !!
+shared init: sync.Once (.{})
 init.call(fn() {
     // runs once
 })
@@ -20959,6 +21101,9 @@ Whether initialization has completed.
 #### new
 
 Creates a new `Once` that has not run yet.
+
+Never fails since `Once` holds no operating system resource; the error type is kept
+for existing callers.
 
 ```js
 // A value shared across threads and coroutines with concurrent readers and exclusive writers.

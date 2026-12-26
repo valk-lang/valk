@@ -3351,6 +3351,8 @@ alias pid_t for i32
 ## Enums for 'fs'
 
 ```js
+// The kind of entry reported by `DirIterator.next_with_kind`.
++ enum DirEntryKind { unknown, file, dir, link }
 // The kind of file system entry reported by `stat`.
 + enum FileKind { file, directory, other }
 // The kind of filesystem change reported by `fs.Watcher`.
@@ -3414,6 +3416,8 @@ alias pid_t for i32
 + fn lock(path: String, exclusive: bool (true), timeout_ms: uint (0)) FileLock !io:IoError
 // Returns the MIME type for a file extension given without the dot, such as `png`.
 + fn mime_type(ext_without_dot: local &[u8]) String
+// Maps the regular file at `path` into memory for read-only access.
++ fn mmap(path: String) MappedFile !io:IoError
 // Returns the last modification time of `path` in nanoseconds since the Unix epoch.
 + fn modified_time(path: String) uint !io:IoError
 // Moves or renames `from_path` to `to_path`.
@@ -3465,6 +3469,16 @@ alias pid_t for i32
 ## Classes for 'fs'
 
 ```js
+// A directory entry's bare name together with its OS-reported kind; see `DirIterator.next_with_kind`.
++ struct DirEntryInfo {
+    // OS-reported entry kind; may be `.unknown` when the file system does not record it.
+    + kind: DirEntryKind
+    // Bare entry name (not a full path).
+    + name: String
+}
+```
+
+```js
 // An open directory that yields its entry names one by one; see `read_dir`.
 + class DirIterator is Closer {
     // Whether the handle is closed, by `close` or by reaching the end.
@@ -3476,6 +3490,8 @@ alias pid_t for i32
     + fn next() ?String !io:IoError
     // Writes the next entry name to `out` and returns the bytes written, or `null` once all entries are read; the names are the ones `next` returns.
     + fn next_into(out: Writer) ?uint !io:IoError
+    // Returns the next entry's bare name and OS-reported kind, or `null` once all entries are read.
+    + fn next_with_kind() ?DirEntryInfo !io:IoError
 }
 ```
 
@@ -3565,6 +3581,23 @@ alias pid_t for i32
     + fn to_string() String
     // Writes the bytes to `out` and returns the count, without copying them first.
     + fn write_into(out: Writer) uint !io:IoError
+}
+```
+
+```js
+// A read-only memory-mapped file; see `mmap`.
++ class MappedFile is Closer {
+    // Whether `close` has been called.
+    ~ closed: bool
+    // Length of the mapped file in bytes (0 when empty or closed).
+    ~ length: uint
+
+    // Unmaps the file immediately; calling it again does nothing.
+    + fn close() void !io:IoError
+    // Returns whether the mapping has zero bytes (empty file or closed).
+    + fn is_empty() bool
+    // Returns a read-only view of up to `length` bytes starting at `offset`.
+    + fn view(offset: uint (0), length: uint (uint.$max)) &[u8]
 }
 ```
 
@@ -5533,6 +5566,10 @@ alias Fd for i32
 + fn equals(a: local &[u8], b: local &[u8]) bool
 // Returns whether the `length` bytes at `a` and `b` are identical.
 + fn equals_bytes(a: ptr, b: ptr, length: uint) bool
+// Sets every byte of `view` to `value`.
++ fn fill(view: local mut &[u8], value: u8) void
+// Sets `length` bytes at `adr` to `value`.
++ fn fill_bytes(adr: ptr, length: uint, value: u8) void
 // Returns the byte index of the first `ch` in `view`.
 + fn find_char(view: local &[u8], ch: u8) uint !LookupError
 // Returns the byte index of the first `ch` in the `length` bytes at `adr`.
@@ -5553,6 +5590,10 @@ alias Fd for i32
 + fn resize(adr: ptr, size: uint, new_size: uint) ptr
 // Parses `view` as a decimal unsigned integer.
 + fn to_uint(view: local &[u8], allow_plus: bool (false)) uint !SyntaxError
+// Returns a read-only non-owning view of `length` `T` values starting at `adr`.
++ fn view[T](adr: ptr, length: uint) local &[T]
+// Returns a mutable non-owning view of `length` `T` values starting at `adr`.
++ fn view_mut[T](adr: ptr, length: uint) local mut &[T]
 ```
 
 # net
