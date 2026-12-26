@@ -341,6 +341,24 @@ if [[ -z "$readonly_body" || "$readonly_body" == *"load atomic"* ]]; then
     echo "$readonly_body"
     exit 1
 fi
+imut_plain_body=$(sed -n '/^define .*__imut_plain_load__/,/^}/p' "$atomic_ir")
+if [[ -z "$imut_plain_body" || "$imut_plain_body" == *"load atomic"* ]]; then
+    echo "# Public non-atomic field on imut view should use plain load"
+    echo "$imut_plain_body"
+    exit 1
+fi
+imut_atomic_load_body=$(sed -n '/^define .*__imut_atomic_prop_load__/,/^}/p' "$atomic_ir")
+if [[ -z "$imut_atomic_load_body" || "$imut_atomic_load_body" != *"load atomic"* ]]; then
+    echo "# Atomic property read on imut view must emit load atomic"
+    echo "$imut_atomic_load_body"
+    exit 1
+fi
+imut_atomic_inc_body=$(sed -n '/^define .*__imut_atomic_prop_inc__/,/^}/p' "$atomic_ir")
+if [[ -z "$imut_atomic_inc_body" || "$imut_atomic_inc_body" != *"atomicrmw"* ]]; then
+    echo "# Atomic property increment on imut view must emit atomicrmw"
+    echo "$imut_atomic_inc_body"
+    exit 1
+fi
 locked_body=$(sed -n '/^define .*__locked_plain_store__/,/^}/p' "$atomic_ir")
 if [[ -z "$locked_body" || "$locked_body" == *"atomicrmw"* || "$locked_body" == *"store atomic"* ]]; then
     echo "# Locked view integer stores should not emit atomic operations"
@@ -357,6 +375,18 @@ keep_body=$(sed -n '/^define .*__publish_keep_live__/,/^}/p' "$atomic_ir")
 if [[ -z "$keep_body" || "$keep_body" != *"__clone__"* ]]; then
     echo "# Publishing a local used afterwards must still clone it"
     echo "$keep_body"
+    exit 1
+fi
+lock_elide_body=$(sed -n '/^define .*__lock_elide_dead__/,/^}/p' "$atomic_ir")
+if [[ -z "$lock_elide_body" || "$lock_elide_body" == *"__clone__"* ]]; then
+    echo "# Lock.new on a dead fresh local should elide the clone call"
+    echo "$lock_elide_body"
+    exit 1
+fi
+rwlock_elide_body=$(sed -n '/^define .*__rwlock_elide_dead__/,/^}/p' "$atomic_ir")
+if [[ -z "$rwlock_elide_body" || "$rwlock_elide_body" == *"__clone__"* ]]; then
+    echo "# RwLock.new on a dead fresh local should elide the clone call"
+    echo "$rwlock_elide_body"
     exit 1
 fi
 

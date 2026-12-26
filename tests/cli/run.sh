@@ -488,7 +488,7 @@ for target in linux-x64 linux-arm64 macos-x64 macos-arm64 win-x64; do
         case "$mode" in
             default) clean_lint=$("$VALK" build "$repo_root" --lint --no-warn-deprecated --target "$target" 2>&1) ;;
             lld) clean_lint=$("$VALK" build "$repo_root" --lint --no-warn-deprecated --def "LLD=1" --target "$target" 2>&1) ;;
-            stdlib) clean_lint=$("$VALK" build "$repo_root/lib" --lint --target "$target" 2>&1) ;;
+            stdlib) clean_lint=$("$VALK" build "$repo_root/lib" --lint --no-warn-deprecated --target "$target" 2>&1) ;;
         esac
         status=$?
         clean_lint=$(printf '%s' "$clean_lint" | tr -d '\r')
@@ -2927,5 +2927,51 @@ if ! grep -qF "?! return 0" "$ext_dir/lib/vendor/github-example-olddep/0.1.0/src
     exit 1
 fi
 
+echo "> Deprecated atomic T warns on --lint, silences with --no-warn-deprecated, and valk fix rewrites it to imut T"
+atomic_depr_dir="$workdir/atomic-depr"
+mkdir -p "$atomic_depr_dir"
+cat > "$atomic_depr_dir/main.valk" <<'EOF'
+class Cfg {
+    + threads: uint (4)
+}
+fn read_threads(c: atomic Cfg) uint {
+    return c.threads
+}
+fn main() {
+    let c: atomic Cfg = Cfg {}
+    let _ = read_threads(c)
+}
+EOF
+atomic_warn_out=$("$VALK" check "$atomic_depr_dir/main.valk" 2>&1) || {
+    echo "# Expected deprecated atomic T check to succeed with warnings"
+    echo "$atomic_warn_out"
+    exit 1
+}
+if [[ "$atomic_warn_out" != *"'atomic' is deprecated: use 'imut' instead"* ]]; then
+    echo "# Expected deprecation warning for atomic T:"
+    echo "$atomic_warn_out"
+    exit 1
+fi
+atomic_silent_out=$("$VALK" check "$atomic_depr_dir/main.valk" --no-warn-deprecated --deny-warnings 2>&1) || {
+    echo "# Expected --no-warn-deprecated to silence atomic T warning:"
+    echo "$atomic_silent_out"
+    exit 1
+}
+atomic_fix_out=$("$VALK" fix "$atomic_depr_dir/main.valk" 2>&1) || {
+    echo "# valk fix failed on atomic T:"
+    echo "$atomic_fix_out"
+    exit 1
+}
+if ! grep -qF "c: imut Cfg" "$atomic_depr_dir/main.valk" || ! grep -qF "let c: imut Cfg" "$atomic_depr_dir/main.valk"; then
+    echo "# Expected valk fix to rewrite atomic T to imut T:"
+    cat "$atomic_depr_dir/main.valk"
+    exit 1
+fi
+atomic_clean_out=$("$VALK" check "$atomic_depr_dir/main.valk" --deny-warnings 2>&1) || {
+    echo "# Expected rewritten imut T file to pass --deny-warnings:"
+    echo "$atomic_clean_out"
+    exit 1
+}
+
 echo "# CLI tests passed"
-echo "# Test count: 113"
+echo "# Test count: 114"

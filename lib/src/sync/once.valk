@@ -1,40 +1,113 @@
-use core
+use coro
+
+value ONCE_UNINIT (0)
+value ONCE_RUNNING (1)
+value ONCE_DONE (2)
+
+struct OnceCore {
+    state: uint (0)
+    guard: uint (0)
+    waiters: ?ptr (null)
+
+    fn is_done() bool @threadsafe {
+        return atomic_load(this.state) == ONCE_DONE
+    }
+
+    // Returns true if this caller won initialization and must call `finish()` afterwards.
+    // Returns false once initialization has completed (waiting if another caller is running it).
+    fn begin_or_wait() bool @threadsafe $noinline $cold {
+        coro.spin_acquire(@ref(this.guard))
+        let st = atomic_load(this.state)
+        if st == ONCE_DONE {
+            coro.spin_release(@ref(this.guard))
+            return false
+        }
+        if st == ONCE_UNINIT {
+            atomic_store(this.state, ONCE_RUNNING)
+            coro.spin_release(@ref(this.guard))
+            return true
+        }
+        coro.spin_release(@ref(this.guard))
+
+        // Allocate the park outside the spinlock: first-park setup may allocate.
+        let p = coro.park_new()
+        coro.spin_acquire(@ref(this.guard))
+        if atomic_load(this.state) == ONCE_DONE {
+            coro.spin_release(@ref(this.guard))
+            coro.park_discard(p)
+            return false
+        }
+        p.next = this.waiters
+        this.waiters = p.@cast(ptr)
+        coro.spin_release(@ref(this.guard))
+        coro.park_wait(p, 0)
+        coro.park_release(p)
+        return false
+    }
+
+    fn finish() @threadsafe $noinline $cold {
+        coro.spin_acquire(@ref(this.guard))
+        atomic_store(this.state, ONCE_DONE)
+        let list = this.waiters
+        this.waiters = null
+        coro.spin_release(@ref(this.guard))
+        while isset(list) {
+            let p = list.@cast(*coro.Park)
+            list = p.next
+            coro.wake_park(p)
+        }
+    }
+
+    fn free_waiters() {
+        let list = this.waiters
+        while isset(list) {
+            let p = list.@cast(*coro.Park)
+            list = p.next
+            coro.park_release(p)
+        }
+    }
+}
 
 /// Runs an initialization function at most once across threads and coroutines.
 ///
 /// After the first `call` completes, later calls return immediately after a single atomic
 /// load without taking a lock. Concurrent callers arriving while the first `call` is still
-/// running wait until it finishes.
+/// running wait until it finishes. Holds no operating system resource, so `sync.Once {}`
+/// and `shared init: sync.Once (.{})` are zero-cost until first use.
 ///
 /// ```valk
-/// let init: sync.Once = sync.Once.new() !!
+/// shared init: sync.Once (.{})
 /// init.call(fn() {
 ///     // runs once
 /// })
 /// ```
 + class Once $atomic {
-    - done: uint (0)
-    - mutex: atomic core.Mutex
+    - core: OnceCore (.{})
 
     /// Creates a new `Once` that has not run yet.
+    ///
+    /// Never fails since `Once` holds no operating system resource; the error type is kept
+    /// for existing callers.
     + static fn new() SELF !SyncError {
-        return SELF { mutex: core.Mutex.new() ! throw .init }
+        return SELF {}
     }
 
     /// Whether initialization has completed.
     + get is_done: bool {
-        return atomic_load(this.done) != 0
+        return this.core.is_done()
     }
 
     /// Runs `func` if this `Once` has not completed yet; waits if another caller is running it.
     + fn call(func: local fn()()) @threadsafe {
-        if atomic_load(this.done) != 0 : return
-        this.mutex.lock()
-        defer this.mutex.unlock()
-        if atomic_load(this.done) == 0 {
+        if $likely(this.core.is_done()) : return
+        if this.core.begin_or_wait() {
             func()
-            atomic_store(this.done, 1)
+            this.core.finish()
         }
+    }
+
+    fn _on_free() {
+        this.core.free_waiters()
     }
 }
 
@@ -52,8 +125,7 @@ use core
     #if T.$has_gc_refs && !T.$nonnull.$is_shared && !T.$nonnull.$is_type_of(String)
     #error "A Lazy value is shared across threads, so its value is a number, bool, string or 'atomic' object, like 'Lazy[atomic Config]'"
     #end
-    - done: uint (0)
-    - mutex: atomic core.Mutex
+    - core: OnceCore (.{})
     - init: atomic fn()(T)
     #if T.$is_nullable
     - value: T (null)
@@ -62,21 +134,23 @@ use core
     #end
 
     /// Creates a lazy cell that will compute its value on first `get()` by calling `init`.
+    ///
+    /// Never fails since `Lazy` holds no operating system resource; the error type is kept
+    /// for existing callers.
     + static fn new(init: atomic fn()(T)) SELF !SyncError {
         return SELF {
-            mutex: core.Mutex.new() ! throw .init
             init: init
         }
     }
 
     /// Whether the value has been initialized.
     + get is_initialized: bool {
-        return atomic_load(this.done) != 0
+        return this.core.is_done()
     }
 
     /// Returns the initialized value, computing it once on the first call.
     + fn get() T @threadsafe {
-        if atomic_load(this.done) != 0 {
+        if $likely(this.core.is_done()) {
             #if T.$is_nullable
             return this.value
             #else
@@ -86,17 +160,19 @@ use core
         return this.init_slow()
     }
 
-    fn init_slow() T @threadsafe {
-        this.mutex.lock()
-        defer this.mutex.unlock()
-        if atomic_load(this.done) == 0 {
+    fn init_slow() T @threadsafe $noinline $cold {
+        if this.core.begin_or_wait() {
             this.value = (this.init)()
-            atomic_store(this.done, 1)
+            this.core.finish()
         }
         #if T.$is_nullable
         return this.value
         #else
         return this.value ?? panic("Lazy value was not initialized")
         #end
+    }
+
+    fn _on_free() {
+        this.core.free_waiters()
     }
 }

@@ -127,7 +127,10 @@ Optimization hints: `$inline`, `$noinline`, `$cold`, `$hot`, `$likely(cond)`, `$
 ## Concurrency
 
 - **Coroutines:** `let task = co fetch(url)` / `let res = await task ! fallback`. Single-threaded cooperative scheduling per thread; I/O and timers suspend only the current coroutine.
-- **Cross-thread sharing:** `atomic T` (safe read/atomic view, copies non-atomic values on publish), `$atomic` classes (with `@threadsafe` methods for internal sync), `Lock[T]` (`lock state as s { ... }`), `RwLock[T]` (`lock state as r { ... }` / `lock mut state as w { ... }`), `sync.Channel[T]`, `sync.WaitGroup`, `sync.CancelToken`, `sync.delay(...)`, `thread.run(fn() => ...)`.
+- **Cross-thread sharing:**
+  - **`imut T`** (preferred; `atomic T` is deprecated with `valk fix`): frozen cross-thread view where all ordinary `+`/`~`/`-` fields use plain, LLVM-hoistable loads. Declare individual fields with **`atomic`** (`+ atomic hits: uint (0)`, `- atomic state: uint (0)`, `+ atomic latest: ?imut Snapshot (null)`) when they must mutate atomically through `imut T`.
+  - **Zero-copy publish moves:** fresh unaliased calls (including `mem.alloc`/`mem.calloc`-backed constructors), literals, and dead-after-publish locals move directly into `imut T`, `Lock[T].new(...)`, and `RwLock[T].new(...)` without cloning — even for classes with raw `ptr`, `-`/`~` fields, or `_on_free()`.
+  - **Primitives:** `$atomic` classes (with `@threadsafe` methods), `Lock[T]` (`lock state as s { ... }`), `RwLock[T]` (`lock state as r { ... }` / `lock mut state as w { ... }`), zero-init `sync.Once` (`shared init: sync.Once (.{})`), `sync.Lazy[T]`, `sync.Channel[T]`, `sync.WaitGroup`, `sync.CancelToken`, `sync.delay(...)`, `thread.run(fn() => ...)`.
 
 ## Standard Library Highlights (`use valk.<ns>`)
 

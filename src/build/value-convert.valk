@@ -516,6 +516,15 @@ fn value_publish_copy(value: Value, ctx: Context, scope: Scope, target: Type) Va
         each values as no, i : values.set(i, value_publish_copy(no, ctx, scope, target) !>) _
         return value
     }
+    // Nullable wrap around a non-nullable literal, fresh call, or local: publish what is inside
+    if t == VAL.wrap && !isset(value.get_pre_value()) {
+        let inner = value.value1
+        if isset(inner) && !inner.rett.is_nullable_type() && !isset(inner.get_pre_value()) {
+            let copied = value_publish_copy(inner, ctx, scope, target) !>
+            if copied != inner : value.value1 = copied
+            return value
+        }
+    }
     // An object converted to an interface on the spot: its concrete type is known
     if t == VAL.interface_wrap {
         let inner = value.value1
@@ -527,28 +536,57 @@ fn value_publish_copy(value: Value, ctx: Context, scope: Scope, target: Type) Va
     }
     let func = ctx.get_func() !>
     let at = value.exp ?? func.exp
-    if !type_can_clone(value.rett, false, Array[Class]{}) {
+    if value_is_fresh_unaliased_call(value, ctx) : return value
+    let can_clone = type_can_clone(value.rett, false, Array[Class]{})
+    let decl = value.type == VAL.decl && value.rett.is_gc_type()
+        && !isset(value.get_pre_value())
+        && !func.is_local_check && ctx.build.silent == 0
+        ? value.decl : null
+    let can_elide = isset(decl) && decl.owner == func && !decl.is_arg && !decl.is_captured && !decl.is_bind && !decl.is_buffer
+        && type_can_elide_publish(value.rett, Array[Class]{})
+    if !can_clone {
+        if can_elide {
+            let placeholder = Value {
+                type: VAL.wrap
+                rett: value.rett
+                value1: value
+                exp: at
+            }
+            let list = func.publish_copies
+            if !isset(list) {
+                let created = Array[PublishCopyCandidate]{}
+                func.publish_copies = created
+                list = created
+            }
+            list.append(PublishCopyCandidate {
+                clone_node: placeholder
+                decl_val: value
+                must_elide: true
+                err_at: at
+                err_target: target
+            })
+            return placeholder
+        }
         at.error("Cannot copy '" + value.rett.compat_display_name() + "' into '" + target.compat_display_name()
             + "': it has properties marked '-' or '~', interface values, raw memory or a resource released by '_on_free', and no 'clone' method to copy it")
     }
-    if value_is_fresh_unaliased_call(value, ctx) : return value
     // `$clone` hooks run as on shared data, so they cannot hand back the original's parts
     let cloned = value_clone(value, ctx, scope, at, false, false, true, true) !>
-    if value.type == VAL.decl && value.rett.is_gc_type() && cloned.type == VAL.call
-        && !isset(value.get_pre_value()) && !isset(cloned.get_pre_value())
-        && func.info_used && !func.is_local_check && ctx.build.silent == 0 && ctx.build.options.needs_ir() {
-            let decl = value.decl
-            if isset(decl) && decl.owner == func && !decl.is_arg && !decl.is_captured && !decl.is_bind && !decl.is_buffer
-                && !type_has_user_clone_hook(value.rett, Array[Class]{}) {
-                    let list = func.publish_copies
-                    if !isset(list) {
-                        let created = Array[PublishCopyCandidate]{}
-                        func.publish_copies = created
-                        list = created
-                    }
-                    list.append(PublishCopyCandidate { clone_node: cloned, decl_val: value })
-                }
+    if can_elide && cloned.type == VAL.call && !isset(cloned.get_pre_value()) {
+        let list = func.publish_copies
+        if !isset(list) {
+            let created = Array[PublishCopyCandidate]{}
+            func.publish_copies = created
+            list = created
         }
+        list.append(PublishCopyCandidate {
+            clone_node: cloned
+            decl_val: value
+            must_elide: false
+            err_at: at
+            err_target: target
+        })
+    }
     return cloned
 }
 
@@ -596,6 +634,8 @@ fn type_is_publish_isolated(type: Type) bool {
 
 fn type_has_raw_or_borrow_pointer(type: Type) bool {
     let t = type.get_non_nullable()
+    let string_class = type_string(t.build).get_class_or_null()
+    if isset(string_class) && t.get_class_or_null() == string_class : return false
     if t.is_raw_pointer() || t.kind == TYPE.ptr_of || t.kind == TYPE.adr_of || t.is_bare_borrow() || t.is_fat_borrow() : return true
     if !t.is_inline : return false
     if t.is_fixed_array_type() {
@@ -618,44 +658,83 @@ fn type_has_raw_or_borrow_pointer(type: Type) bool {
     return false
 }
 
-fn type_has_user_clone_hook(type: Type, seen: Array[Class]) bool {
+// Whether a freshly constructed or uniquely-owned value of this type can be moved directly
+// on publish without running a clone: allows owned raw pointers, private fields, and `_on_free`,
+// while refusing opaque interfaces, closures, borrows, stack addresses, and custom user `clone()`.
+fn type_can_elide_publish(type: Type, seen: Array[Class]) bool {
     let nn = type.get_non_nullable()
-    if nn.kind == TYPE.closure || nn.is_raw_pointer() || nn.kind == TYPE.ptr_of || nn.kind == TYPE.adr_of || nn.is_bare_borrow() || nn.is_fat_borrow() : return true
+    let string_class = type_string(nn.build).get_class_or_null()
+    if isset(string_class) && nn.get_class_or_null() == string_class : return true
+    if nn.kind == TYPE.closure || nn.kind == TYPE.interface || nn.kind == TYPE.adr_of || nn.is_bare_borrow() || nn.is_fat_borrow() : return false
+    if nn.is_raw_pointer() || nn.kind == TYPE.ptr_of : return true
     let class = value_member_class(nn)
     if isset(class) {
-        if seen.contains(class) : return false
+        if seen.contains(class) : return true
         seen.append(class)
         if isset(class.get_clone_hook()) {
             let base_name = (class.generic_from ?? class).name
             if class.ns.pkg.name == "valk" && class.ns.name == "core" && (base_name == "Array" || base_name == "HashMap" || base_name == "HashSet" || base_name == "Deque" || base_name == "FlatMap" || base_name == "Map" || base_name == "ByteBuffer" || base_name == "String") {
-                let args = class.generic_types ?! return false
+                let args = class.generic_types ?! return true
                 each args as arg {
-                    if type_has_user_clone_hook(arg, seen) : return true
+                    if !type_can_elide_publish(arg, seen) : return false
                 }
-                return false
+                return true
             }
-            return true
+            return false
         }
         if nn.is_structural_type() {
             let rep = class.representation_class()
             each rep.props as prop {
-                if type_has_user_clone_hook(prop.type, seen) : return true
+                if !type_can_elide_publish(prop.type, seen) : return false
             }
         }
-        return false
+        return true
     }
     if nn.kind == TYPE.ref_slice || nn.is_fixed_array_type() {
-        let sub = nn.get_sub_type() ?! return false
-        return type_has_user_clone_hook(sub, seen)
+        let sub = nn.get_sub_type() ?! return true
+        return type_can_elide_publish(sub, seen)
     }
     if nn.kind == TYPE.union || (nn.kind == TYPE.struct && nn.is_inline) {
-        let members = nn.get_members() ?! return false
+        let members = nn.get_members() ?! return true
         each members as member {
             if member.is_payloadless_alt() : continue
-            if type_has_user_clone_hook(member, seen) : return true
+            if !type_can_elide_publish(member, seen) : return false
         }
     }
-    return false
+    return true
+}
+
+fn func_is_lock_new(func: Func) bool {
+    if !func.is_static || func.name != "new" || func_is_view_variant(func) : return false
+    let cls = func.class ?! return false
+    if cls.ns.pkg.name != "valk" || cls.ns.name != "core" : return false
+    let base = cls.generic_from ?! return false
+    let b = cls.ns.build
+    let lock_base = (valk_idf(b, "core", "Lock") !? null)?.class
+    let rwlock_base = (valk_idf(b, "core", "RwLock") !? null)?.class
+    return base == lock_base || base == rwlock_base
+}
+
+// Publishes a plain GC argument at a direct `Lock[T].new(arg)` or `RwLock[T].new(arg)` call
+// site and switches the call to `_new_published`, so fresh or dead-after-publish values avoid
+// cloning (and non-cloneable owned values work without a `clone` method).
+fn value_try_publish_lock_new(call_func: Func, callee: Value, args: Array[Value], scope: Scope, ctx: Context) Func !Error {
+    if !func_is_lock_new(call_func) || args.length != 1 : return call_func
+    let cls = call_func.class ?! return call_func
+    let b = ctx.build
+    let av = args.get(0) ! return call_func
+    if av.rett.get_non_nullable().is_shared || av.rett.has_locked_refs() || !av.rett.is_gc_type() : return call_func
+    let pub_fn = cls.get_func("_new_published") ?! return call_func
+    let published = value_publish_part(av, ctx, scope, av.rett.shared_type()) !>
+    args.set(0, published) _
+    if !pub_fn.parsed_types : parse_func_types(pub_fn) !>
+    let caller = ctx.func
+    if isset(caller) && caller.info_used && b.options.needs_ir() : mark_func_used(pub_fn)
+    if call_func.lock_new_refs > 0 : call_func.lock_new_refs--
+    callee.func = pub_fn
+    callee.set_name(pub_fn.name)
+    callee.rett = pub_fn.get_value_type(isset(callee.value1))
+    return pub_fn
 }
 
 fn func_has_callback_param(func: Func) bool {
@@ -726,7 +805,8 @@ fn func_is_known_isolated_stdlib(func: Func) bool {
     }
     if ns == "mem" {
         let n = func.name
-        return n == "copy_bytes" || n == "move_bytes" || n == "clear_bytes" || n == "equals_bytes" || n == "identity"
+        return n == "alloc" || n == "calloc" || n == "new" || n == "free" || n == "resize"
+            || n == "copy_bytes" || n == "move_bytes" || n == "clear_bytes" || n == "equals_bytes" || n == "identity"
     }
     if ns == "core" {
         let class = func.class ?! return false
@@ -759,7 +839,7 @@ fn func_record_isolation(func: Func) {
         func.isolated_state = 2
         return
     }
-    if !body_scope.did_return {
+    if !func.get_rett().is_void_type() && !body_scope.did_return {
         func.isolated_state = 2
         return
     }
@@ -783,12 +863,16 @@ fn func_record_isolation(func: Func) {
 
 fn value_tree_locally_isolated(value: Value) bool {
     let t = value.type
-    if t == VAL.global || t == VAL.co || t == VAL.await || t == VAL.lock_block || t == VAL.atomic_store || t == VAL.atomic_op || t == VAL.atomic_load || t == VAL.atomic_cas : return false
+    if t == VAL.global || t == VAL.co || t == VAL.await || t == VAL.lock_block || t == VAL.ptr_of
+        || t == VAL.atomic_store || t == VAL.atomic_op || t == VAL.atomic_load || t == VAL.atomic_cas : return false
     if t == VAL.cast {
         let inner = value.value1
         if value.rett.has_gc_refs() && isset(inner) {
             if !inner.rett.has_gc_refs() : return false
             if inner.rett.get_non_nullable().is_shared && !value.rett.get_non_nullable().is_shared : return false
+        }
+        if type_has_raw_or_borrow_pointer(value.rett) && isset(inner) {
+            if !type_has_raw_or_borrow_pointer(inner.rett) && inner.type != VAL.null : return false
         }
     }
     if t == VAL.call {
@@ -815,7 +899,7 @@ fn value_tree_locally_isolated(value: Value) bool {
 // no globals, coroutines or unknown targets: every mutable object it returns is fresh
 fn value_is_fresh_unaliased_call(value: Value, ctx: Context) bool {
     let caller = ctx.func ?! return false
-    if !caller.info_used || caller.is_local_check || ctx.build.silent > 0 || !ctx.build.options.needs_ir() : return false
+    if caller.is_local_check || ctx.build.silent > 0 : return false
     if value.type != VAL.call || value.call_kind != CALL_KIND.direct : return false
     let callee = value.value1 ?! return false
     if callee.type != VAL.func : return false
@@ -825,18 +909,19 @@ fn value_is_fresh_unaliased_call(value: Value, ctx: Context) bool {
     each func.args as arg {
         if !type_is_publish_isolated(arg.type) : return false
     }
-    if type_has_user_clone_hook(value.rett, Array[Class]{}) : return false
-    return func_body_is_isolated(func, Array[Func]{})
+    if !type_can_elide_publish(value.rett, Array[Class]{}) : return false
+    let mark_used = caller.info_used && ctx.build.options.needs_ir()
+    return func_body_is_isolated(func, Array[Func]{}, mark_used)
 }
 
-fn func_body_is_isolated(func: Func, seen: Array[Func]) bool {
+fn func_body_is_isolated(func: Func, seen: Array[Func], mark_used: bool) bool {
     if func_is_known_isolated_stdlib(func) : return true
     if func.isolated_state == 3 : return true
     if func.isolated_state == 2 : return false
     let cdecls = func.capture_decls
     if func.is_extern || (isset(cdecls) && cdecls.length > 0) : return false
     if !func.parsed_ast {
-        mark_func_used(func)
+        if mark_used : mark_func_used(func)
         parse_func_ast(func) ! return false
     }
     if func.isolated_state == 3 : return true
@@ -845,7 +930,7 @@ fn func_body_is_isolated(func: Func, seen: Array[Func]) bool {
     if seen.length >= 16 : return false
     seen.append(func)
     each func.effect_callees as sub {
-        if !func_body_is_isolated(sub, seen) {
+        if !func_body_is_isolated(sub, seen, mark_used) {
             seen.pop_last() _
             return false
         }
@@ -858,33 +943,45 @@ fn func_body_is_isolated(func: Func, seen: Array[Func]) bool {
 class PublishCopyCandidate {
     clone_node: Value
     decl_val: Value
+    must_elide: bool (false)
+    err_at: Exp
+    err_target: Type
 }
 
 // Elides copy-on-publish clones of local variables that are freshly constructed, never aliased
-// outside isolated stdlib mutations, and never used again after the publish site.
-fn func_elide_publish_copies(func: Func) {
+// outside isolated mutations, and never used again after the publish site. Non-cloneable
+// candidates that cannot be elided report their copy error here.
+fn func_elide_publish_copies(func: Func) !Error {
     let list = func.publish_copies ?! return
     func.publish_copies = null
     if list.length == 0 : return
     let body = func.body_scope ?! return
     each list as cand {
-        let decl = cand.decl_val.decl ?! continue
-        if decl.is_captured || decl.is_bind || decl.is_arg || decl.is_buffer : continue
-        let defer_scope = func.defer_scope
-        if isset(defer_scope) && publish_scope_uses_decl(defer_scope.values, decl) : continue
-        let w = PublishElideWalk {
-            func: func
-            decl: decl
-            clone_node: cand.clone_node
+        let elided = false
+        let decl = cand.decl_val.decl
+        if isset(decl) && !decl.is_captured && !decl.is_bind && !decl.is_arg && !decl.is_buffer {
+            let defer_scope = func.defer_scope
+            if !(isset(defer_scope) && publish_scope_uses_decl(defer_scope.values, decl)) {
+                let w = PublishElideWalk {
+                    func: func
+                    decl: decl
+                    clone_node: cand.clone_node
+                }
+                w.walk_list(body.values)
+                if !w.bad && w.init_count == 1 && w.init_fresh && w.clone_seen && w.clone_loop == w.init_loop {
+                    let cn = cand.clone_node
+                    cn.type = VAL.wrap
+                    cn.value1 = cand.decl_val
+                    cn.value2 = null
+                    cn.values = null
+                    cn.decl = null
+                    elided = true
+                }
+            }
         }
-        w.walk_list(body.values)
-        if !w.bad && w.init_count == 1 && w.init_fresh && w.clone_seen && w.clone_loop == w.init_loop {
-            let cn = cand.clone_node
-            cn.type = VAL.wrap
-            cn.value1 = cand.decl_val
-            cn.value2 = null
-            cn.values = null
-            cn.decl = null
+        if !elided && cand.must_elide {
+            cand.err_at.error("Cannot copy '" + cand.decl_val.rett.compat_display_name() + "' into '" + cand.err_target.compat_display_name()
+                + "': it has properties marked '-' or '~', interface values, raw memory or a resource released by '_on_free', and no 'clone' method to copy it")
         }
     }
 }
@@ -902,24 +999,74 @@ fn publish_val_uses_decl(value: Value, decl: Decl) bool {
     })
 }
 
+fn publish_arg_is_scalar_or_string(value: Value, decl: Decl) bool {
+    if publish_val_uses_decl(value, decl) : return false
+    let nn = value.rett.get_non_nullable()
+    if type_has_raw_or_borrow_pointer(value.rett) : return false
+    if !value.rett.has_gc_refs() && nn.kind != TYPE.closure : return true
+    let string_class = type_string(nn.build).get_class_or_null()
+    let class = nn.get_class_or_null()
+    return isset(string_class) && class == string_class
+}
+
+fn publish_collection_init_is_isolated(value: Value, func: Func, decl: Decl) bool {
+    let base = value.value1 ?! return false
+    let init_val = base
+    let pre = base.type == VAL.decl ? base.get_pre_value() : null
+    if isset(pre) && pre.type == VAL.assign {
+        let rhs = pre.value2 ?! return false
+        init_val = rhs
+    }
+    if !publish_rhs_is_fresh(init_val, func, decl) : return false
+    let hooks = value.values ?? Array[Value]{}
+    each hooks as h {
+        if h.type != VAL.call || h.call_kind != CALL_KIND.direct : return false
+        let callee = h.value1 ?! return false
+        let fn_ref = callee.type == VAL.func ? callee.func : null
+        if !isset(fn_ref) || !func_is_known_isolated_stdlib(fn_ref) : return false
+        let args = h.values
+        if isset(args) {
+            each args as arg {
+                if !publish_arg_is_isolated(arg, func, decl) : return false
+            }
+        }
+    }
+    return true
+}
+
 fn publish_arg_is_isolated(value: Value, func: Func, decl: Decl) bool {
     if publish_val_uses_decl(value, decl) : return false
-    if value_publish_needs_no_copy(value) : return true
     let t = value.type
+    if t == VAL.null : return true
+    if t == VAL.decl {
+        let pre = value.get_pre_value()
+        if isset(pre) && pre.type == VAL.assign {
+            let stored = pre.value2
+            if isset(stored) : return publish_arg_is_isolated(stored, func, decl)
+        }
+    }
     if t == VAL.wrap || t == VAL.cast || t == VAL.shared_view {
         let inner = value.value1 ?! return false
+        if type_has_raw_or_borrow_pointer(value.rett) && !type_has_raw_or_borrow_pointer(inner.rett) && inner.type != VAL.null {
+            return false
+        }
         return publish_arg_is_isolated(inner, func, decl)
     }
-    if t == VAL.class_init && value_init_sets_fields(value) {
+    if (t == VAL.class_init && value_init_sets_fields(value)) || t == VAL.array_init {
         let fields = value.values ?? Array[Value]{}
         each fields as part {
             if !publish_arg_is_isolated(part, func, decl) : return false
         }
         return true
     }
+    if t == VAL.class_init && !value_init_sets_fields(value) {
+        return publish_collection_init_is_isolated(value, func, decl)
+    }
     if t == VAL.call {
         return value_is_fresh_unaliased_call(value, Context.for_func(func))
     }
+    if type_has_raw_or_borrow_pointer(value.rett) : return false
+    if value_publish_needs_no_copy(value) : return true
     return false
 }
 
@@ -927,14 +1074,20 @@ fn publish_rhs_is_fresh(value: Value, func: Func, decl: Decl) bool {
     let t = value.type
     if t == VAL.wrap || t == VAL.cast {
         let inner = value.value1 ?! return false
+        if type_has_raw_or_borrow_pointer(value.rett) && !type_has_raw_or_borrow_pointer(inner.rett) && inner.type != VAL.null {
+            return false
+        }
         return publish_rhs_is_fresh(inner, func, decl)
     }
-    if t == VAL.class_init && value_init_sets_fields(value) {
+    if (t == VAL.class_init && value_init_sets_fields(value)) || t == VAL.array_init {
         let fields = value.values ?? Array[Value]{}
         each fields as part {
             if !publish_arg_is_isolated(part, func, decl) : return false
         }
         return true
+    }
+    if t == VAL.class_init && !value_init_sets_fields(value) {
+        return publish_collection_init_is_isolated(value, func, decl)
     }
     if t == VAL.call {
         return value_is_fresh_unaliased_call(value, Context.for_func(func))
@@ -992,6 +1145,9 @@ class PublishElideWalk {
             this.walk(v.value2)
             return
         }
+        if t == VAL.block && !this.clone_seen {
+            if this.try_walk_gc_prop_store(v) : return
+        }
         if t == VAL.assign {
             let lhs = v.value1
             let rhs = v.value2
@@ -1006,12 +1162,18 @@ class PublishElideWalk {
                 this.init_fresh = publish_rhs_is_fresh(rhs, this.func, this.decl)
                 return
             }
-            // Writing a non-GC scalar field on `decl` before publish cannot create aliases
-            if isset(lhs) && lhs.type == VAL.prop && !lhs.rett.has_gc_refs() {
+            // Writing a scalar or isolated value to a field on `decl` before publish cannot create aliases
+            if isset(lhs) && lhs.type == VAL.prop {
                 let recv = lhs.value1
                 if isset(recv) && recv.type == VAL.decl && recv.decl == this.decl && !this.clone_seen {
-                    this.walk(rhs)
-                    return
+                    if !lhs.rett.has_gc_refs() && !type_has_raw_or_borrow_pointer(lhs.rett) {
+                        this.walk(rhs)
+                        return
+                    }
+                    if v.op == ASSIGN_OP.set.to(u8) && isset(rhs) && publish_arg_is_isolated(rhs, this.func, this.decl) {
+                        this.walk(rhs)
+                        return
+                    }
                 }
             }
             this.walk(lhs)
@@ -1024,26 +1186,33 @@ class PublishElideWalk {
                 let recv = callee.value1
                 let fn_ref = callee.func
                 if isset(recv) && recv.type == VAL.decl && recv.decl == this.decl && isset(fn_ref)
-                    && !this.clone_seen && ((!v.rett.has_gc_refs() && !type_has_raw_or_borrow_pointer(v.rett)) || v.rett.is_void_type())
-                    && func_is_known_isolated_stdlib(fn_ref) {
-                        let args = v.values
-                        let args_ok = true
-                        if isset(args) {
-                            each args as arg {
-                                this.walk(arg)
-                                if this.bad || this.clone_seen || !publish_arg_is_isolated(arg, this.func, this.decl) {
-                                    args_ok = false
-                                    break
+                    && !this.clone_seen && ((!v.rett.has_gc_refs() && !type_has_raw_or_borrow_pointer(v.rett)) || v.rett.is_void_type()) {
+                        let known_stdlib = func_is_known_isolated_stdlib(fn_ref)
+                        let mark_used = this.func.info_used && this.func.ns.build.options.needs_ir()
+                        let isolated_method = !known_stdlib && func_body_is_isolated(fn_ref, Array[Func]{}, mark_used)
+                        if known_stdlib || isolated_method {
+                            let args = v.values
+                            let args_ok = true
+                            if isset(args) {
+                                each args as arg {
+                                    this.walk(arg)
+                                    let arg_ok = known_stdlib
+                                        ? publish_arg_is_isolated(arg, this.func, this.decl)
+                                        : publish_arg_is_scalar_or_string(arg, this.decl)
+                                    if this.bad || this.clone_seen || !arg_ok {
+                                        args_ok = false
+                                        break
+                                    }
                                 }
                             }
+                            if args_ok : return
+                            this.bad = true
+                            return
                         }
-                        if args_ok : return
-                        this.bad = true
-                        return
                     }
             }
         }
-        if t == VAL.prop && !v.rett.has_gc_refs() {
+        if t == VAL.prop && !v.rett.has_gc_refs() && !type_has_raw_or_borrow_pointer(v.rett) {
             let recv = v.value1
             if isset(recv) && recv.type == VAL.decl && recv.decl == this.decl && !this.clone_seen {
                 return
@@ -1056,6 +1225,95 @@ class PublishElideWalk {
         this.walk(v.value1)
         this.walk(v.value2)
         this.walk_list(v.values)
+    }
+
+    // Recognizes the lowered GC property store block emitted by `gc-walk.valk` for
+    // `decl.prop = rhs`: `object = decl.@cast(ptr)` followed either by a single
+    // `gc.property_update(object, ptr_offset(object, off), rhs)` or by `gc_store`
+    // (for inline GC-carrying types like `String`). Safe before publish when `rhs` is isolated.
+    fn try_walk_gc_prop_store(block: Value) bool {
+        let vals = block.values ?! return false
+        if vals.length < 2 : return false
+        let s0 = vals.get(0) ! return false
+        if s0.type != VAL.assign || s0.op != ASSIGN_OP.set.to(u8) : return false
+        let obj_lhs = s0.value1 ?! return false
+        let obj_rhs = s0.value2 ?! return false
+        if obj_lhs.type != VAL.decl : return false
+        let obj_decl = obj_lhs.decl ?! return false
+        if isset(obj_decl.name) : return false
+        if obj_rhs.type != VAL.cast : return false
+        let cast_in = obj_rhs.value1 ?! return false
+        if cast_in.type != VAL.decl || cast_in.decl != this.decl : return false
+
+        // Single GC pointer property store: `gc.property_update(obj, ptr_offset(obj, off), rhs)`
+        if vals.length == 2 {
+            let s1 = vals.get(1) ! return false
+            if s1.type != VAL.call || s1.call_kind != CALL_KIND.direct : return false
+            let callee = s1.value1 ?! return false
+            let fn_ref = callee.type == VAL.func ? callee.func : null
+            if !isset(fn_ref) || fn_ref.ns.pkg.name != "valk" || fn_ref.ns.name != "gc" : return false
+            if fn_ref.name != "property_update" && fn_ref.name != "property_set" : return false
+            let args = s1.values ?! return false
+            if args.length != 3 : return false
+            let a0 = args.get(0) ! return false
+            let a1 = args.get(1) ! return false
+            let a2 = args.get(2) ! return false
+            if a0.type != VAL.decl || a0.decl != obj_decl : return false
+            if a1.type != VAL.ptr_offset : return false
+            let off_base = a1.value1 ?! return false
+            if off_base.type != VAL.decl || off_base.decl != obj_decl : return false
+            if !publish_arg_is_isolated(a2, this.func, this.decl) : return false
+            this.walk(a2)
+            return true
+        }
+
+        // Inline GC-carrying property store (`String`, struct with GC refs):
+        // s1: target = ptr_offset(obj, off)
+        // s2: slot = rhs (isolated)
+        // s3..: only gc.property_remove / gc.property_set / ptrv store to target, never touching `this.decl`
+        if vals.length >= 4 {
+            let s1 = vals.get(1) ! return false
+            let s2 = vals.get(2) ! return false
+            if s1.type != VAL.assign || s1.op != ASSIGN_OP.set.to(u8) : return false
+            let tgt_lhs = s1.value1 ?! return false
+            let tgt_rhs = s1.value2 ?! return false
+            if tgt_lhs.type != VAL.decl || tgt_rhs.type != VAL.ptr_offset : return false
+            let tgt_decl = tgt_lhs.decl ?! return false
+            if isset(tgt_decl.name) : return false
+            let off_base = tgt_rhs.value1 ?! return false
+            if off_base.type != VAL.decl || off_base.decl != obj_decl : return false
+
+            if s2.type != VAL.assign || s2.op != ASSIGN_OP.set.to(u8) : return false
+            let val_lhs = s2.value1 ?! return false
+            let val_rhs = s2.value2 ?! return false
+            if val_lhs.type != VAL.decl : return false
+            let val_decl = val_lhs.decl ?! return false
+            if isset(val_decl.name) : return false
+            if !publish_arg_is_isolated(val_rhs, this.func, this.decl) : return false
+
+            let i: uint = 3
+            while i < vals.length {
+                let st = vals.get(i++) ! return false
+                if publish_val_uses_decl(st, this.decl) : return false
+                if st.type == VAL.call && st.call_kind == CALL_KIND.direct {
+                    let callee = st.value1 ?! return false
+                    let fn_ref = callee.type == VAL.func ? callee.func : null
+                    if !isset(fn_ref) || fn_ref.ns.pkg.name != "valk" || fn_ref.ns.name != "gc" : return false
+                    if fn_ref.name != "property_remove" && fn_ref.name != "property_set" && fn_ref.name != "property_update" : return false
+                } else if st.type == VAL.assign && st.op == ASSIGN_OP.set.to(u8) {
+                    let l = st.value1 ?! return false
+                    let r = st.value2 ?! return false
+                    if l.type != VAL.ptrv || r.type != VAL.decl || r.decl != val_decl : return false
+                    let pbase = l.value1 ?! return false
+                    if pbase.type != VAL.decl || pbase.decl != tgt_decl : return false
+                } else {
+                    return false
+                }
+            }
+            this.walk(val_rhs)
+            return true
+        }
+        return false
     }
 }
 
@@ -1269,7 +1527,7 @@ fn value_try_convert(
             if type_has_coroutine_handle(result.rett, Array[Class]{}) {
                 result.error("Cannot use this function as '" + target.compat_display_name() + "': a coroutine handle in its signature is bound to the thread that created it")
             }
-            result = vgen_wrap(result, result.rett.shared_type())
+            result = vgen_wrap(result, target.is_readonly ? result.rett.imut_type() : result.rett.shared_type())
         }
     }
 

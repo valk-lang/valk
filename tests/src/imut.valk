@@ -1,0 +1,153 @@
+use valk.gc
+use valk.mem
+use valk.sync
+use valk.thread
+
+struct ImutMetrics {
+    + atomic counter: uint (0)
+    + label: String ("ok")
+}
+
+class ImutConfig {
+    + name: String
+    + threads: uint (4)
+    ~ version: uint (1)
+    - secret: uint (42)
+    + atomic: bool (false)
+    + atomic hits: uint (0)
+    - atomic internal: uint (0)
+    + atomic latest: ?imut ImutSnapshot (null)
+    + metrics: ImutMetrics (.{})
+    + items: Array[uint] (.{})
+
+    fn bump_internal() uint {
+        return atomic(this.internal + 1) + 1
+    }
+
+    fn read_secret() uint {
+        return this.secret
+    }
+}
+
+class ImutSnapshot {
+    + tag: String
+    + rev: uint
+
+    + fn eq(other: ImutSnapshot) bool $eq {
+        return this.rev == other.rev && this.tag == other.tag
+    }
+}
+
+class ImutRawHolder {
+    - data: *u64
+    - len: uint
+    + atomic reads: uint (0)
+
+    static fn new(n: uint) ImutRawHolder {
+        let p = mem.calloc(n * 8).@cast(*u64)
+        let i: uint = 0
+        while i < n {
+            @ptrv(p, u64, i) = (i + 1) * 10
+            i++
+        }
+        return ImutRawHolder { data: p, len: n }
+    }
+
+    fn sum() u64 {
+        atomic(this.reads + 1)
+        let total: u64 = 0
+        let i: uint = 0
+        while i < this.len {
+            total += @ptrv(this.data, u64, i)
+            i++
+        }
+        return total
+    }
+
+    fn _on_free() {
+        @unsafe(mem.free(this.data.@cast(ptr)))
+    }
+}
+
+class ImutPair {
+    + left: ImutSnapshot
+    + right: ImutSnapshot
+}
+
+test "imut T: cross-thread read-only fields, atomic properties, and interior GC swaps" {
+    let cfg_local = ImutConfig {
+        name: "vutils"
+        threads: 8
+        atomic: true
+        items: Array[uint]{ 10, 20, 30 }
+    }
+    let cfg: imut ImutConfig = cfg_local
+    assert(cfg.name == "vutils")
+    assert(cfg.threads == 8)
+    assert(cfg.version == 1)
+    assert(cfg.read_secret() == 42)
+    assert(cfg.atomic == true)
+    assert(cfg.items.length == 3 && cfg.items[0] == 10 && cfg.items[2] == 30)
+
+    // Concurrent atomic increments and GC reference swaps across 4 threads
+    let threads = Array[thread.Thread[void]]{}
+    each 0 .. 4 as ti {
+        let work: imut fn()() = fn() {
+            each 0 .. 250 as step {
+                cfg.hits++
+                atomic(cfg.metrics.counter + 1)
+                cfg.bump_internal()
+                if step % 50 == 0 {
+                    cfg.latest = ImutSnapshot { tag: "t" + ti.to_string(), rev: step }
+                }
+            }
+            gc.collect()
+        }
+        threads.append(thread.start(work) !!)
+    }
+    each threads as th : th.await()
+
+    assert(cfg.hits == 1000)
+    assert(cfg.metrics.counter == 1000)
+    assert(cfg.bump_internal() == 1001)
+    let cas_ok = atomic_cas(cfg.hits, 1000, 2000)
+    assert(cas_ok && cfg.hits == 2000)
+    gc.collect_shared()
+    let snap = cfg.latest
+    assert(isset(snap))
+    if isset(snap) : assert(snap.tag.starts_with("t"))
+}
+
+test "imut T: works with Channel, Lazy, ConcurrentMap, Weak, raw-ptr move, literal promotion, and $eq" {
+    // Non-cloneable raw-ptr class moves directly into imut T
+    let raw: imut ImutRawHolder = ImutRawHolder.new(4)
+    assert(raw.sum() == 100)
+    assert(raw.reads == 1)
+
+    // Channel[imut T] & Lazy[imut T] & ConcurrentMap & Weak[imut T]
+    let ch = sync.Channel[imut ImutSnapshot].new(4) !!
+    ch.send(ImutSnapshot { tag: "a", rev: 7 }) !!
+    let got = ch.recv() !!
+    assert(got.tag == "a" && got.rev == 7)
+
+    let init_fn: imut fn()(imut ImutSnapshot) = fn() imut ImutSnapshot {
+        return ImutSnapshot { tag: "lazy", rev: 9 }
+    }
+    let lz = sync.Lazy[imut ImutSnapshot].new(init_fn) !!
+    assert(lz.get().tag == "lazy" && lz.get().rev == 9)
+
+    let cmap = sync.ConcurrentMap[String, imut ImutSnapshot].new() !!
+    cmap.set("k", got)
+    let from_map = cmap.get("k") ?? panic("missing")
+    assert(from_map == got)
+
+    let w = Weak[imut ImutSnapshot].new(got)
+    let live = w.get()
+    assert(isset(live))
+
+    // Literal promotion from imut child keeps plain sibling isolated
+    let plain = ImutSnapshot { tag: "plain", rev: 1 }
+    let pair = ImutPair { left: got, right: plain }
+    plain.rev = 999
+    assert(pair.left.rev == 7 && pair.right.rev == 1)
+}

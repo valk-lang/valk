@@ -24,6 +24,10 @@
   + Added lazy backing allocation (`Bump.new_lazy`, `Lifo.new_lazy`) for GC scratch lists and `Pool.reuse`, lazy per-thread coroutine arrays and `core.buffer`, and a bounded cross-thread coroutine stack pool
   + Cached `core.cpu_core_count()`, lazily initialized `crc32_tables` and split `zstd` decode/encode default tables, hoisted `ZstdXxh64.update` accumulators into registers, and added 32-byte wildcard match copies in `ZstdDecoder`
 + Performance (`valk.compress`): sped up `ZstdStreamDecoder` and `ZstdDecoder` with an unfilled `ZstdRawBuf` sliding window/scratch buffer, direct `in_buf` reads, branchless left-aligned Huffman decoding, single-refill FSE sequence decoding, and exponential-doubling overlapping match copies
++ Language & concurrency:
+  + Added `imut T` read-only cross-thread views (emitting plain, LLVM-hoistable loads for all ordinary `+`/`~`/`-` fields) and explicit `atomic` class/struct properties (`+ atomic hits: uint (0)`, `- atomic state: uint (0)`) for interior mutability; deprecated `atomic T` views with `valk fix` auto-migration (and enforced `value_check_shared_store` on `atomic(...)` and `atomic_store(...)`)
+  + Published `Lock[T].new` and `RwLock[T].new` arguments at direct call sites and extended publish-copy elision to fresh unaliased calls, collection literals, and dead-after-publish locals — allowing uniquely-owned non-cloneable classes (with raw `ptr`, `-`/`~` fields, or `_on_free`) to move directly into `imut T`, `Lock[T]`, and `RwLock[T]` without a `clone()` method
+  + Made `sync.Once` and `sync.Lazy[T]` zero-init and mutex-free via an inline `OnceCore` (`coro.Park` wait queue), so `sync.Once {}` and `shared init: sync.Once (.{})` have zero startup cost and hold no OS resources until contended
 
 + Release 0.12.1
 + Safety & compiler:
