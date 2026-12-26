@@ -1,0 +1,190 @@
+use mem
+
+/// A bounded lock-free Chase-Lev work-stealing deque for multi-threaded task scheduling.
+///
+/// One owner thread calls `push` and `pop` (LIFO, cache-local); any number of worker threads
+/// may concurrently call `steal` (FIFO, taking the oldest work first). Capacity is rounded up
+/// to a power of two (minimum 16, default 1024). Values cross threads, so class objects must
+/// travel as `imut`, like `WorkDeque[imut Job]`.
+///
+/// ```valk
+/// let dq = sync.WorkDeque[uint].new(256)
+/// dq.push(42) ! {}
+/// let item = dq.pop() ! 0
+/// ```
++ class WorkDeque[T] $atomic {
+    #if T.$has_gc_refs && !T.$nonnull.$is_shared && !T.$nonnull.$is_type_of(String)
+    #error "A WorkDeque moves its values between threads, so class objects must travel as 'imut', like 'WorkDeque[imut Job]'"
+    #end
+
+    // Cache-line padded head (`top`) and tail (`bottom`) indices to avoid false sharing
+    - atomic top: int (0)
+    - _pad_top0: int (0)
+    - _pad_top1: int (0)
+    - _pad_top2: int (0)
+    - _pad_top3: int (0)
+    - _pad_top4: int (0)
+    - _pad_top5: int (0)
+    - _pad_top6: int (0)
+
+    - atomic bottom: int (0)
+    - _pad_bot0: int (0)
+    - _pad_bot1: int (0)
+    - _pad_bot2: int (0)
+    - _pad_bot3: int (0)
+    - _pad_bot4: int (0)
+    - _pad_bot5: int (0)
+    - _pad_bot6: int (0)
+
+    - cap: int
+    - mask: int
+    #if T.$has_gc_refs
+    #if T.$is_nullable
+    - slots: &[T]
+    #else
+    - slots: &[?T]
+    #end
+    #else
+    - ring: ptr
+    #end
+
+    /// Creates an empty work-stealing deque with room for at least `capacity` items
+    /// (rounded up to a power of two, minimum 16).
+    + static fn new(capacity: uint (1024)) SELF {
+        let cap: uint = 16
+        while cap < capacity {
+            let next = cap * 2
+            if next <= cap : break
+            cap = next
+        }
+        #if T.$has_gc_refs
+        #if T.$is_nullable
+        let slots = [T]{ null x cap }
+        #else
+        let slots = [?T]{ null x cap }
+        #end
+        return SELF {
+            cap: cap.to(int)
+            mask: (cap - 1).to(int)
+            slots: slots
+        }
+        #else
+        let ring = mem.alloc(cap * size_of(T))
+        return SELF {
+            cap: cap.to(int)
+            mask: (cap - 1).to(int)
+            ring: ring
+        }
+        #end
+    }
+
+    /// Maximum number of items the deque can hold at once.
+    + get capacity: uint {
+        return this.cap.to(uint)
+    }
+
+    /// Approximate number of items currently queued.
+    + get length: uint {
+        let b = atomic_load(this.bottom)
+        let t = atomic_load(this.top)
+        return b > t ? (b - t).to(uint) : 0
+    }
+
+    /// Returns whether the deque currently appears empty.
+    + fn is_empty() bool @threadsafe $inline {
+        return atomic_load(this.bottom) <= atomic_load(this.top)
+    }
+
+    /// Pushes `item` onto the bottom of the deque. Must only be called by the owning thread.
+    ///
+    /// Throws `SyncError.full` when the deque is at capacity.
+    + fn push(item: T) !SyncError @threadsafe $inline {
+        let b = atomic_load(this.bottom)
+        let t = atomic_load(this.top)
+        if b - t >= this.cap : throw .full
+        let idx = (b & this.mask).to(uint)
+        @unsafe {
+            #if T.$has_gc_refs
+            #if T.$is_nullable
+            @property_update(this.slots.owner, @ptrv(this.slots.data, T, idx), item)
+            #else
+            @property_update(this.slots.owner, @ptrv(this.slots.data, ?T, idx), item)
+            #end
+            #else
+            @ptrv(this.ring, T, idx) = item
+            #end
+        }
+        atomic_store(this.bottom, b + 1)
+    }
+
+    /// Pops the most recently pushed item from the bottom (LIFO). Must only be called by the
+    /// owning thread.
+    ///
+    /// Throws `SyncError.empty` when no item is available.
+    + fn pop() T !SyncError @threadsafe $inline {
+        let b = atomic_load(this.bottom) - 1
+        atomic_store(this.bottom, b)
+        let t = atomic_load(this.top)
+        if t <= b {
+            let idx = (b & this.mask).to(uint)
+            let item = @unsafe {
+                #if T.$has_gc_refs
+                #if T.$is_nullable
+                <- @property_get(@ptrv(this.slots.data, T, idx))
+                #else
+                <- @property_get(@ptrv(this.slots.data, ?T, idx)) ?? panic("WorkDeque slot unexpectedly null")
+                #end
+                #else
+                <- @ptrv(this.ring, T, idx)
+                #end
+            }
+            if t == b {
+                let won = atomic_cas(this.top, t, t + 1)
+                atomic_store(this.bottom, t + 1)
+                if !won : throw .empty
+            }
+            return item
+        }
+        atomic_store(this.bottom, t)
+        throw .empty
+    }
+
+    /// Steals the oldest item from the top (FIFO). Safe to call concurrently from any thread.
+    ///
+    /// Throws `SyncError.empty` when empty or when another stealer wins the race.
+    + fn steal() T !SyncError @threadsafe $inline {
+        let t = atomic_load(this.top)
+        let b = atomic_load(this.bottom)
+        if t < b {
+            let idx = (t & this.mask).to(uint)
+            #if T.$has_gc_refs
+            let raw = @unsafe {
+                #if T.$is_nullable
+                <- @property_get(@ptrv(this.slots.data, T, idx))
+                #else
+                <- @property_get(@ptrv(this.slots.data, ?T, idx))
+                #end
+            }
+            if atomic_cas(this.top, t, t + 1) {
+                #if T.$is_nullable
+                return raw
+                #else
+                return raw ?? panic("WorkDeque slot unexpectedly null")
+                #end
+            }
+            #else
+            let item = @unsafe { <- @ptrv(this.ring, T, idx) }
+            if atomic_cas(this.top, t, t + 1) : return item
+            #end
+        }
+        throw .empty
+    }
+
+    #if !T.$has_gc_refs
+    fn _on_free() {
+        @unsafe {
+            mem.free(this.ring)
+        }
+    }
+    #end
+}

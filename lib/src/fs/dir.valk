@@ -21,40 +21,49 @@ value DIR_DENTS_BUF_SIZE (32768)
 /// directory path and uses `FindFirstFileW` with stack UTF-8 conversion.
 ///
 /// Throws `.open` when `path` cannot be opened or is not a directory.
-+ fn open_dir(path: String) Dir !io.IoError {
++ fn open_dir(path: local &[u8]) Dir !io.IoError {
     #if OS == "win"
-    if !is_dir(path) : throw .open
-    return Dir { path: path }
+    let ps = path.to_string()
+    if !is_dir(ps) : throw .open
+    return Dir { path: ps }
     #else
-    @unsafe {
+    return with_cstr_name[Dir](path, fn(cpath: cstring) Dir !io.IoError {
         let flags: i32 = ext.O_RDONLY | ext.O_DIRECTORY | ext.O_CLOEXEC
-        let fd = ext.open(path.data_cstring, flags, 0)
-        if fd < 0 && io.collected_descriptors() : fd = ext.open(path.data_cstring, flags, 0)
+        let fd = ext.openat(ext.AT_FDCWD, cpath, flags, 0)
+        if fd < 0 && io.collected_descriptors() : fd = ext.openat(ext.AT_FDCWD, cpath, flags, 0)
         if fd < 0 : throw .open
         return Dir { fd: fd }
-    }
+    }) !>
     #end
 }
 
 #if OS != "win"
 // Invokes `op` with a NUL-terminated cstring copy of `name` using a 512-byte stack buffer for
-// typical entry names (zero heap allocation) and falling back to `mem.alloc` for long names.
+// typical entry names (zero heap allocation, single pass with NUL validation) and falling back
+// to `mem.alloc` for long names.
 fn with_cstr_name[R](name: local &[u8], op: local fn(cstring)(R !io.IoError)) R !io.IoError {
     let len = name.length
     if len == 0 : throw .open
-    let has_nul = false
-    mem.find_char(name, 0) -> _ { has_nul = true } _
-    if has_nul : throw .open
     @unsafe {
-        if len < 512 {
+        let src = name.data.@cast(ptr)
+        if $likely(len < 512) {
             let buf: [u8 x 512] = @undefined
             let dst = @ref(buf).@cast(ptr)
-            mem.copy_bytes(name.data, dst, len)
+            let i: uint = 0
+            while i < len {
+                let b = @ptrv(src, u8, i)
+                if $unlikely(b == 0) : throw .open
+                @ptrv(dst, u8, i) = b
+                i++
+            }
             @ptrv(dst, u8, len) = 0
             return op(dst.@cast(cstring)) !>
         }
+        let has_nul = false
+        mem.find_char(name, 0) -> _ { has_nul = true } _
+        if has_nul : throw .open
         let heap = mem.alloc(len + 1)
-        mem.copy_bytes(name.data, heap, len)
+        mem.copy_bytes(src, heap, len)
         @ptrv(heap, u8, len) = 0
         let res = op(heap.@cast(cstring)) ! {
             mem.free(heap)
@@ -122,6 +131,7 @@ fn win_utf16_to_utf8_in(src: *u16, max_units: uint, out: local mut &[u8]) uint {
     - path: String
     #else
     - fd: i32 (-1)
+    - needs_rewind: bool (false)
     #end
 
     /// Opens a child directory relative to this directory.
@@ -211,6 +221,41 @@ fn win_utf16_to_utf8_in(src: *u16, max_units: uint, out: local mut &[u8]) uint {
         #end
     }
 
+    /// Returns metadata for this directory itself (`fstat` on POSIX).
+    ///
+    /// Throws `.closed` after `close` and `.open` when metadata cannot be read.
+    + fn stat_self() FileInfo !io.IoError {
+        if this.closed : throw .closed
+        #if OS == "win"
+        return stat(this.path) !>
+        #else
+        let data: ext.libc_stat = @undefined
+        if ext.fstat(this.fd, @ref(data)) != 0 : throw .open
+        return libc_stat_to_file_info(data)
+        #end
+    }
+
+    /// Reads up to `buf.length` bytes of a child file directly into `buf` without allocating.
+    ///
+    /// Returns the number of bytes read (fewer than `buf.length` means EOF was reached).
+    /// Throws `.closed` after `close`, `.open` if the file cannot be opened, or `.read` on
+    /// read failure.
+    + fn read_file_into(name: local &[u8], buf: local mut &[u8]) uint !io.IoError {
+        let fd = this.open(name) !>
+        let total: uint = 0
+        let cap = buf.length
+        while total < cap {
+            let n = io.read(fd, buf.view(total, cap - total)) ! {
+                io.close(fd) _
+                throw .read
+            }
+            if n == 0 : break
+            total += n
+        }
+        io.close(fd) _
+        return total
+    }
+
     /// Streams the contents of a child file directly into `out`, returning the bytes read.
     ///
     /// Throws `.closed` after `close`, `.open` if the file cannot be opened, `.read` on read
@@ -237,20 +282,36 @@ fn win_utf16_to_utf8_in(src: *u16, max_units: uint, out: local mut &[u8]) uint {
     }
 
     /// Visits every entry in this directory (skipping `.` and `..`) without allocating a `String`
-    /// per entry.
+    /// per entry, using `buf` as the scratch buffer on Linux (`getdents64`) to avoid per-directory
+    /// heap allocation.
     ///
-    /// Passes each bare entry name as `local &[u8]` and its OS-reported `DirEntryKind` to
-    /// `visit`. Return `true` to continue or `false` to stop early. Repeated calls rewind to the
-    /// start of the directory. Throws `.closed` after `close` and `.read` on OS failure.
-    + fn each_entry(visit: local fn(local &[u8], DirEntryKind)(bool)) !io.IoError {
+    /// Falls back to `each_entry` when `buf.length < 512` or on non-Linux platforms.
+    + fn each_entry_in(buf: local mut &[u8], visit: local fn(local &[u8], DirEntryKind)(bool)) !io.IoError {
         if this.closed : throw .closed
         #if OS == "linux"
+        if buf.length < 512 {
+            this.each_entry(visit) !>
+            return
+        }
         @unsafe {
-            ext.lseek(this.fd, 0, 0)
-            let buf = mem.alloc(DIR_DENTS_BUF_SIZE)
+            this.each_entry_linux_raw(buf.data.@cast(ptr), buf.length, visit) !>
+        }
+        #else
+        this.each_entry(visit) !>
+        #end
+    }
+
+    #if OS == "linux"
+    - fn each_entry_linux_raw(buf: ptr, buf_len: uint, visit: local fn(local &[u8], DirEntryKind)(bool)) !io.IoError {
+        @unsafe {
+            if this.needs_rewind {
+                ext.lseek(this.fd, 0, 0)
+            } else {
+                this.needs_rewind = true
+            }
             let failed = false
             while true {
-                let n = ext.syscall(LINUX_SYS_GETDENTS64, this.fd, buf, DIR_DENTS_BUF_SIZE)
+                let n = ext.syscall(LINUX_SYS_GETDENTS64, this.fd, buf, buf_len)
                 if n < 0 {
                     if ext.get_errno() == ext.EINTR : continue
                     failed = true
@@ -285,12 +346,35 @@ fn win_utf16_to_utf8_in(src: *u16, max_units: uint, out: local mut &[u8]) uint {
                 }
                 if stopped : break
             }
-            mem.free(buf)
             if failed : throw .read
+        }
+    }
+    #end
+
+    /// Visits every entry in this directory (skipping `.` and `..`) without allocating a `String`
+    /// per entry.
+    ///
+    /// Passes each bare entry name as `local &[u8]` and its OS-reported `DirEntryKind` to
+    /// `visit`. Return `true` to continue or `false` to stop early. Repeated calls rewind to the
+    /// start of the directory. Throws `.closed` after `close` and `.read` on OS failure.
+    + fn each_entry(visit: local fn(local &[u8], DirEntryKind)(bool)) !io.IoError {
+        if this.closed : throw .closed
+        #if OS == "linux"
+        @unsafe {
+            let buf = mem.alloc(DIR_DENTS_BUF_SIZE)
+            this.each_entry_linux_raw(buf, DIR_DENTS_BUF_SIZE, visit) ! {
+                mem.free(buf)
+                throw E
+            }
+            mem.free(buf)
         }
         #elif OS == "macos"
         @unsafe {
-            ext.lseek(this.fd, 0, 0)
+            if this.needs_rewind {
+                ext.lseek(this.fd, 0, 0)
+            } else {
+                this.needs_rewind = true
+            }
             let dup_fd = ext.dup(this.fd)
             if dup_fd < 0 : throw .read
             let handle = ext.fdopendir(dup_fd)
