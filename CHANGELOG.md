@@ -18,7 +18,7 @@
   + Fixed `lsp_decl_signature` body-skipping for string interpolation (`%{ ... }`) and fields named `get`/`set`
   + Discovered direct child sub-packages in `workspace/symbol` when the workspace root has a `valk.json` without a root `src` directory (e.g. multi-binary repos)
 + Fix (`valk.http`): preserved HTTP/2 inline accept-encoding flags when materializing streams on yield
-+ Fix (compiler): skip redundant `zext i64 to i64` in `$mask_bits` for 64-lane vectors (`u8x64`/`i8x64`)
++ Fix (compiler): skip redundant `zext i64 to i64` in `$mask_bits` for 64-lane vectors (`u8x64`/`i8x64`), and keep `!ErrorType` tight in closure literal return signatures during `valk fmt`
 + Compiler & SIMD: switched `--release` LLVM backend codegen to `LLVMCodeGenLevelAggressive` (`-O3`), added `$target_avx512bw` and `core.CpuFeature.avx512bw`, and extended `$lookup` on x64 to 64-lane byte vectors (`u8x64`/`i8x64`) via `vpshufb zmm`
 + Performance (runtime & stdlib):
   + Avoided `/proc/self/maps` parsing on Linux main-thread startup via `__libc_stack_end` + `getrlimit(RLIMIT_STACK)` (with `pthread_getattr_np` fallback)
