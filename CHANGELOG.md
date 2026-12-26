@@ -28,6 +28,9 @@
   + Added `imut T` read-only cross-thread views (emitting plain, LLVM-hoistable loads for all ordinary `+`/`~`/`-` fields) and explicit `atomic` class/struct properties (`+ atomic hits: uint (0)`, `- atomic state: uint (0)`) for interior mutability; deprecated `atomic T` views with `valk fix` auto-migration (and enforced `value_check_shared_store` on `atomic(...)` and `atomic_store(...)`)
   + Published `Lock[T].new` and `RwLock[T].new` arguments at direct call sites and extended publish-copy elision to fresh unaliased calls, collection literals, and dead-after-publish locals — allowing uniquely-owned non-cloneable classes (with raw `ptr`, `-`/`~` fields, or `_on_free`) to move directly into `imut T`, `Lock[T]`, and `RwLock[T]` without a `clone()` method
   + Made `sync.Once` and `sync.Lazy[T]` zero-init and mutex-free via an inline `OnceCore` (`coro.Park` wait queue), so `sync.Once {}` and `shared init: sync.Once (.{})` have zero startup cost and hold no OS resources until contended
++ Memory & safety (`valk.mem` & compiler):
+  + Added `mem.fill_bytes(adr, length, value)`, `mem.fill(view, value)`, `mem.view[T](adr, length) local &[T]`, and `mem.view_mut[T](adr, length) local mut &[T]` for unmanaged buffers (enforcing `@unsafe`, forbidding GC-referenced `T`, and keeping returned views non-escaping `local`)
+  + Fixed `value_call_lends_local` so calls taking raw pointers (`ptr` / `*T` / `*[T]`) never upgrade a `local` borrow return type to an owned borrow
 
 + Release 0.12.1
 + Safety & compiler:

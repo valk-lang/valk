@@ -123,6 +123,8 @@ Optimization hints: `$inline`, `$noinline`, `$cold`, `$hot`, `$likely(cond)`, `$
 - Use **`_in(out: local mut &[u8])`** (zero-alloc fixed buffer) and **`_into(out: io.Writer)`** (streaming to `ByteBuffer`/writer) when avoiding allocations in hot loops.
 - Use **`local struct`** for stack structs that hold `local` borrows (zero heap allocation, statically non-escaping).
 - Use **`local fn(...)`** for callback parameters that never escape the call (zero closure heap allocation).
+- **Raw memory & SIMD views (`use valk.mem`):** use `*[T]` for multi-element raw pointers (`*T` is single-element only), `mem.view[T](p, n)` / `mem.view_mut[T](p, n)` for non-escaping `local &[T]` / `local mut &[T]` slices over unmanaged buffers (no manual `[u8]{ owner: null, ... }` boilerplate), and `mem.clear_bytes`/`mem.fill_bytes` (or `mem.clear`/`mem.fill` on slices) to zero/fill memory.
+- **Raw memory & SIMD views (`use valk.mem`):** use `*[T]` for multi-element raw pointers (`*T` is single-element only), `mem.view[T](p, n)` / `mem.view_mut[T](p, n)` for non-escaping `local &[T]` / `local mut &[T]` slices over unmanaged buffers (no manual `[u8]{ owner: null, ... }` boilerplate), and `mem.clear_bytes`/`mem.fill_bytes` (or `mem.clear`/`mem.fill` on slices) to zero/fill memory.
 
 ## Concurrency
 
