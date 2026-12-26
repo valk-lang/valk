@@ -2973,5 +2973,53 @@ atomic_clean_out=$("$VALK" check "$atomic_depr_dir/main.valk" --deny-warnings 2>
     exit 1
 }
 
+echo "> alloc-write-string and unused-function lint warnings"
+lint_alloc_dir="$workdir/lint-alloc-unused"
+mkdir -p "$lint_alloc_dir"
+cat > "$lint_alloc_dir/main.valk" <<'EOF'
+- fn dead_private_helper() int { return 42 }
+- fn live_private_helper() int { return 7 }
+
+fn main() {
+    let b = ByteBuffer.new(64)
+    let n: uint = 123
+    let i: int = -5
+    let f: f64 = 1.5
+    let s = "abcdef"
+    let b2 = ByteBuffer.new(16)
+    b2.write_string("hi")
+    b.write_string(n.to_string())
+    b.write_string(i.to_string())
+    b.write_string(f.to_string())
+    b.write_string(s.range(1, 3))
+    b.write_string(b2.to_string())
+    b.write_string(b2.into_string())
+    println(live_private_helper())
+}
+EOF
+lint_alloc_out=$("$VALK" check "$lint_alloc_dir/main.valk" 2>&1) || {
+    echo "# Expected lint-alloc-unused check to succeed with warnings"
+    echo "$lint_alloc_out"
+    exit 1
+}
+for expected in \
+    "use 'write_uint_ascii(...)'" \
+    "use 'write_int_ascii(...)'" \
+    "use 'write_f64_ascii_shortest(...)'" \
+    "use 'write(str.view(...))'" \
+    "pass the ByteBuffer directly to 'write(...)'" \
+    "Private function 'dead_private_helper' is never used"; do
+    if [[ "$lint_alloc_out" != *"$expected"* ]]; then
+        echo "# Missing expected lint warning: $expected"
+        echo "$lint_alloc_out"
+        exit 1
+    fi
+done
+if [[ "$lint_alloc_out" == *"live_private_helper"* ]]; then
+    echo "# Unexpected unused-function warning for live_private_helper:"
+    echo "$lint_alloc_out"
+    exit 1
+fi
+
 echo "# CLI tests passed"
-echo "# Test count: 114"
+echo "# Test count: 115"
