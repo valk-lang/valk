@@ -145,21 +145,58 @@ fn stack_fault_is_overflow(address: uint) bool {
 // thread. A cached stack keeps its guard page and its committed pages, so burst wakes
 // reuse stacks without a mapping per request.
 value STACK_CACHE_SIZE (64)
+value GLOBAL_STACK_CACHE_SIZE (16)
 global stack_cache: [?ptr x STACK_CACHE_SIZE]
 global stack_cache_count: uint (0)
+@shared global_stack_cache: [?ptr x GLOBAL_STACK_CACHE_SIZE] (.{ null... })
+shared global_stack_count: uint (0)
+shared global_stack_lock: u32 (0)
 
 fn stack_is_cacheable(size: uint) bool $inline {
     return size == STACK_SIZE + STACK_GUARD_SIZE
 }
 
-/// Unmaps the coroutine stacks this thread keeps for reuse; called when the thread stops.
+fn global_stack_pop() ?ptr {
+    if atomic_load(global_stack_count) == 0 : return null
+    while !atomic_cas(global_stack_lock, 0, 1) {}
+    let res: ?ptr = null
+    let cnt = global_stack_count
+    if cnt > 0 {
+        cnt--
+        res = global_stack_cache[cnt]
+        global_stack_cache[cnt] = null
+        atomic_store(global_stack_count, cnt)
+    }
+    atomic_store(global_stack_lock, 0)
+    return res
+}
+
+fn global_stack_push(allocation: ptr) bool {
+    if atomic_load(global_stack_count) >= GLOBAL_STACK_CACHE_SIZE : return false
+    while !atomic_cas(global_stack_lock, 0, 1) {}
+    let ok = false
+    let cnt = global_stack_count
+    if cnt < GLOBAL_STACK_CACHE_SIZE {
+        global_stack_cache[cnt] = allocation
+        atomic_store(global_stack_count, cnt + 1)
+        ok = true
+    }
+    atomic_store(global_stack_lock, 0)
+    return ok
+}
+
+/// Releases the coroutine stacks this thread keeps for reuse; called when the thread stops.
 + fn stack_cache_release() {
     @unsafe {
         while stack_cache_count > 0 {
             stack_cache_count--
             let allocation = stack_cache[stack_cache_count]
-            if isset(allocation) : ext.munmap(allocation, STACK_SIZE + STACK_GUARD_SIZE)
             stack_cache[stack_cache_count] = null
+            if isset(allocation) {
+                if !global_stack_push(allocation) {
+                    ext.munmap(allocation, STACK_SIZE + STACK_GUARD_SIZE)
+                }
+            }
         }
     }
 }
@@ -167,14 +204,21 @@ fn stack_is_cacheable(size: uint) bool $inline {
 // `size` includes the guard page; pages are committed lazily
 @unsafe
 fn stack_alloc(size: uint) ptr {
-    if stack_is_cacheable(size) && stack_cache_count > 0 {
-        stack_cache_count--
-        let cached = stack_cache[stack_cache_count]
-        stack_cache[stack_cache_count] = null
-        if isset(cached) {
-            // Clear the already-committed top page so stale words from the previous coroutine do not pin GC graphs
-            mem.clear_bytes(cached + size - 4096, 4096)
-            return cached
+    if stack_is_cacheable(size) {
+        if stack_cache_count > 0 {
+            stack_cache_count--
+            let cached = stack_cache[stack_cache_count]
+            stack_cache[stack_cache_count] = null
+            if isset(cached) {
+                // Clear the already-committed top page so stale words from the previous coroutine do not pin GC graphs
+                mem.clear_bytes(cached + size - 4096, 4096)
+                return cached
+            }
+        }
+        let shared_cached = global_stack_pop()
+        if isset(shared_cached) {
+            mem.clear_bytes(shared_cached + size - 4096, 4096)
+            return shared_cached
         }
     }
     let allocation = ext.mmap(null, size, 0x1 | 0x2, 0x2 | map_anonymous(), -1, 0)

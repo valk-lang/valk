@@ -18,6 +18,11 @@
   + Fixed `lsp_decl_signature` body-skipping for string interpolation (`%{ ... }`) and fields named `get`/`set`
 + Fix (`valk.http`): preserved HTTP/2 inline accept-encoding flags when materializing streams on yield
 + Fix (compiler): skip redundant `zext i64 to i64` in `$mask_bits` for 64-lane vectors (`u8x64`/`i8x64`)
++ Compiler & SIMD: switched `--release` LLVM backend codegen to `LLVMCodeGenLevelAggressive` (`-O3`), added `$target_avx512bw` and `core.CpuFeature.avx512bw`, and extended `$lookup` on x64 to 64-lane byte vectors (`u8x64`/`i8x64`) via `vpshufb zmm`
++ Performance (runtime & stdlib):
+  + Avoided `/proc/self/maps` parsing on Linux main-thread startup via `__libc_stack_end` + `getrlimit(RLIMIT_STACK)` (with `pthread_getattr_np` fallback)
+  + Added lazy backing allocation (`Bump.new_lazy`, `Lifo.new_lazy`) for GC scratch lists and `Pool.reuse`, lazy per-thread coroutine arrays and `core.buffer`, and a bounded cross-thread coroutine stack pool
+  + Cached `core.cpu_core_count()`, lazily initialized `crc32_tables` and split `zstd` decode/encode default tables, hoisted `ZstdXxh64.update` accumulators into registers, and added 32-byte wildcard match copies in `ZstdDecoder`
 + Performance (`valk.compress`): sped up `ZstdStreamDecoder` and `ZstdDecoder` with an unfilled `ZstdRawBuf` sliding window/scratch buffer, direct `in_buf` reads, branchless left-aligned Huffman decoding, single-refill FSE sequence decoding, and exponential-doubling overlapping match copies
 
 + Release 0.12.1
