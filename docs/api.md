@@ -3458,6 +3458,8 @@ alias pid_t for i32
 + fn size(path: String) uint !io:IoError
 // Returns the metadata of the entry at `path`, following symlinks.
 + fn stat(path: String) FileInfo !io:IoError
+// Returns metadata for an already-open descriptor (`fstat` on POSIX; `GetFileType` and `GetFileInformationByHandle` on Windows, supporting standard streams `0`/`1`/`2`).
++ fn stat_fd(fd: i32) FileInfo !io:IoError
 // Opens the file at `path` as a `FileStream`, read-only by default.
 + fn stream(path: String, options: ?OpenOptions (null)) FileStream !io:IoError
 // Creates a symbolic link at `link` that points to `target`.
@@ -3557,6 +3559,17 @@ alias pid_t for i32
     + permissions: u32
     // Size in bytes.
     + size: uint
+
+    // Returns whether this entry is a block device.
+    + get is_block_device: bool
+    // Returns whether this entry is a character device (such as `/dev/null` or a terminal).
+    + get is_char_device: bool
+    // Returns whether this entry is a named pipe / FIFO (or pipe handle on Windows).
+    + get is_fifo: bool
+    // Returns whether this entry is a Unix domain socket.
+    + get is_socket: bool
+    // Returns whether this entry is a symbolic link (reported by `lstat` or `Dir.stat(..., false)`).
+    + get is_symlink: bool
 }
 ```
 

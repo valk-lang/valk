@@ -36,10 +36,70 @@ use io
     + device: uint (0)
     /// Number of hard links pointing to this entry (`st_nlink` on POSIX; `nNumberOfLinks` on Windows).
     + links: uint (1)
+    - raw_mode: u32 (0)
+
+    /// Returns whether this entry is a symbolic link (reported by `lstat` or `Dir.stat(..., false)`).
+    + get is_symlink: bool {
+        return (this.raw_mode & 0c170000) == 0c120000
+    }
+
+    /// Returns whether this entry is a named pipe / FIFO (or pipe handle on Windows).
+    + get is_fifo: bool {
+        return (this.raw_mode & 0c170000) == 0c010000
+    }
+
+    /// Returns whether this entry is a Unix domain socket.
+    + get is_socket: bool {
+        return (this.raw_mode & 0c170000) == 0c140000
+    }
+
+    /// Returns whether this entry is a character device (such as `/dev/null` or a terminal).
+    + get is_char_device: bool {
+        return (this.raw_mode & 0c170000) == 0c020000
+    }
+
+    /// Returns whether this entry is a block device.
+    + get is_block_device: bool {
+        return (this.raw_mode & 0c170000) == 0c060000
+    }
 }
 
 #if OS == "win"
 value WIN_FILE_FLAG_OPEN_REPARSE_POINT (0x00200000)
+value WIN_FILE_TYPE_DISK (1)
+value WIN_FILE_TYPE_CHAR (2)
+value WIN_FILE_TYPE_PIPE (3)
+value WIN_STD_INPUT_HANDLE (0xFFFFFFF6)
+value WIN_STD_OUTPUT_HANDLE (0xFFFFFFF5)
+value WIN_STD_ERROR_HANDLE (0xFFFFFFF4)
+extern fn GetFileType(handle: ext.HANDLE) u32;
+
+fn win_handle_info(handle: ext.HANDLE, follow_links: bool) FileInfo !io.IoError {
+    let data: ext.BY_HANDLE_FILE_INFORMATION = @undefined
+    let ok = ext.GetFileInformationByHandle(handle, @ref(data))
+    if ok == 0 : throw .open
+    let directory = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_DIRECTORY) != 0
+    let reparse = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    let permissions: u32 = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_READONLY) != 0 ? 0c444 : 0c666
+    if directory : permissions = permissions | 0c111
+    let ticks = (data.ftLastWriteTime.dwHighDateTime.to(uint) << 32) | data.ftLastWriteTime.dwLowDateTime
+    let ts: uint = ticks > 116444736000000000 ? (ticks - 116444736000000000) * 100 : 0
+    let sz = (data.nFileSizeHigh.to(uint) << 32) | data.nFileSizeLow
+    let kind = (!follow_links && reparse) ? FileKind.other : (directory ? FileKind.directory : FileKind.file)
+    let raw_mode: u32 = (!follow_links && reparse) ? 0c120000 : (directory ? 0c040000 : 0c100000)
+    return FileInfo {
+        size: sz
+        kind: kind
+        permissions: permissions
+        modified_time: ts
+        changed_time: ts
+        inode: (data.nFileIndexHigh.to(uint) << 32) | data.nFileIndexLow
+        allocated_size: sz
+        device: data.dwVolumeSerialNumber.to(uint)
+        links: data.nNumberOfLinks.to(uint)
+        raw_mode: raw_mode | permissions
+    }
+}
 
 fn stat_win(path: String, follow_links: bool) FileInfo !io.IoError {
     @unsafe {
@@ -50,30 +110,12 @@ fn stat_win(path: String, follow_links: bool) FileInfo !io.IoError {
             ext.FILE_SHARE_READ | ext.FILE_SHARE_WRITE | ext.FILE_SHARE_DELETE, null,
             ext.OPEN_EXISTING, flags, 0)
         if handle == ext.INVALID_HANDLE_VALUE : throw .open
-        let data: ext.BY_HANDLE_FILE_INFORMATION = @undefined
-        let ok = ext.GetFileInformationByHandle(handle, @ref(data))
-        let closed = ext.CloseHandle(handle)
-        if ok == 0 : throw .open
-        if closed == 0 : throw .os
-        let directory = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_DIRECTORY) != 0
-        let reparse = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        let permissions: u32 = (data.dwFileAttributes & ext.FILE_ATTRIBUTE_READONLY) != 0 ? 0c444 : 0c666
-        if directory : permissions = permissions | 0c111
-        let ticks = (data.ftLastWriteTime.dwHighDateTime.to(uint) << 32) | data.ftLastWriteTime.dwLowDateTime
-        let ts: uint = ticks > 116444736000000000 ? (ticks - 116444736000000000) * 100 : 0
-        let sz = (data.nFileSizeHigh.to(uint) << 32) | data.nFileSizeLow
-        let kind = (!follow_links && reparse) ? FileKind.other : (directory ? FileKind.directory : FileKind.file)
-        return FileInfo {
-            size: sz
-            kind: kind
-            permissions: permissions
-            modified_time: ts
-            changed_time: ts
-            inode: (data.nFileIndexHigh.to(uint) << 32) | data.nFileIndexLow
-            allocated_size: sz
-            device: data.dwVolumeSerialNumber.to(uint)
-            links: data.nNumberOfLinks.to(uint)
+        let info = win_handle_info(handle, follow_links) ! {
+            ext.CloseHandle(handle)
+            throw .open
         }
+        if ext.CloseHandle(handle) == 0 : throw .os
+        return info
     }
 }
 #else
@@ -101,9 +143,33 @@ fn libc_stat_to_file_info(data: ext.libc_stat) FileInfo {
         allocated_size: alloc
         device: data.st_dev.to(uint)
         links: data.st_nlink.to(uint)
+        raw_mode: data.st_mode.to(u32)
     }
 }
 #end
+
+/// Returns metadata for an already-open descriptor (`fstat` on POSIX; `GetFileType` and
+/// `GetFileInformationByHandle` on Windows, supporting standard streams `0`/`1`/`2`).
+///
+/// Throws `.open` when the descriptor cannot be inspected.
++ fn stat_fd(fd: Fd) FileInfo !io.IoError {
+    #if OS == "win"
+    let handle = fd
+    if fd == 0 : handle = ext.GetStdHandle(WIN_STD_INPUT_HANDLE)
+    else if fd == 1 : handle = ext.GetStdHandle(WIN_STD_OUTPUT_HANDLE)
+    else if fd == 2 : handle = ext.GetStdHandle(WIN_STD_ERROR_HANDLE)
+    if handle == 0 || handle == ext.INVALID_HANDLE_VALUE : throw .open
+    let ftype = GetFileType(handle)
+    if ftype == WIN_FILE_TYPE_DISK : return win_handle_info(handle, true) !>
+    if ftype == WIN_FILE_TYPE_PIPE : return FileInfo { size: 0, kind: .other, permissions: 0, modified_time: 0, raw_mode: 0c010000 }
+    if ftype == WIN_FILE_TYPE_CHAR : return FileInfo { size: 0, kind: .other, permissions: 0, modified_time: 0, raw_mode: 0c020000 }
+    throw .open
+    #else
+    let data: ext.libc_stat = @undefined
+    if ext.fstat(fd, @ref(data)) != 0 : throw .open
+    return libc_stat_to_file_info(data)
+    #end
+}
 
 /// Returns the metadata of the entry at `path`, following symlinks.
 ///
