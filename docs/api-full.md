@@ -16413,6 +16413,8 @@ Moves the position to `offset` bytes from `from` and returns the new position.
     // The descriptor: 0, 1 or 2.
     ~ fd: i32
 
+    // Returns whether this stream is connected to an interactive terminal (TTY), as opposed to a pipe, file, or socket.
+    + fn is_terminal() bool
     // Reads up to `buf.length` bytes into `buf` and returns the count; 0 at the end of input.
     + fn read(buf: local mut &[u8]) uint !IoError
     // Writes all of `data` and returns its length.
@@ -16437,6 +16439,11 @@ Whether `write` is allowed; only for stdout and stderr.
 #### fd
 
 The descriptor: 0, 1 or 2.
+
+#### is_terminal
+
+Returns whether this stream is connected to an interactive terminal (TTY), as opposed
+to a pipe, file, or socket.
 
 #### read
 
@@ -21687,6 +21694,8 @@ alike: `0` allows no includes, `1` allows includes that include nothing further.
 + fn task(handler: atomic fn()()) Task !InitError
 // Returns the maximum number of background threads the task runner pool may keep alive.
 + fn task_limit() uint
+// Yields the current OS thread's time slice to the OS scheduler.
++ fn yield() void
 ```
 
 ### parallel_for
@@ -21758,6 +21767,12 @@ started.
 Returns the maximum number of background threads the task runner pool may keep alive.
 
 Defaults to the logical CPU count clamped to `8 .. 64`; change it with `set_task_limit`.
+
+### yield
+
+Yields the current OS thread's time slice to the OS scheduler.
+
+Useful in short spin-wait or work-stealing loops before parking.
 
 ## Classes for 'thread'
 

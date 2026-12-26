@@ -35,6 +35,8 @@
 + Filesystem (`valk.fs`):
   + Added cross-platform read-only `fs.mmap(path)` returning `fs.MappedFile` (`$auto` / `$view`, GC-pinned views, deterministic `close()` / `_on_free()`, 0-byte file support, and `@threadsafe` views for zero-copy `imut fs.MappedFile` sharing across threads)
   + Made `fs.DirEntryKind`, `fs.DirEntryInfo`, and `DirIterator.next_with_kind()` public for stat-free directory entry kind inspection
++ Stdlib (`valk.io` & `valk.thread`):
+  + Added `io.StdStream.is_terminal()` (`io.stdin().is_terminal()`, `io.stdout().is_terminal()`, `io.stderr().is_terminal()`) and `thread.yield()` across Linux, macOS, Windows, and WASM (`is_terminal`)
 
 + Release 0.12.1
 + Safety & compiler:

@@ -4992,6 +4992,8 @@ alias Fd for i32
     // The descriptor: 0, 1 or 2.
     ~ fd: i32
 
+    // Returns whether this stream is connected to an interactive terminal (TTY), as opposed to a pipe, file, or socket.
+    + fn is_terminal() bool
     // Reads up to `buf.length` bytes into `buf` and returns the count; 0 at the end of input.
     + fn read(buf: local mut &[u8]) uint !IoError
     // Writes all of `data` and returns its length.
@@ -6673,6 +6675,8 @@ type Loader (fn(String)(?String))
 + fn task(handler: atomic fn()()) Task !InitError
 // Returns the maximum number of background threads the task runner pool may keep alive.
 + fn task_limit() uint
+// Yields the current OS thread's time slice to the OS scheduler.
++ fn yield() void
 ```
 
 ## Classes for 'thread'
