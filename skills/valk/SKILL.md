@@ -119,11 +119,13 @@ Optimization hints: `$inline`, `$noinline`, `$cold`, `$hot`, `$likely(cond)`, `$
 
 ## Performance & Borrowing Idioms
 
-- Accept **`local &[u8]`** for read-only text/byte parameters — callers can pass `String`, `ByteBuffer`, slices, or stack `[u8 x N]` without copying. `local &[u8]` also works directly in `"%slice"` interpolation and `+` concatenation.
+- **Safe-first performance rule:** Never write `@unsafe`, `extern fn`, `ptr`, `@ptrv`, `@cast`, or `mem.alloc` by default — even in performance-critical code. Write safe Valk first (`local &[u8]`, `$load[u8x64]`, `Array[T]`, `ByteBuffer`, `fs.mmap`, `fs.open_dir`, `imut T`, `Thread[T]`), benchmark it, and only introduce a narrow scoped `@unsafe { ... }` when a benchmark proves safe code is measurably slower.
+- **Accept `local &[u8]`** for read-only text/byte parameters — callers can pass `String`, `ByteBuffer`, slices, or stack `[u8 x N]` without copying. `local &[u8]` also works directly in `"%slice"` interpolation and `+` concatenation.
 - Use **`_in(out: local mut &[u8])`** (zero-alloc fixed buffer) and **`_into(out: io.Writer)`** (streaming to `ByteBuffer`/writer) when avoiding allocations in hot loops.
 - Use **`local struct`** for stack structs that hold `local` borrows (zero heap allocation, statically non-escaping).
 - Use **`local fn(...)`** for callback parameters that never escape the call (zero closure heap allocation).
-- **Raw memory & SIMD views (`use valk.mem`):** use `*[T]` for multi-element raw pointers (`*T` is single-element only), `mem.view[T](p, n)` / `mem.view_mut[T](p, n)` for non-escaping `local &[T]` / `local mut &[T]` slices over unmanaged buffers (no manual `[u8]{ owner: null, ... }` boilerplate), and `mem.clear_bytes`/`mem.fill_bytes` (or `mem.clear`/`mem.fill` on slices) to zero/fill memory.
+- **Never allocate temporary `String`s just to write into a `ByteBuffer`/`io.Writer`:** use `buf.write_uint_ascii(n)`, `buf.write_int_ascii(n)`, `buf.write_f64_ascii_shortest(x)`, `buf.write(slice.view(off, len))`, and `_into(out)` helpers directly instead of `buf.write_string(n.to_string())`, `buf.write_string(s.range(...))`, or `a + b` string concatenation. For float bit-punning use `f64.to_bits()` / `f64.from_bits(bits)` (and `f32.to_bits()` / `f32.from_bits(bits)`), not `@ref`/`@cast`.
+- **Prefer stdlib directly over thin `sys_*` wrappers:** call `core.cpu_thread_count()`, `thread.yield()`, `core.exit_fast(code)`, `signal.restore_pipe()`, `io.stdout().is_terminal()`, `io.write_all(io.stdout(), data)`, `fs.stat`/`fs.lstat`/`fs.mmap`/`fs.stream`/`fs.open_dir` directly; remove dead helpers and avoid `extern fn` unless profiling proves a syscall wrapper is faster.
 - **Raw memory & SIMD views (`use valk.mem`):** use `*[T]` for multi-element raw pointers (`*T` is single-element only), `mem.view[T](p, n)` / `mem.view_mut[T](p, n)` for non-escaping `local &[T]` / `local mut &[T]` slices over unmanaged buffers (no manual `[u8]{ owner: null, ... }` boilerplate), and `mem.clear_bytes`/`mem.fill_bytes` (or `mem.clear`/`mem.fill` on slices) to zero/fill memory.
 
 ## Concurrency
