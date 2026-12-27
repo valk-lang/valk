@@ -5,6 +5,7 @@
 
 ```
 - Release 0.12.3
++ Tooling (`valk.json`): validated `make.<name>.auto` as a boolean and displayed opt-in global targets in `valk ls`
 
 + Release 0.12.2
 + LSP (`valk lsp`):
