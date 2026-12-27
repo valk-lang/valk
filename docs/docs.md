@@ -1606,7 +1606,7 @@ let ok = weak.is_alive
 weak.clear()         // manually detach without affecting the target
 ```
 
-Use `Weak[Item].empty()` (or `Weak[Item]{}`) for an empty weak reference. For weak references shared across threads, wrap an `atomic` target: `Weak[atomic Item]`.
+Use `Weak[Item].empty()` (or `Weak[Item]{}`) for an empty weak reference. For weak references shared across threads, wrap an `imut` target: `Weak[imut Item]`.
 
 
 ## Globals
@@ -1621,7 +1621,7 @@ Defaults run before `main`, each after the globals it reads (directly or through
 
 A global without a default starts as zero, so it needs a type where zero is a valid value: numbers, `bool`, nullable types, raw pointers, and structs or fixed arrays made of those. A global of any other type, such as a class, `String` or a closure, needs a default.
 
-A `shared` global is read as `atomic T`, so it follows the [data race](#data-races) rules: integers are atomic, objects are read-only views, and mutable state goes in a `Lock`. `@shared` is the unsafe form that reads as plain `T` and is not checked.
+A `shared` global is read as `imut T`, so it follows the [data race](#data-races) rules: ordinary fields are read-only, `atomic` fields mutate atomically, and mutable state goes in a `Lock` or `RwLock`. `@shared` is the unsafe form that reads as plain `T` and is not checked.
 
 ## Aliases
 
@@ -2379,10 +2379,10 @@ let squares: atomic Array[uint] = Array[uint]{ 0 x 100 }
 thread.parallel_for(squares.length, fn(i: uint) { squares[i] = i * i })
 ```
 
-A closure that runs on another thread is an `atomic fn`: it may capture numbers
-and `atomic` values, so an object or string it needs is published first, as in
-`let name: atomic String = "Ada" + "!"`. See [Data races](#data-races) for the
-rules and `Lock[T]` for mutable state.
+A closure that runs on another thread is an `imut fn`: it may capture numbers
+and `imut` values, so an object or string it needs is published first, as in
+`let name: imut String = "Ada" + "!"`. See [Data races](#data-races) for the
+rules and `Lock[T]` / `RwLock[T]` for mutable state.
 
 Use `on_thread_exit(fn() { ... })` to register cleanup callbacks that run in LIFO order when the current thread exits, and `on_exit(fn() { ... })` for process-wide cleanup hooks that run in LIFO order when `main` returns or `exit(code)` is called.
 
@@ -2394,9 +2394,9 @@ A `Channel` moves values between coroutines, on one thread or across threads.
 `send` waits while a bounded channel is full, `recv` waits for a value, and
 both take an optional timeout and cancellation token. Closing a channel lets
 receivers drain what is queued and then fail with `closed`; `each` receives
-until then. Class values must be `atomic` to travel: a value passed to `send`
-becomes atomic as a copy, so the original stays usable and later changes to it
-are not sent.
+until then. Class values must be `imut` to travel: a value passed to `send`
+becomes `imut` (moved when no longer used locally, or copied otherwise), so the
+original cannot race with the receiver.
 
 ```rust
 use valk.sync
@@ -2407,7 +2407,7 @@ class Job {
 }
 
 fn main() {
-    let jobs: sync.Channel[atomic Job] = sync.Channel[atomic Job].new(16) ! panic("init")
+    let jobs: sync.Channel[imut Job] = sync.Channel[imut Job].new(16) ! panic("init")
     let results: sync.Channel[uint] = sync.Channel[uint].new() ! panic("init")
 
     let worker = thread.start(fn() {
@@ -3986,18 +3986,22 @@ they are given the name of a make command.
 
 ## Valk manager
 
-The valk manager aka `vman` can be used to install/update new versions of `valk`. It is also used to install packages for your project.
+The valk manager aka `vman` installs/updates `valk` versions and manages packages from [vpkg.dev](https://vpkg.dev).
 
 ```sh
 vman use latest # Will install/use the latest version of valk
 vman use # Will install/use the valk version defined in your {cwd}/valk.json config -> { "use": "x.x.x" }
 vman use {version} # Install/use a specific version
+vman new {dir} # Create a new project from a template (-t hello, cli, http-server, package)
 vman init # Write a valk.json for this project
 vman template # List the starting templates: hello, cli, http-server, package
 vman template {name} # Write one into this project
-vman install # Install packages defined in valk.json
-vman install {pkg} # Install a package in the current project
+vman search {query} # Search packages on vpkg.dev (--json for structured output)
+vman versions {pkg} # List versions of a package and required valk versions
+vman install # Install packages defined in valk.json (--frozen in CI)
+vman install {pkg} # Install a package in the current project (--libs if it ships native libraries)
 vman update # Update packages to the newest versions their masks allow
+vman outdated # Check which dependencies have newer versions
 vman remove {pkg} # Remove a package
 ```
 
@@ -4005,11 +4009,20 @@ Project: [Link](https://github.com/valk-lang/vman)
 
 ## Data races
 
-`atomic T` is a view used to pass data across threads. Through it you can assign properties that hold a number, bool, enum or object, unless they are marked `-` or `~`. Numbers and booleans are assigned atomically, and an object is copied in the way an `atomic` conversion copies it. Strings, slices, borrows, structs and other properties of more than one word cannot be reassigned through the view, but the elements of a slice property can, under the same rules. Every other store, and every method that performs one on data reached from its receiver, is rejected. The view carries over to everything read through it, including struct properties, their methods, and the elements of slice properties. A method marked `@threadsafe` opts out of that check because it synchronizes on its own, like `Mutex.lock()`. Elements of an atomic array of plain values can be assigned with `values[i] = x`, which is an atomic store; the array cannot grow or shrink through the view. Converting `T` to `atomic T` makes a copy of the value, the way `clone` does: the original stays usable, and nothing it changes later is seen through the view. Cycles and objects reached twice keep their shape in the copy, and parts that are already `atomic` are kept as they are. A literal written in place, like `let s: atomic User = User { name: "Ada" }`, is not copied, only the values it was given from elsewhere are. Objects that hold raw memory or a resource released by `_on_free`, like a socket, cannot be copied unless they have a `clone` method; they are made atomic from the start, which is why `Channel.new`, `CancelToken.new`, `Waker.new` and similar constructors return `atomic` objects. An interface method cannot be called on an atomic or locked interface value, since its implementation is not known where it is called; call it through the concrete type. An atomic view cannot be converted back to `T`; `.@cast(T)` is the unsafe escape hatch, and `clone x` makes an ordinary copy. What a method returns from atomic data stays atomic when its type could reach what that data holds, like `list.get(0)`; a new result is ordinary data, so `items.copy()` or `items.sorted()` on an `atomic Array[User]` is an `Array[atomic User]` that can be changed, with the same atomic elements. A struct, tuple or fixed array that carries references is copied the same way.
+`imut T` is a read-only view used to pass data safely across threads (replacing the deprecated `atomic T` view). Ordinary properties cannot be modified through an `imut T` view, and the view carries over to everything read through it. To allow concurrent atomic updates to specific single-word fields (numbers, bools, enums, or `imut` object references) through an `imut T` view, mark those properties `atomic`:
 
-### Mutable atomic data
+```rust
+class Metrics {
+    + name: String
+    + atomic hits: uint (0)
+}
+```
 
-`Lock[T]` holds a value that threads may change. The value is only reachable inside a `lock` block, which holds the lock's mutex until the block ends. A `Lock` is always atomic, so `Lock[Stats]` needs no `atomic` in front; the same goes for `Channel`, `CancelToken`, `Waker`, `WaitGroup`, `Semaphore` and `ConcurrentMap`. A class of your own does this with the `$atomic` flag, as in `class Counter $atomic { ... }`: its methods see `this` as atomic data, except `@threadsafe` ones.
+Converting an ordinary `T` to `imut T` moves it without copying when it is a fresh literal, constructor call, or local no longer used afterward; otherwise it makes a deep copy so no mutable alias remains. Use `clone x` to turn an `imut T` back into an ordinary mutable copy. A method marked `@threadsafe` opts out of view checking when it synchronizes internally.
+
+### Mutable shared data
+
+`Lock[T]` and `RwLock[T]` hold a value that threads may change safely. The value is only reachable inside a `lock` block (`lock state as s { ... }` for `Lock[T]`, and `lock state as r { ... }` / `lock mut state as w { ... }` for `RwLock[T]`), which releases the lock on every exit including `return`, `throw`, and `!>`. A `Lock`, `RwLock`, `Channel`, `CancelToken`, `Waker`, `WaitGroup`, `Semaphore`, `WorkDeque`, or `ConcurrentMap` is always shareable across threads without writing `imut` in front (custom classes can do the same with `$atomic`).
 
 ```rust
 class Stats {

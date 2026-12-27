@@ -7,7 +7,7 @@ VERSION := 0.12.3
 SRC := $(wildcard src/*.valk src/*/*.valk)
 LIB_SRC := $(wildcard lib/src/*.valk lib/src/*/*.valk lib/src/*/*/*.valk lib/src/*/*/*/*.valk)
 DEBUG_TOOLS := $(wildcard tools/debug/*)
-SKILL_FILES := $(wildcard skills/*/*)
+SKILL_FILES := $(wildcard skills/*/* skills/*/*/*)
 COMPILER_DEPS := $(SRC) valk.json
 DIST_DEPS := $(COMPILER_DEPS) $(LIB_SRC) $(DEBUG_TOOLS) $(SKILL_FILES)
 

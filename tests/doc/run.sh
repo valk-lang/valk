@@ -388,5 +388,60 @@ if [ "$?" -ne 0 ] || [[ "$lookup" != *'utf8.length'* ]]; then
     echo "$lookup"
     exit 1
 fi
+if [[ "$lookup" == *'is deprecated'* ]]; then
+    echo "# Lookup output must not be polluted by deprecation warnings"
+    echo "$lookup"
+    exit 1
+fi
 
-echo "# 5/5 documentation tests passed"
+echo "> List namespaces and look up project dependencies"
+
+list_out=$("$VALK" doc --list 2>&1)
+if [ "$?" -ne 0 ] || [[ "$list_out" != *'core'* ]] || [[ "$list_out" != *'http'* ]] || [[ "$list_out" == *'is deprecated'* ]]; then
+    echo "# valk doc --list failed"
+    echo "$list_out"
+    exit 1
+fi
+
+pkg_list=$("$VALK" doc "$DIR/fixture" --list 2>&1)
+if [ "$?" -ne 0 ] || [[ "$pkg_list" != *'main'* ]]; then
+    echo "# valk doc <dir> --list failed"
+    echo "$pkg_list"
+    exit 1
+fi
+
+dep_proj="$workdir/dep-proj"
+mkdir -p "$dep_proj/src"
+cat > "$dep_proj/valk.json" <<EOF
+{
+    "name": "dep-proj",
+    "dependencies": {
+        "boxpkg": { "src": "./dep" }
+    }
+}
+EOF
+cp -r "$DIR/fixture" "$dep_proj/dep"
+valk_abs=$(cd "$(dirname "$VALK")" && pwd)/$(basename "$VALK")
+
+dep_list=$(cd "$dep_proj" && "$valk_abs" doc --list 2>&1)
+if [ "$?" -ne 0 ] || [[ "$dep_list" != *'Dependencies:'* ]] || [[ "$dep_list" != *'boxpkg'* ]]; then
+    echo "# valk doc --list did not list project dependencies"
+    echo "$dep_list"
+    exit 1
+fi
+
+dep_ns=$(cd "$dep_proj" && "$valk_abs" doc boxpkg 2>&1)
+if [ "$?" -ne 0 ] || [[ "$dep_ns" != *'main'* ]]; then
+    echo "# valk doc <dep> failed"
+    echo "$dep_ns"
+    exit 1
+fi
+
+dep_sym=$(cd "$dep_proj" && "$valk_abs" doc boxpkg.Box.get 2>&1)
+if [ "$?" -ne 0 ] || [[ "$dep_sym" != *'+ fn get(value: T) T'* ]]; then
+    echo "# valk doc <dep>.<Symbol> failed"
+    echo "$dep_sym"
+    exit 1
+fi
+
+echo "# 6/6 documentation tests passed"

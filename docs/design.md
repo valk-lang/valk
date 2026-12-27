@@ -777,25 +777,11 @@ The GC never walks arbitrary raw pointers. Converting a GC reference to a raw
 pointer does not keep the object alive; safe code must retain the owning GC
 reference for as long as the raw pointer is used.
 
-## Atomic views
+## Cross-thread views
 
-### `atomic T`
+### `imut T` (and legacy `atomic T`)
 
-`atomic T` is a transitive view for data published across threads. No safe
-conversion turns it back into ordinary mutable `T`; `value.@cast(T)` is the
-explicit unsafe way back. Through an atomic view, a property not marked `-` or
-`~` can be assigned when it is one word: a number, bool, enum or object
-reference. Integers, floats and bools use atomic loads and stores; integer compound updates use atomic read-modify-write. A reference store is a release store of a
-value that is copied first unless it is already shared, and reference loads
-through the view are acquire loads. Properties of more than one word (strings,
-slices, borrows, interfaces, closures, structs, tuples, unions) cannot be
-reassigned, since a reader could see half of the old value and half of the new
-one. Their slice and borrow elements can be assigned under the same one-word
-rule, because the view never changes their length. Fields marked `-` or `~` are
-read-only through the view, since they can be part of an invariant of their
-class, like an array's length and storage. A `@threadsafe` method synchronizes
-on its own and is not checked; other explicitly synchronized low-level code uses
-the shared-unsafe mechanisms.
+`imut T` is the preferred transitive view for data published across threads (`atomic T` is deprecated in favor of `imut T` plus explicit `atomic` fields). No safe conversion turns an `imut T` back into ordinary mutable `T`; `value.@cast(T)` is the explicit unsafe way back, and `clone x` makes an independent ordinary copy. Through `imut T`, all ordinary `+`, `~`, and `-` fields are read-only and use plain, LLVM-hoistable loads; only properties explicitly declared `atomic` (single-word numbers, bools, enums, or `imut` object references) may be mutated atomically through the view. Under the deprecated `atomic T` view, any non-`-`/`~` single-word property or slice element could be assigned atomically. Properties of more than one word (strings, slices, borrows, interfaces, closures, structs, tuples, unions) cannot be marked `atomic` or reassigned through a shared view, since a reader could see a torn value. A `@threadsafe` method synchronizes on its own and is not checked; other explicitly synchronized low-level code uses the shared-unsafe mechanisms.
 
 Language-level atomic reads use acquire ordering, atomic writes use release
 ordering, and atomic read-modify-write operations are sequentially consistent.
@@ -823,23 +809,7 @@ Creating an `atomic T` view does not by itself move its reachable GC graph to th
 shared collector. GC publication occurs only at an actual cross-thread transfer
 or shared-storage boundary.
 
-An ordinary value becomes `atomic T` as a copy, so no alias of the shared graph
-can remain. The copy is the one `clone` makes, with two differences: `clone`
-methods run through their atomic-receiver variant, so a method's body is checked
-against a read-only `this` and cannot hand back the original's parts (a
-`@threadsafe` one, like `Mutex.clone` returning itself, is trusted); and every
-generated object copy notes what it copied in a per-thread table, so cycles and
-objects reached twice keep their shape. Parts already `atomic` are kept by
-reference. A literal written in place is not copied, only the values it was
-given; a collection literal is copied as a whole. A value made from a raw pointer
-with `.@cast` is unsafe code's own claim and is not copied. Types that hold raw
-memory, have an `_on_free` finalizer or have properties marked `-` or `~`, and no
-`clone` method, cannot be copied, so publishing one is an error; such objects
-are created atomic, like the values of
-`Channel.new` and `CancelToken.new`. Inline aggregates follow the same rule, and
-strings and other immutable values are never copied. The same copy happens for
-a `shared` global's store and default, an `atomic T` parameter, and a store into
-locked data.
+An ordinary value becomes `imut T` (or `atomic T`) via a zero-copy publish move when it is a fresh unaliased constructor call, literal, or local variable dead after publication — including classes with raw pointers, `-`/`~` fields, or `_on_free()` finalizers. Otherwise it is published as a deep copy so no mutable alias of the shared graph remains. The copy is the one `clone` makes, with two differences: `clone` methods run through their shared-receiver variant, so a method's body is checked against a read-only `this` and cannot hand back the original's parts (a `@threadsafe` one, like `Mutex.clone` returning itself, is trusted); and every generated object copy notes what it copied in a per-thread table, so cycles and objects reached twice keep their shape. Parts already `imut`/`atomic` are kept by reference. A value made from a raw pointer with `.@cast` is unsafe code's own claim and is not copied. Aliased values whose types hold raw memory, have an `_on_free` finalizer, or have properties marked `-` or `~` without a `clone` method cannot be copied, so publishing an aliased one is an error. Inline aggregates follow the same rule, and strings and other immutable values are never copied. The same publish rule applies to `shared` global stores and defaults, `imut T` parameters, `Lock[T].new(...)`, `RwLock[T].new(...)`, and stores into locked data.
 
 What a method returns through an atomic or locked receiver keeps the view when
 its type could reach what the receiver holds: a borrow always does, and so does
