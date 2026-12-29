@@ -929,8 +929,10 @@ another thread's blocks wait for the next round, when that thread is stopped.
 
 The one lifetime the compiler still guarantees is for objects with an
 `_on_free` hook, and for interface values that may hold one: such receivers,
-arguments and locals stay alive until the function returns, so a raw handle
-taken from them remains valid while the function waits on it.
+arguments and locals stay alive until they are overwritten or the function returns,
+so a raw handle taken from them remains valid while the function waits on it.
+A buffer the kernel works on while its coroutine is suspended is held by
+`Coro.yield_holding`.
 
 The local collector invokes `_on_free` for unreachable local objects on the
 thread that owns that local collector. Once an object has been published as
