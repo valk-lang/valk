@@ -6,6 +6,7 @@
 ```
 - Release 0.12.4
 + Fix (compiler): `--opt`/`--release` loops dropped the bounds check of a `&[T]` index with a size-changing cast (`s[i.to(i8).to(uint)]`), reading out of bounds instead of panicking
++ Fix (GC): a buffer passed to `io.read`, `io.write` or a socket call and not used afterwards could be freed while the kernel was still reading or writing it (io_uring, Windows)
 
 + Release 0.12.3
 + Tooling (`valk.json`): validated `make.<name>.auto` as a boolean and displayed opt-in global targets in `valk ls`
