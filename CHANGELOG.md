@@ -6,6 +6,10 @@
 ```
 - Release 0.12.3
 + Tooling (`valk.json`): validated `make.<name>.auto` as a boolean and displayed opt-in global targets in `valk ls`
++ Docs & tooling: improved `valk doc` discovery (including dependency lookup), added targeted parser syntax hints for common mistakes (`let mut`, `->`, `*ptr`, `= default`), and updated 0.12 docs and AI skill
++ Fix (compiler): re-bound non-implicit parameters when evaluating default argument expressions so sibling-parameter errors do not depend on function parse order
++ LSP (`valk lsp`): disabled compiler warnings during non-diagnostic LSP requests (`formatting`, `hover`, `references`, `rename`, etc.)
++ CI: switched `macos-arm64` runner to `blacksmith-6vcpu-macos-latest` and raised `win-x64` timeout to 20 minutes
 
 + Release 0.12.2
 + LSP (`valk lsp`):
