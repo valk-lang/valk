@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.12.4
+
 + Release 0.12.3
 + Tooling (`valk.json`): validated `make.<name>.auto` as a boolean and displayed opt-in global targets in `valk ls`
 + Docs & tooling: improved `valk doc` discovery (including dependency lookup), added targeted parser syntax hints for common mistakes (`let mut`, `->`, `*ptr`, `= default`), and updated 0.12 docs and AI skill
