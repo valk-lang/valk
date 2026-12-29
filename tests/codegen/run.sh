@@ -1473,6 +1473,47 @@ fn pre_inc_read(buf: local &[u8], limit: uint) uint {
     return sum
 }
 
+fn cast_same(buf: local &[u8], limit: uint) uint $noinline {
+    let i: uint = 0
+    let sum: uint = 0
+    while i < limit {
+        sum += buf[i.to(int).to(uint)].to(uint)
+        i++
+    }
+    return sum
+}
+
+fn cast_index(buf: local &[u8], limit: uint) uint $noinline {
+    let i: uint = 0
+    let sum: uint = 0
+    while i < limit {
+        sum += buf[i.to(i8).to(uint)].to(uint)
+        i++
+    }
+    return sum
+}
+
+fn cast_local(buf: local mut &[u8], limit: uint) $noinline {
+    let i: uint = 0
+    while i < limit {
+        let at = i.to(i8).to(uint)
+        buf[at] = 1
+        i++
+    }
+}
+
+fn cast_counter(buf: local &[u8], limit: uint, start: uint) uint $noinline {
+    let i: uint = 0
+    let k = start
+    let sum: uint = 0
+    while i < limit {
+        sum += buf[k.to(i8).to(uint)].to(uint)
+        i++
+        k++
+    }
+    return sum
+}
+
 fn main(args: Array[String]) i32 {
     let mode = args.length > 1 ? args[1] : "ok"
     if mode == "ok" {
@@ -1484,6 +1525,11 @@ fn main(args: Array[String]) i32 {
         if dst[0] != 1 || dst[1] != 2 || dst[2] != 4 || dst[3] != 5 : return 1
         if buf[0] != 7 || buf[2] != 7 || buf[4] != 7 : return 2
         if pre_inc_read(buf, 3) != 14 : return 3
+        let ones = [u8]{ 1 x 200 }
+        if cast_same(ones, 200) != 200 : return 4
+        if cast_index(ones, 128) != 128 : return 5
+        cast_local(ones, 128)
+        if cast_counter(ones, 28, 100) != 28 : return 6
         return 0
     }
     if mode == "oob-direct" {
@@ -1507,6 +1553,20 @@ fn main(args: Array[String]) i32 {
         fill_stride(buf, uint.$max, 1)
         return 0
     }
+    // 128.to(i8) is negative, so the index is far past the end
+    let wide = [u8]{ 1 x 200 }
+    if mode == "oob-cast" {
+        let _ = cast_index(wide, 200)
+        return 0
+    }
+    if mode == "oob-cast-local" {
+        cast_local(wide, 200)
+        return 0
+    }
+    if mode == "oob-cast-counter" {
+        let _ = cast_counter(wide, 20, 150)
+        return 0
+    }
     return 9
 }
 EOF
@@ -1523,6 +1583,12 @@ if [[ "$merge_body" != *'while.fast'* || "$merge_body" != *'while.slow'* || "$me
     echo "$merge_body"
     exit 1
 fi
+same_body=$(sed -n '/^define .*__cast_same__/,/^}/p' "$loop_ir")
+if [[ "$same_body" != *'while.fast'* ]]; then
+    echo "# A same-size cast of the index should keep the versioned loop"
+    echo "$same_body"
+    exit 1
+fi
 if ! out=$("$VALK" build "$loop_src" --opt --no-warn -o "$loop_bin" 2>&1); then
     echo "# Failed to compile loop bounds fixture"
     echo "$out"
@@ -1532,7 +1598,7 @@ if ! "$loop_bin" ok; then
     echo "# Loop bounds fixture failed valid case"
     exit 1
 fi
-for mode in oob-direct oob-counter oob-preinc oob-max; do
+for mode in oob-direct oob-counter oob-preinc oob-max oob-cast oob-cast-local oob-cast-counter; do
     if out=$("$loop_bin" "$mode" 2>&1); then
         echo "# Loop bounds fixture did NOT panic on $mode"
         exit 1
