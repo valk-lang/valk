@@ -4,10 +4,11 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
-- Release 0.12.4
++ Release 0.12.4
 + Fix (compiler): `--opt`/`--release` loops dropped the bounds check of a `&[T]` index with a size-changing cast (`s[i.to(i8).to(uint)]`), reading out of bounds instead of panicking
 + Fix (GC): a buffer passed to `io.read`, `io.write` or a socket call and not used afterwards could be freed while the kernel was still reading or writing it (io_uring, Windows)
 + Fix (GC): a local or argument whose object has an `_on_free` hook could be finalized while still in use when the variable was overwritten later, which includes a `let` inside a loop
++ Standard library (`valk.json`) & compiler: added native `json.decode_to`, `Value.to_type`, `json.encode`, and `json.from` support for named and anonymous type unions (e.g. `Map[String | bool | int]` and `union MyValue : String | bool {}`), backed by `T.$is_union` / `T.$is_type_union` and `#loop union` / `#loop union_types`
 
 + Release 0.12.3
 + Tooling (`valk.json`): validated `make.<name>.auto` as a boolean and displayed opt-in global targets in `valk ls`
