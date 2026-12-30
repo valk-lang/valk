@@ -4,6 +4,8 @@
 `+` = Done | `~` = Works but needs to be improved | `-` = Todo
 
 ```
+- Release 0.12.5
+
 + Release 0.12.4
 + Fix (compiler): `--opt`/`--release` loops dropped the bounds check of a `&[T]` index with a size-changing cast (`s[i.to(i8).to(uint)]`), reading out of bounds instead of panicking
 + Fix (GC): a buffer passed to `io.read`, `io.write` or a socket call and not used afterwards could be freed while the kernel was still reading or writing it (io_uring, Windows)
